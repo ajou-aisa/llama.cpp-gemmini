@@ -17,7 +17,7 @@
  *                the CPU backend accepts, owned allocation, zero size, tensor
  *                I/O and copies, host-pointer and read-only mmap aliases that
  *                are never freed by the buffer, per-buffer generations, and the
- *                Q8_HP1 ops placed by llama.cpp (GET_ROWS on CPU, MUL_MAT on POTAL)
+ *                MXINT8 ops placed by llama.cpp (GET_ROWS on CPU, MUL_MAT on POTAL)
  *
  * The accelerator is never used: on RISC-V the one graph POTAL could execute
  * (E3) is skipped; potal-ggml-smoke covers hardware execution.
@@ -723,11 +723,11 @@ void test_buffer(ggml_backend_t potal, ggml_backend_t cpu) {
         }
     }
 
-    // G7: Q8_HP1 weights in a POTAL weights buffer, as llama.cpp places GPT-2's
+    // G7: MXINT8 weights in a POTAL weights buffer, as llama.cpp places GPT-2's
     // token_embd.weight: GET_ROWS on CPU, MUL_MAT on POTAL, cache-eligible.
     {
         ggml_context_ptr ctx = make_context(false);
-        ggml_tensor *    w   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_HP1, 64, 32);
+        ggml_tensor *    w   = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_MXINT8, 64, 32);
         ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft));
         if (buf) {
             ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -736,12 +736,12 @@ void test_buffer(ggml_backend_t potal, ggml_backend_t cpu) {
         ggml_tensor * rows = ggml_get_rows(ctx.get(), w, ids);
         ggml_tensor * x    = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, 64, 4);
         ggml_tensor * y    = ggml_mul_mat(ctx.get(), w, x);
-        check("G7 Q8_HP1 weights buffer: usage WEIGHTS, cache-eligible",
+        check("G7 MXINT8 weights buffer: usage WEIGHTS, cache-eligible",
               buf && ggml_backend_buffer_get_usage(buf.get()) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
                   ggml::potal::weight_cache::eligible(w));
-        check("G7 GET_ROWS of a POTAL-buffer Q8_HP1 weight: CPU yes, POTAL no",
+        check("G7 GET_ROWS of a POTAL-buffer MXINT8 weight: CPU yes, POTAL no",
               ggml_backend_dev_supports_op(cdev, rows) && !ggml_backend_dev_supports_op(dev, rows));
-        check("G7 F32 x Q8_HP1 MUL_MAT of it: POTAL yes, CPU no",
+        check("G7 F32 x MXINT8 MUL_MAT of it: POTAL yes, CPU no",
               ggml_backend_dev_supports_op(dev, y) && !ggml_backend_dev_supports_op(cdev, y));
     }
 }

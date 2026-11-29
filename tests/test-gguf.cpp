@@ -1298,12 +1298,13 @@ static void print_usage() {
 
 static int test_retired_types() {
     static_assert(GGML_TYPE_Q4_0 == 2 && GGML_TYPE_Q8_0 == 8 && GGML_TYPE_Q8_H2 == 40 &&
-                  GGML_TYPE_MXINT8 == 41 && GGML_TYPE_Q8_HP2 == 42 && GGML_TYPE_Q8_CHANNEL == 43 &&
-                  GGML_TYPE_MXINT4 == 45 && GGML_TYPE_Q16_0 == 46 && GGML_TYPE_Q16_H1 == 47 &&
-                  GGML_TYPE_Q16_HP1 == 48 && GGML_TYPE_COUNT == 49, "serialized type IDs changed");
+                  GGML_TYPE_MXINT8 == 41 && GGML_TYPE_Q8_CHANNEL == 43 &&
+                  GGML_TYPE_MXINT4 == 45 && GGML_TYPE_F16 == 1 &&
+                  GGML_TYPE_I16 == 25 && GGML_TYPE_BF16 == 30 &&
+                  GGML_TYPE_COUNT == 49, "serialized type IDs changed");
     bool ok = true;
-    for (const int id : {39, 44, 0, 8}) {
-        const bool retired = id == 39 || id == 44;
+    for (const int id : {39, 42, 44, 46, 47, 48, 0, 1, 8, 25, 30}) {
+        const bool retired = id == 39 || id == 42 || id == 44 || id == 46 || id == 47 || id == 48;
         const ggml_type type = static_cast<ggml_type>(id);
         const bool traits_ok = !retired || (ggml_blck_size(type) == 0 && ggml_type_size(type) == 0 &&
                                             ggml_type_name(type) != nullptr);

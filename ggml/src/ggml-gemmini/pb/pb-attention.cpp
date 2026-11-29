@@ -88,7 +88,7 @@ Status execute_attention(ggml_tensor * op) {
     };
     if (!attention_supported(op) || !op->data || !op->src[0]->data || !op->src[1]->data)
         return fail(Status::invalid_arguments);
-    Session session;  // keeps the five-core lanes awake across the heads of this node
+    Session session;  // keeps the multicore lanes awake across the heads of this node
     try {
         const auto & a = *op->src[0];
         const auto & b = *op->src[1];

@@ -2,7 +2,7 @@
 
 // Shared pieces of the paired GEMM host tests (potal-paired-*-test):
 //
-//   paired_fixture   a Q8_HP1 weight N x K built block by block (codes,
+//   paired_fixture   a MXINT8 weight N x K built block by block (codes,
 //                    exponent, channel scale), prepared once (weight_cache
 //                    layout), and Main A8 codes M x K
 //   packets          sealed RMD packets per stripe (RmdStripeBuilder)
@@ -13,7 +13,7 @@
 //   B  serialized    the existing path: potal_tiled_matmul_auto (Main) and
 //                    residual::build_request + potal_tiled_matmul_auto
 //                    (Residual, K32 padded) on the RTL-semantics emulator,
-//                    residual::reconstruct, reconstruct_row + merge_prepared_hp1
+//                    residual::reconstruct, reconstruct_row + merge_prepared_mxint
 //   C  paired        paired_tiled_matmul_auto (PAIRED_EMULATED)
 
 #include "ggml-cpp.h"
@@ -83,7 +83,7 @@ struct paired_fixture {
     std::vector<float>   scales;
     std::unique_ptr<int8_t, dma_deleter> a; // [M][lda]
     size_t               lda = 0;
-    gp::hp1_weight       weight;
+    gp::prepared_weight       weight;
     bool                 ok = false;
 
     paired_fixture(size_t M_, size_t N_, size_t K_, uint32_t seed, const exponent_fn & exponent,
@@ -91,18 +91,18 @@ struct paired_fixture {
         M(M_), N(N_), K(K_) {
         ggml_init_params ip = { (M * K + N * K) * 8 + 4 * 1024 * 1024, nullptr, false };
         ctx.reset(ggml_init(ip));
-        w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_HP1, (int64_t) K, (int64_t) N);
+        w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_MXINT8, (int64_t) K, (int64_t) N);
         x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, (int64_t) K, (int64_t) M);
         y = ggml_mul_mat(ctx.get(), w, x);
         std::mt19937 rng(seed);
         codes.resize(K * N);
         exps.resize(K / 32 * N);
         scales.resize(N);
-        auto * blocks = static_cast<block_q8_hp1 *>(w->data);
+        auto * blocks = static_cast<block_mxint8 *>(w->data);
         for (size_t n = 0; n < N; ++n) {
             scales[n] = 0.003f * (float) (1 + n % 7);
             for (size_t blk = 0; blk < K / 32; ++blk) {
-                block_q8_hp1 & b = blocks[n * (K / 32) + blk];
+                block_mxint8 & b = blocks[n * (K / 32) + blk];
                 std::memset(&b, 0, sizeof(b));
                 for (size_t i = 0; i < 32; ++i) {
                     const size_t k   = blk * 32 + i;
@@ -121,14 +121,14 @@ struct paired_fixture {
                 a.get()[m * lda + k] = act(m, k, rng);
             }
         }
-        gp::hp1_shape           s = { (int64_t) M, (int64_t) N, (int64_t) K };
+        gp::matmul_shape           s = { (int64_t) M, (int64_t) N, (int64_t) K };
         gp::potal_tile_plan     plan;
         npu_matmul_args     args;
         ok = a != nullptr && gp::potal_tile_select(M, N, K, 32 / PD, &plan) == POTAL_OK &&
              gp::init_args(w, y, s, "gpt2", "paired-test", ggml::npu::residual::ResidualRoute::ws_packet, plan,
                            args) &&
              weight.allocate((int64_t) N, (int64_t) K) &&
-             gp::prepare_weight(args, weight) == gp::quants::weight::hp1::status::ok;
+             gp::prepare_weight(args, weight) == gp::quants::weight::mxint::status::ok;
     }
 
     int32_t  code_at(size_t k, size_t n) const { return codes[k * N + n]; }
@@ -373,7 +373,7 @@ inline serialized_result serialized_of(const paired_fixture & f, size_t stripe_r
             snap.theta = in.theta[s];
             grmd::BlockScaledInt64Correction corr;
             corr.values = r.correction[s];
-            r.legacy_ok = r.legacy_ok && gp::residual::merge_prepared_hp1(f.weight, row_begin, row_begin + rows, snap,
+            r.legacy_ok = r.legacy_ok && gp::residual::merge_prepared_mxint(f.weight, row_begin, row_begin + rows, snap,
                                                                          corr, r.legacy.data(), f.M, f.N, 1,
                                                                          nullptr) == grmd::RmdStatus::success;
         }

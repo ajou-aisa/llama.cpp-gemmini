@@ -1,4 +1,4 @@
-// Host benchmark of the Q8_HP1 weight preparation (validation + unpacking into
+// Host benchmark of the MXINT8 weight preparation (validation + unpacking into
 // the PoTal B / carrier / channel_scale operands). No hardware is used.
 //
 //   potal-weight-prep-bench [--gguf model.gguf] [--reps N] [--steps N]
@@ -33,7 +33,7 @@
 #include <vector>
 
 using namespace ggml::potal;
-namespace hp1     = ggml::potal::quants::weight::hp1;
+namespace mxint     = ggml::potal::quants::weight::mxint;
 namespace wreader = ggml::npu::quants::wreader;
 namespace wroute  = ggml::npu::quants::wroute;
 
@@ -51,7 +51,7 @@ double median(std::vector<double> v) {
 }
 
 ggml_tensor * synthetic_weight(ggml_context * ctx, int64_t K, int64_t N, std::mt19937 & rng) {
-    ggml_tensor *                   w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_HP1, K, N);
+    ggml_tensor *                   w = ggml_new_tensor_2d(ctx, GGML_TYPE_MXINT8, K, N);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::vector<float>              f(N * K);
     for (int64_t n = 0; n < N; ++n) {
@@ -60,7 +60,7 @@ ggml_tensor * synthetic_weight(ggml_context * ctx, int64_t K, int64_t N, std::mt
             f[n * K + k]      = nd(rng) * 0.02f * mag[(k / 32 + n) % 4];
         }
     }
-    ggml_quantize_chunk(GGML_TYPE_Q8_HP1, f.data(), w->data, 0, N, K, nullptr);
+    ggml_quantize_chunk(GGML_TYPE_MXINT8, f.data(), w->data, 0, N, K, nullptr);
     return w;
 }
 
@@ -75,12 +75,12 @@ void bench_cache(ggml_backend_t cpu, const char * source, const bench_case & c, 
     // Copy of w in a weights buffer, as llama.cpp loads model tensors.
     ggml_init_params        ip = { 2 * ggml_tensor_overhead(), nullptr, true };
     ggml_context_ptr        ctx(ggml_init(ip));
-    ggml_tensor *           tw = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_HP1, w->ne[0], w->ne[1]);
+    ggml_tensor *           tw = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_MXINT8, w->ne[0], w->ne[1]);
     ggml_backend_buffer_ptr buf(ggml_backend_alloc_ctx_tensors(ctx.get(), cpu));
     ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     ggml_backend_tensor_set(tw, w->data, 0, ggml_nbytes(w));
 
-    const hp1_shape     s = { c.m, c.n, c.k };
+    const matmul_shape     s = { c.m, c.n, c.k };
     npu_matmul_args args;
     if (!init_args(tw, const_cast<ggml_tensor *>(dst), s, "gpt2", "bench",
                    ggml::npu::residual::ResidualRoute::cpu_direct, plan, args)) {
@@ -117,12 +117,12 @@ void bench_cache(ggml_backend_t cpu, const char * source, const bench_case & c, 
         t_steps.push_back(ms_since(t));
         if (r == 0) {
             // Cached operands == the per-call unpacking of the same weight.
-            hp1_operands o;
-            hp1::stats   ws;
-            identical = o.allocate(s) && unpack_weights(args, o, &ws) == hp1::status::ok &&
+            matmul_operands o;
+            mxint::stats   ws;
+            identical = o.allocate(s) && unpack_weights(args, o, &ws) == mxint::status::ok &&
                         std::memcmp(o.own.b, cold.weight->b, s.k * o.ldb) == 0 &&
                         std::memcmp(o.own.carriers, cold.weight->carriers,
-                                    (size_t) s.k / hp1::block_k * o.cstride * sizeof(uint32_t)) == 0 &&
+                                    (size_t) s.k / mxint::block_k * o.cstride * sizeof(uint32_t)) == 0 &&
                         std::memcmp(o.own.scale, cold.weight->scale, o.n_pad * sizeof(float)) == 0;
         }
         end = cache.snapshot();
@@ -138,9 +138,9 @@ void bench_cache(ggml_backend_t cpu, const char * source, const bench_case & c, 
 }
 
 void bench(const char * source, const bench_case & c, ggml_tensor * w, int reps, ggml_backend_t cpu, int steps) {
-    const hp1_shape s = { c.m, c.n, c.k };
+    const matmul_shape s = { c.m, c.n, c.k };
     potal_tile_plan plan;
-    if (potal_tile_select((size_t) s.m, (size_t) s.n, (size_t) s.k, hp1::block_k / POTAL_HW_DIM, &plan) != POTAL_OK) {
+    if (potal_tile_select((size_t) s.m, (size_t) s.n, (size_t) s.k, mxint::block_k / POTAL_HW_DIM, &plan) != POTAL_OK) {
         std::printf("BENCH_FAIL case=%s tile_select\n", c.name);
         return;
     }
@@ -157,15 +157,15 @@ void bench(const char * source, const bench_case & c, ggml_tensor * w, int reps,
             return;
         }
 
-        // Full per-call preparation, as mul_mat_hp1 runs it per MUL_MAT.
+        // Full per-call preparation, as mul_mat_mxint runs it per MUL_MAT.
         auto t = clock_type::now();
         {
-            hp1_operands o;
+            matmul_operands o;
             const bool   ok = o.allocate(s);
             t_alloc.push_back(ms_since(t));
             wreader::test_reset_weight_reader_counters();
-            hp1::stats ws;
-            if (!ok || unpack_weights(args, o, &ws) != hp1::status::ok) {
+            mxint::stats ws;
+            if (!ok || unpack_weights(args, o, &ws) != mxint::status::ok) {
                 std::printf("BENCH_FAIL case=%s unpack\n", c.name);
                 return;
             }
@@ -178,7 +178,7 @@ void bench(const char * source, const bench_case & c, ggml_tensor * w, int reps,
         wreader::test_reset_weight_reader_counters();
         t                                 = clock_type::now();
         const wroute::WeightRoutePlan wplan =
-            wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualHp1Scu);
+            wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualMxintScu);
         t_plan.push_back(ms_since(t));
         plan_validations = wreader::test_weight_reader_storage_validations();
         t                = clock_type::now();
@@ -188,14 +188,14 @@ void bench(const char * source, const bench_case & c, ggml_tensor * w, int reps,
             std::printf("BENCH_FAIL case=%s plan\n", c.name);
             return;
         }
-        const size_t          nb = args.q8_hp1_blocks_per_row;
+        const size_t          nb = args.mxint8_blocks_per_row;
         std::vector<uint32_t> carriers(nb * (size_t) s.n);
         std::vector<int8_t>   b((size_t) s.k * (size_t) s.n);
         t = clock_type::now();
         for (size_t n = 0; n < (size_t) s.n; ++n) {
             (void) wreader::read_column_scale_validated(args, wplan, n, 0);
             for (size_t blk = 0; blk < nb; ++blk) {
-                carriers[blk * (size_t) s.n + n] = wreader::read_hp1_carrier_validated(args, wplan, n, blk).carrier;
+                carriers[blk * (size_t) s.n + n] = wreader::read_mxint_carrier_validated(args, wplan, n, blk).carrier;
             }
         }
         t_carrier.push_back(ms_since(t));
@@ -208,11 +208,11 @@ void bench(const char * source, const bench_case & c, ggml_tensor * w, int reps,
         t_reorder.push_back(ms_since(t));
     }
 
-    hp1_operands probe;
+    matmul_operands probe;
     probe.allocate(s);
-    const size_t blocks        = (size_t) s.n * (size_t) s.k / hp1::block_k;
+    const size_t blocks        = (size_t) s.n * (size_t) s.k / mxint::block_k;
     const size_t packed_bytes  = (size_t) s.k * probe.ldb;
-    const size_t carrier_bytes = (size_t) s.k / hp1::block_k * probe.cstride * sizeof(uint32_t);
+    const size_t carrier_bytes = (size_t) s.k / mxint::block_k * probe.cstride * sizeof(uint32_t);
     const size_t scale_bytes   = probe.n_pad * sizeof(float);
     std::printf("BENCH_STAGES source=%s case=%s M=%lld N=%lld K=%lld reps=%d elements=%zu blocks=%zu "
                 "weight_bytes_read=%zu packed_weight_bytes=%zu carrier_bytes=%zu channel_scale_bytes=%zu "
@@ -220,7 +220,7 @@ void bench(const char * source, const bench_case & c, ggml_tensor * w, int reps,
                 "carrier_scale_extract_ms=%.3f code_reorder_ms=%.3f plan_storage_validations=%zu "
                 "unpack_storage_validations=%zu unpack_code_reads=%zu\n",
                 source, c.name, (long long) s.m, (long long) s.n, (long long) s.k, reps,
-                (size_t) s.n * (size_t) s.k, blocks, blocks * sizeof(block_q8_hp1), packed_bytes, carrier_bytes,
+                (size_t) s.n * (size_t) s.k, blocks, blocks * sizeof(block_mxint8), packed_bytes, carrier_bytes,
                 scale_bytes, median(t_prepare), median(t_alloc), median(t_plan), median(t_validate),
                 median(t_carrier), median(t_reorder), plan_validations, unpack_validations, unpack_code_reads);
     bench_cache(cpu, source, c, w, reps, steps, dst, plan);
@@ -275,7 +275,7 @@ int main(int argc, char ** argv) {
         };
         for (const auto & r : real) {
             ggml_tensor * w = ggml_get_tensor(raw, r.tensor);
-            if (w == nullptr || w->type != GGML_TYPE_Q8_HP1 || w->ne[0] != r.c.k || w->ne[1] != r.c.n) {
+            if (w == nullptr || w->type != GGML_TYPE_MXINT8 || w->ne[0] != r.c.k || w->ne[1] != r.c.n) {
                 std::printf("BENCH_FAIL gguf tensor %s\n", r.tensor);
                 continue;
             }

@@ -210,7 +210,7 @@ RTL concurrency.
 
 `potal_paired_matmul_auto(const potal_paired_request &, potal_paired_session *,
 potal_paired_report &)`: request = stripe identity, rows / n / k, the frozen Main
-`potal_tile_plan`, Main A8 codes (`a`, `lda`), the prepared `hp1_weight`, the
+`potal_tile_plan`, Main A8 codes (`a`, `lda`), the prepared `prepared_weight`, the
 decoded packet (`residual::decode_packet`, with digits; nullptr: none), Main C and
 Residual C (INT32, DIM*4-byte aligned, the readback destinations), TLB flush flag
 and the owner's 8-bit generation counter. Steps, all checks before the first
@@ -278,7 +278,7 @@ placement, for an A/B run on FireSim; RTL (default) relies on the table above.
 main_begin -> paired_prepare_begin -> decode_packet once + potal_paired_plan_stripe
   ok:        paired_prepare_end(route=paired) -> paired_begin -> owner paired runner
              (issuer: hart-0 check, own paired session, potal_paired_matmul_auto) ->
-             paired_end -> reconstruct_row (Main) -> radix reconstruct_rows -> merge_prepared_hp1
+             paired_end -> reconstruct_row (Main) -> radix reconstruct_rows -> merge_prepared_mxint
              -> semantic_complete -> capacity_release
   capacity:  paired_prepare_end(route=serial_fallback, refusal) -> the serial route
              (Main GEMM, residual::build_request, Residual GEMM) as before

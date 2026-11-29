@@ -191,13 +191,13 @@ extern "C" {
         // 38 is retired; do not reuse.
         LLAMA_FTYPE_MOSTLY_Q8_H2         = 39, // except 1d tensors
         LLAMA_FTYPE_MOSTLY_MXINT8        = 40,
-        LLAMA_FTYPE_MOSTLY_Q8_HP2        = 41,
+        // 41 (Q8_HP2) is retired; do not reuse.
         LLAMA_FTYPE_MOSTLY_Q8_CHANNEL    = 42,
         // 43 is retired; do not reuse.
         LLAMA_FTYPE_MOSTLY_MXINT4        = 44,
-        LLAMA_FTYPE_MOSTLY_Q16_0         = 45,
-        LLAMA_FTYPE_MOSTLY_Q16_H1        = 46,
-        LLAMA_FTYPE_MOSTLY_Q16_HP1       = 47,
+        // 45 (Q16_0) is retired; do not reuse.
+        // 46 (Q16_H1) is retired; do not reuse.
+        // 47 (Q16_HP1) is retired; do not reuse.
 
         LLAMA_FTYPE_GUESSED = 1024, // not specified in the model file
     };

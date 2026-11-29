@@ -80,6 +80,8 @@ struct gemm_report {
 
 // One general GEMM through potal_tiled_matmul_auto() on DMA-ready operands:
 // C[m][n] = PoTal(A[m][k], B[k][n], carriers[k/block_k][n]) (see dense.hpp).
+// INT4 A/B are packed signed digits with even logical lda/ldb and byte pitches
+// lda/2 and ldb/2; INT8 pitches equal the element strides. C is always INT32.
 // The buffers must stay untouched until the report returns; after a fatal
 // report they must never be freed (the hardware may still access them).
 struct tiled_job {

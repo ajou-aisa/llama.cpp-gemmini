@@ -52,8 +52,8 @@ constexpr DigitStorage digit_storage_for_bits(uint8_t digit_bits) {
 
 using OutputValue = int64_t;
 
-// HP1 NPU corrections have consumed the block carrier through hardware SCU;
-// the host only composes radix lanes. Explicit CPU-direct H1/HP1 corrections
+// MXINT NPU corrections have consumed the block carrier through hardware SCU;
+// the host only composes radix lanes. Explicit CPU-direct H1/MXINT corrections
 // retain their separately selected CPU semantics. Both exclude
 // the per-column floating factor. H0 corrections have consumed their arbitrary
 // floating block factors in double precision. The variant keeps those domains

@@ -173,7 +173,7 @@ def input_cases(config: dict, model_root: Path, models: list[str] | None,
         for width in selected_bits:
             require(width in (4, 8, 16), f"unsupported operand width: {width}")
             for family in selected_families:
-                require(family in ("0", "H1", "HP1"), f"unsupported family: {family}")
+                require(family in ("0", "H1", "MXINT"), f"unsupported family: {family}")
                 case = {"name": f"{model['name']}-Q{width}_{family}", "model": model["name"],
                         "bits": width, "family": family, "status": "pending", "errors": []}
                 try:

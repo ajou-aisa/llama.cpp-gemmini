@@ -30,8 +30,6 @@ constexpr size_t kColumns = DIM + 3;
 constexpr ggml_type kWeightType = GGML_TYPE_Q4_0;
 #elif GGML_GEMMINI_WEIGHT_BITS == 8
 constexpr ggml_type kWeightType = GGML_TYPE_Q8_0;
-#elif GGML_GEMMINI_WEIGHT_BITS == 16
-constexpr ggml_type kWeightType = GGML_TYPE_Q16_0;
 #else
 #error "Unsupported Gemmini weight width"
 #endif
@@ -168,16 +166,6 @@ std::vector<uint8_t> make_weights(size_t cols, size_t columns) {
             encoded_block.d = ggml_fp32_to_fp16(1.0f);
             std::fill(std::begin(encoded_block.qs), std::end(encoded_block.qs),
                       static_cast<int8_t>(weight_code(column, block)));
-        }
-    }
-#else
-    auto * data = reinterpret_cast<block_q16_0 *>(encoded.data());
-    for (size_t column = 0; column < columns; ++column) {
-        for (size_t block = 0; block < blocks; ++block) {
-            block_q16_0 & encoded_block = data[column * blocks + block];
-            encoded_block.d = ggml_fp32_to_fp16(1.0f);
-            std::fill(std::begin(encoded_block.qs), std::end(encoded_block.qs),
-                      static_cast<int16_t>(weight_code(column, block)));
         }
     }
 #endif

@@ -12,6 +12,9 @@
 
 #include "golden-format.hpp"
 #include "tiling.hpp"
+#if defined(GEMMINI_PROTOCOL_TEST)
+#include "gemmini_protocol.h"
+#endif
 
 namespace {
 
@@ -41,6 +44,9 @@ bool load(const std::string &path, Golden &g) {
     }
     std::string line, current;
     while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') {
+            line.pop_back();
+        }
         unsigned d, banks, rows, acc, max_bytes;
         char     name[128];
         if (std::sscanf(line.c_str(), "GEOMETRY DIM=%u BANK_NUM=%u BANK_ROWS=%u ACC_ROWS=%u MAX_BYTES=%u", &d, &banks,
@@ -120,12 +126,38 @@ void replay(const std::string &file, const Golden &g, const golden::Case &c) {
     std::vector<gemmini_record_t> records(1u << 16);
     gemmini_recorder_t            rec;
     gemmini_recorder_init(&rec, records.data(), records.size());
+    const gemmini_transport_t *transport = &rec.transport;
+#if defined(GEMMINI_PROTOCOL_TEST)
+    gemmini_protocol_t protocol;
+    if (gemmini_protocol_init(&protocol, &g.cfg, transport) != GEMMINI_OK) {
+        fail(tag + " protocol initialization");
+        return;
+    }
+    for (size_t n = 0; n < buffers.size(); ++n) {
+        const auto &buffer = buffers[n];
+        if (!buffer.base || !buffer.size) continue;
+        const uint32_t access = n == 3 ? NPU_BUFFER_WRITE : NPU_BUFFER_READ;
+        if (gemmini_protocol_register(&protocol, n + 1,
+                reinterpret_cast<void *>(buffer.base), reinterpret_cast<void *>(buffer.base),
+                buffer.size, (uint64_t(n) + 1) << 32, access) != GEMMINI_OK) {
+            fail(tag + " protocol buffer registration");
+            return;
+        }
+    }
+    transport = &protocol.transport;
+#endif
     const auto tiles = ggml::gemmini::tiling::select_tiles(g.cfg, c.I, c.J, c.K, c.act, true);
-    const gemmini_status_t status = ggml::gemmini::tiling::run_ws(&rec.transport, g.cfg, mm, tiles);
+    const gemmini_status_t status = ggml::gemmini::tiling::run_ws(transport, g.cfg, mm, tiles);
     if (status != GEMMINI_OK) {
         fail(tag + " run_ws: " + gemmini_status_name(status));
         return;
     }
+#if defined(GEMMINI_PROTOCOL_TEST)
+    if (gemmini_protocol_close(&protocol) != GEMMINI_OK) {
+        fail(tag + " protocol close after drain");
+        return;
+    }
+#endif
     uint64_t                 hash = golden::fnv1a(nullptr, 0);
     std::vector<std::string> lines;
     for (size_t i = 0; i < rec.count; ++i) {

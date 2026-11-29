@@ -1,5 +1,5 @@
 #include "../pb/pb-exec.hpp"
-#include "pb-five-core-env.hpp"
+#include "pb-multicore-env.hpp"
 #include "../matmul/attention.hpp"
 #include "../ggml-gemmini-args.h"
 #include "ggml-quants.h"
@@ -307,12 +307,12 @@ void attention_case(ggml_type cache_type, size_t rows, size_t weight_batches, si
 }
 
 int main() {
-    const bool five_core = pb_test_start_five_core();
+    const bool multicore = pb_test_start_multicore();
     ggml_context * guard = ggml_init({1024, nullptr, true});
     attention_case(GGML_TYPE_F16, 3, 1, 2);
     attention_case(GGML_TYPE_F32, 35, 2, 4);
     ggml_free(guard);
-    pb_test_finish_five_core(five_core);
+    pb_test_finish_multicore(multicore);
     std::printf("gemmini-pb-q8-0-attention-test: PASS checks=%llu\n", static_cast<unsigned long long>(checks));
     return 0;
 }

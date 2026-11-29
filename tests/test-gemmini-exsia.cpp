@@ -1275,7 +1275,7 @@ bool test_q8_srmd_software_ws_routing() {
 #endif
 }
 
-bool test_q8_hp1_srmd_reference_and_routing() {
+bool test_mxint8_srmd_reference_and_routing() {
     using residual::DirectStripeBuilder;
     using residual::ResidualEvent;
 
@@ -1290,7 +1290,7 @@ bool test_q8_hp1_srmd_reference_and_routing() {
         {0, QK8_HP + 1, 32768},
     }};
 
-    std::array<block_q8_hp1, blocks_per_row> weights{};
+    std::array<block_mxint8, blocks_per_row> weights{};
     weights[0].qs[0]         = 2;
     weights[0].qs[1]         = 1;
     weights[0].m             = 1;
@@ -1307,13 +1307,13 @@ bool test_q8_hp1_srmd_reference_and_routing() {
     for (const ResidualEvent & event : events) {
         if (!direct_builder.add_residual(event.local_row, event.original_k, event.residual) ||
             !packet_builder.add_residual(event.local_row, event.original_k, event.residual)) {
-            return check(false, "Q8_HP1 SRMD signed multi-block fixture accepted");
+            return check(false, "MXINT8 SRMD signed multi-block fixture accepted");
         }
     }
     const auto direct_payload = direct_builder.finish();
     const auto packet         = packet_builder.finish();
     if (!check(direct_payload != nullptr && packet != nullptr && packet->blocks.size() == 2,
-               "Q8_HP1 direct and compact fixtures built")) {
+               "MXINT8 direct and compact fixtures built")) {
         return false;
     }
 
@@ -1321,12 +1321,12 @@ bool test_q8_hp1_srmd_reference_and_routing() {
     args.I                     = rows;
     args.J                     = columns;
     args.K                     = logical_k;
-    args.weight_format         = ggml_gemmini_args_t::weight_format_t::q8_hp1;
-    args.q8_hp1_blocks         = weights.data();
-    args.q8_hp1_block_count    = weights.size();
-    args.q8_hp1_blocks_per_row = blocks_per_row;
+    args.weight_format         = ggml_gemmini_args_t::weight_format_t::mxint8;
+    args.mxint8_blocks         = weights.data();
+    args.mxint8_block_count    = weights.size();
+    args.mxint8_blocks_per_row = blocks_per_row;
     args.blocks_per_row        = blocks_per_row;
-    args.native_weight_bytes   = weights.size() * sizeof(block_q8_hp1);
+    args.native_weight_bytes   = weights.size() * sizeof(block_mxint8);
     args.block_size_k          = QK8_HP;
     args.tiled_matmul_type     = WS;
     args.full_C                = true;
@@ -1334,12 +1334,12 @@ bool test_q8_hp1_srmd_reference_and_routing() {
     ggml::gemmini::rmd::Correction direct_output = ggml::gemmini::rmd::BlockScaledInt64Correction{};
     if (!check(residual::execute_direct_stripe(args, *direct_payload, direct_output) ==
                    ggml::gemmini::rmd::RmdStatus::success,
-               "CPU Q8_HP1 residual uses original INT32 direct executor")) {
+               "CPU MXINT8 residual uses original INT32 direct executor")) {
         return false;
     }
     const auto * direct_correction_ptr = integer_values(direct_output);
     if (!check(direct_correction_ptr != nullptr,
-               "CPU Q8_HP1 residual retains its integer correction domain"))
+               "CPU MXINT8 residual retains its integer correction domain"))
         return false;
     const auto & direct_correction = *direct_correction_ptr;
 
@@ -1351,7 +1351,7 @@ bool test_q8_hp1_srmd_reference_and_routing() {
                        ggml::gemmini::rmd::RmdStatus::unsupported_route &&
                    rejected.values == std::vector<ggml::gemmini::rmd::OutputValue>{123} &&
                    rejected_metrics.packet_call_count == 17 && rejected_metrics.ws_call_count == 0,
-               "production HP1 without an SCU provider rejects atomically, without software "
+               "production MXINT without an SCU provider rejects atomically, without software "
                "fallback")) {
         return false;
     }
@@ -1360,7 +1360,7 @@ bool test_q8_hp1_srmd_reference_and_routing() {
     if (!check(ggml::gemmini::rmd::execute_rmd_stripe_reference(args, *packet, compressed, &metrics) ==
                        ggml::gemmini::rmd::RmdStatus::success &&
                    metrics.ws_call_count == 0 && metrics.packet_call_count == 1,
-               "explicit HP1 reference evaluates one packet without hardware dispatch")) {
+               "explicit MXINT reference evaluates one packet without hardware dispatch")) {
         return false;
     }
 
@@ -1383,7 +1383,7 @@ bool test_q8_hp1_srmd_reference_and_routing() {
             const size_t output_index =
                 block.output_value_offset + lane_position * block.lane_stride_values;
             if (!check(compressed.values[output_index] == raw_lane * block_scale,
-                       "Q8_HP1 exponent scale is applied before radix/block composition")) {
+                       "MXINT8 exponent scale is applied before radix/block composition")) {
                 return false;
             }
         }
@@ -1391,9 +1391,9 @@ bool test_q8_hp1_srmd_reference_and_routing() {
 
     ggml::gemmini::rmd::Correction composed = ggml::gemmini::rmd::BlockScaledInt64Correction{};
     if (!check(ggml::gemmini::rmd::compose_rmd_output(*packet, compressed, composed) == ggml::gemmini::rmd::RmdStatus::success,
-               "Q8_HP1 software WS compressed output composes") ||
+               "MXINT8 software WS compressed output composes") ||
         !check(integer_values_equal(composed, direct_correction),
-               "Q8_HP1 signed radix and integer exponent match direct correction")) {
+               "MXINT8 signed radix and integer exponent match direct correction")) {
         return false;
     }
     std::vector<ggml::gemmini::rmd::OutputValue>       reference;
@@ -1406,9 +1406,9 @@ bool test_q8_hp1_srmd_reference_and_routing() {
     }
     if (!check(ggml::gemmini::rmd::reference_rmd_correction(args, rows, reference_residuals, reference) ==
                    ggml::gemmini::rmd::RmdStatus::success,
-               "Q8_HP1 independent reference accepts native blocks") ||
+               "MXINT8 independent reference accepts native blocks") ||
         !check(integer_values_equal(composed, reference),
-               "Q8_HP1 software WS matches independent reference correction")) {
+               "MXINT8 software WS matches independent reference correction")) {
         return false;
     }
 
@@ -1417,27 +1417,27 @@ bool test_q8_hp1_srmd_reference_and_routing() {
     auto & meta = args.act_quant.storage().emplace<quants::act::exsia::Meta>();
     meta.theta  = {1};
     if (!check(ggml::gemmini::rmd::merge_rmd_correction(args, *packet, composed) == ggml::gemmini::rmd::RmdStatus::success,
-               "Q8_HP1 correction merges with shared scales") ||
+               "MXINT8 correction merges with shared scales") ||
         !check(merged[0] == static_cast<float>(direct_correction[0]) * 0.25f * 2.0f,
-               "Q8_HP1 channel and activation scales apply once at FP32 merge")) {
+               "MXINT8 channel and activation scales apply once at FP32 merge")) {
         return false;
     }
 
     auto invalid_weights             = weights;
     invalid_weights[1].channel_scale = 0.5f;
-    args.q8_hp1_blocks               = invalid_weights.data();
+    args.mxint8_blocks               = invalid_weights.data();
     if (!check(ggml::gemmini::rmd::merge_rmd_correction(args, *packet, composed) ==
                    ggml::gemmini::rmd::RmdStatus::unsupported_route,
-               "Q8_HP1 rejects inconsistent per-column channel scales")) {
+               "MXINT8 rejects inconsistent per-column channel scales")) {
         return false;
     }
     invalid_weights      = weights;
     invalid_weights[1].m = 63;
-    args.q8_hp1_blocks   = invalid_weights.data();
+    args.mxint8_blocks   = invalid_weights.data();
     ggml::gemmini::rmd::CompressedOutput invalid_output;
     if (!check(ggml::gemmini::rmd::execute_rmd_stripe_reference(args, *packet, invalid_output) ==
                    ggml::gemmini::rmd::RmdStatus::success,
-               "HP1 exponent 63 stays a carrier instead of overflowing a host scale factor")) {
+               "MXINT exponent 63 stays a carrier instead of overflowing a host scale factor")) {
         return false;
     }
     const auto & saturated_block = packet->blocks[1];
@@ -1445,20 +1445,20 @@ bool test_q8_hp1_srmd_reference_and_routing() {
         const auto value = invalid_output.values[saturated_block.output_value_offset +
                                                  lane * saturated_block.lane_stride_values];
         if (!check(value == 0 || value == INT32_MIN || value == INT32_MAX,
-                   "HP1 large carriers saturate nonzero lane results to signed32"))
+                   "MXINT large carriers saturate nonzero lane results to signed32"))
             return false;
     }
     invalid_weights[1].m = INT16_MIN;
-    args.q8_hp1_blocks   = invalid_weights.data();
+    args.mxint8_blocks   = invalid_weights.data();
     if (!check(ggml::gemmini::rmd::execute_rmd_stripe_reference(args, *packet, invalid_output) ==
                    ggml::gemmini::rmd::RmdStatus::success,
-               "Q8_HP1 zero-block sentinel executes safely")) {
+               "MXINT8 zero-block sentinel executes safely")) {
         return false;
     }
     for (size_t lane = 0; lane < saturated_block.active_lane_count; ++lane) {
         if (!check(invalid_output.values[saturated_block.output_value_offset +
                                          lane * saturated_block.lane_stride_values] == 0,
-                   "HP1 zero carrier produces zero for every lane"))
+                   "MXINT zero carrier produces zero for every lane"))
             return false;
     }
     const auto unchanged = invalid_output.values;
@@ -1466,7 +1466,7 @@ bool test_q8_hp1_srmd_reference_and_routing() {
     return check(ggml::gemmini::rmd::execute_rmd_stripe_reference(args, *packet, invalid_output) ==
                          ggml::gemmini::rmd::RmdStatus::unsupported_route &&
                      invalid_output.values == unchanged,
-                 "invalid negative HP1 carrier rejects without publishing output");
+                 "invalid negative MXINT carrier rejects without publishing output");
 }
 
 bool test_rmd_ws_contract_probe() {
@@ -2743,86 +2743,84 @@ bool test_direct_cpu_executor() {
                "direct impossible allocation fails atomically"))
         return false;
 
-    auto execute_q16_h1 = [&](std::vector<block_q16_h1> &        blocks,
+    auto execute_mxint8 = [&](std::vector<block_mxint8> &        blocks,
                               const std::vector<ResidualEvent> & events,
                               ggml::gemmini::rmd::Correction &                  output) {
-        const size_t logical_k = blocks.size() * QK16_0;
+        const size_t logical_k = blocks.size() * QK8_0;
         const auto   payload   = build_payload(1, logical_k, 1, events);
         if (payload == nullptr)
             return ggml::gemmini::rmd::RmdStatus::invalid_packet;
         ggml_gemmini_args_t args{};
         args.I = args.J            = 1;
         args.K                     = logical_k;
-        args.weight_format         = ggml_gemmini_args_t::weight_format_t::q16_h1;
-        args.q16_h1_blocks         = blocks.data();
-        args.native_block_count    = blocks.size();
-        args.native_blocks_per_row = blocks.size();
-        args.native_weight_bytes   = blocks.size() * sizeof(block_q16_h1);
-        args.block_size_k          = QK16_0;
+        args.weight_format         = ggml_gemmini_args_t::weight_format_t::mxint8;
+        args.mxint8_blocks         = blocks.data();
+        args.mxint8_block_count     = blocks.size();
+        args.mxint8_blocks_per_row  = blocks.size();
+        args.native_weight_bytes   = blocks.size() * sizeof(block_mxint8);
+        args.block_size_k          = QK8_0;
         return residual::execute_direct_stripe(args, *payload, output);
     };
     auto maximum_scale_block = [] {
-        block_q16_h1 block{};
-        block.c_b  = std::numeric_limits<uint8_t>::max();
-        block.R    = std::numeric_limits<uint16_t>::max();
-        block.s_rf = 1.0f;
+        block_mxint8 block{};
+        block.m             = 25;
+        block.channel_scale = 1.0f;
         return block;
     };
-    auto expect_q16_overflow = [&](std::vector<block_q16_h1> &        blocks,
+    auto expect_q8_overflow = [&](std::vector<block_mxint8> &        blocks,
                                    const std::vector<ResidualEvent> & events,
                                    const char *                       message) {
         const std::vector<ggml::gemmini::rmd::OutputValue> unchanged = {211};
         ggml::gemmini::rmd::Correction                     output    = ggml::gemmini::rmd::BlockScaledInt64Correction{unchanged};
-        return check(execute_q16_h1(blocks, events, output) == ggml::gemmini::rmd::RmdStatus::overflow &&
+        return check(execute_mxint8(blocks, events, output) == ggml::gemmini::rmd::RmdStatus::overflow &&
                          integer_values_equal(output, unchanged),
                      message);
     };
 
-    std::vector<block_q16_h1> signed_result_blocks(1);
-    signed_result_blocks[0].qs[0] = 3;
-    signed_result_blocks[0].c_b   = 2;
-    signed_result_blocks[0].R     = 3;
-    signed_result_blocks[0].s_rf  = 1.0f;
+    std::vector<block_mxint8> signed_result_blocks(1);
+    signed_result_blocks[0].qs[0]         = 15;
+    signed_result_blocks[0].m             = 0;
+    signed_result_blocks[0].channel_scale = 1.0f;
     ggml::gemmini::rmd::Correction signed_result = ggml::gemmini::rmd::BlockScaledInt64Correction{{211}};
-    if (!check(execute_q16_h1(signed_result_blocks, {{0, 0, -2}}, signed_result) ==
+    if (!check(execute_mxint8(signed_result_blocks, {{0, 0, -2}}, signed_result) ==
                        ggml::gemmini::rmd::RmdStatus::success &&
                    integer_values_equal(signed_result, std::vector<ggml::gemmini::rmd::OutputValue>{-30}),
                "portable signed multiply and add produce the expected negative result")) {
         return false;
     }
 
-    std::vector<block_q16_h1> positive_multiply_blocks(1, maximum_scale_block());
-    positive_multiply_blocks[0].qs[0] = std::numeric_limits<int16_t>::max();
-    positive_multiply_blocks[0].qs[1] = std::numeric_limits<int16_t>::max();
-    if (!expect_q16_overflow(positive_multiply_blocks,
+    std::vector<block_mxint8> positive_multiply_blocks(1, maximum_scale_block());
+    positive_multiply_blocks[0].qs[0] = std::numeric_limits<int8_t>::max();
+    positive_multiply_blocks[0].qs[1] = std::numeric_limits<int8_t>::max();
+    if (!expect_q8_overflow(positive_multiply_blocks,
                              {{0, 0, std::numeric_limits<int32_t>::max()},
                               {0, 1, std::numeric_limits<int32_t>::max()}},
                              "positive signed multiplication overflow is rejected atomically")) {
         return false;
     }
 
-    std::vector<block_q16_h1> negative_multiply_blocks = positive_multiply_blocks;
-    if (!expect_q16_overflow(negative_multiply_blocks,
+    std::vector<block_mxint8> negative_multiply_blocks = positive_multiply_blocks;
+    if (!expect_q8_overflow(negative_multiply_blocks,
                              {{0, 0, std::numeric_limits<int32_t>::min()},
                               {0, 1, std::numeric_limits<int32_t>::min()}},
                              "negative signed multiplication overflow is rejected atomically")) {
         return false;
     }
 
-    std::vector<block_q16_h1> positive_add_blocks(2, maximum_scale_block());
-    positive_add_blocks[0].qs[0] = std::numeric_limits<int16_t>::max();
-    positive_add_blocks[1].qs[0] = std::numeric_limits<int16_t>::max();
-    if (!expect_q16_overflow(positive_add_blocks,
+    std::vector<block_mxint8> positive_add_blocks(2, maximum_scale_block());
+    positive_add_blocks[0].qs[0] = std::numeric_limits<int8_t>::max();
+    positive_add_blocks[1].qs[0] = std::numeric_limits<int8_t>::max();
+    if (!expect_q8_overflow(positive_add_blocks,
                              {{0, 0, std::numeric_limits<int32_t>::max()},
-                              {0, QK16_0, std::numeric_limits<int32_t>::max()}},
+                              {0, QK8_0, std::numeric_limits<int32_t>::max()}},
                              "positive signed addition overflow is rejected atomically")) {
         return false;
     }
 
-    std::vector<block_q16_h1> negative_add_blocks = positive_add_blocks;
-    if (!expect_q16_overflow(negative_add_blocks,
+    std::vector<block_mxint8> negative_add_blocks = positive_add_blocks;
+    if (!expect_q8_overflow(negative_add_blocks,
                              {{0, 0, std::numeric_limits<int32_t>::min()},
-                              {0, QK16_0, std::numeric_limits<int32_t>::min()}},
+                              {0, QK8_0, std::numeric_limits<int32_t>::min()}},
                              "negative signed addition overflow is rejected atomically")) {
         return false;
     }
@@ -2937,7 +2935,7 @@ bool test_rmd_weight_gather() {
     constexpr size_t          logical_k      = 96;
     constexpr size_t          columns        = 3;
     constexpr size_t          blocks_per_row = 3;
-    std::vector<block_q8_hp1> h1(columns * blocks_per_row);
+    std::vector<block_mxint8> h1(columns * blocks_per_row);
     for (size_t j = 0; j < columns; ++j) {
         for (size_t block = 0; block < blocks_per_row; ++block) {
             for (size_t k = 0; k < QK8_0; ++k) {
@@ -2952,11 +2950,11 @@ bool test_rmd_weight_gather() {
     ggml_gemmini_args_t args{};
     args.J                     = columns;
     args.K                     = logical_k;
-    args.weight_format         = ggml_gemmini_args_t::weight_format_t::q8_hp1;
-    args.q8_hp1_blocks         = h1.data();
-    args.q8_hp1_block_count    = h1.size();
-    args.q8_hp1_blocks_per_row = blocks_per_row;
-    args.native_weight_bytes   = h1.size() * sizeof(block_q8_hp1);
+    args.weight_format         = ggml_gemmini_args_t::weight_format_t::mxint8;
+    args.mxint8_blocks         = h1.data();
+    args.mxint8_block_count    = h1.size();
+    args.mxint8_blocks_per_row = blocks_per_row;
+    args.native_weight_bytes   = h1.size() * sizeof(block_mxint8);
     args.block_size_k          = QK8_0;
 
     constexpr size_t      production_rows = 17;
@@ -2964,7 +2962,7 @@ bool test_rmd_weight_gather() {
     production_builder.reset(0, 0, production_rows, logical_k, columns);
     if (!production_builder.add_residual(0, 0, 1) || !production_builder.add_residual(0, 1, 1) ||
         !production_builder.add_residual(16, 0, 1))
-        return check(false, "native HP1 production reuse events accepted");
+        return check(false, "native MXINT production reuse events accepted");
     const auto               production_packet = production_builder.finish();
     ggml::gemmini::rmd::Correction          production_output = ggml::gemmini::rmd::BlockScaledInt64Correction{};
     ggml::gemmini::rmd::RmdExecutionMetrics production_metrics{};
@@ -2972,7 +2970,7 @@ bool test_rmd_weight_gather() {
                    ggml::gemmini::rmd::execute_rmd_stripe_reference(
                        args, *production_packet, production_output, &production_metrics) ==
                        ggml::gemmini::rmd::RmdStatus::success,
-               "native HP1 production reuse executes"))
+               "native MXINT production reuse executes"))
         return false;
     std::vector<ggml::gemmini::rmd::OutputValue> production_expected(production_rows * columns, 0);
     for (size_t j = 0; j < columns; ++j) {
@@ -2981,11 +2979,11 @@ bool test_rmd_weight_gather() {
         production_expected[16 * columns + j] = first_code;
     }
     if (!check(integer_values_equal(production_output, production_expected),
-               "native HP1 production reuse preserves signed codes and zero original rows") ||
+               "native MXINT production reuse preserves signed codes and zero original rows") ||
         !check(production_metrics.weight_values_gathered == 2 * columns &&
                    production_metrics.weight_baseline_address_resolutions == 2 * columns &&
                    production_metrics.weight_address_resolutions == columns,
-               "native HP1 production executor resolves one block base per column"))
+               "native MXINT production executor resolves one block base per column"))
         return false;
 
     const std::array<uint16_t, 3>                       local_k = {0, 15, 31};
@@ -3001,14 +2999,14 @@ bool test_rmd_weight_gather() {
                                                 tile.data(),
                                                 ggml::gemmini::rmd::kArrayDim,
                                                 &metrics) == ggml::gemmini::rmd::RmdStatus::success,
-               "native HP1 gather succeeds")) {
+               "native MXINT gather succeeds")) {
         return false;
     }
     for (size_t k = 0; k < local_k.size(); ++k) {
         for (size_t j = 0; j < columns; ++j) {
             const int8_t expected = h1[j * blocks_per_row + 1].qs[local_k[k]];
             if (!check(tile[k * ggml::gemmini::rmd::kArrayDim + j] == expected,
-                       "native HP1 gather matches scalar layout")) {
+                       "native MXINT gather matches scalar layout")) {
                 return false;
             }
         }
@@ -3016,7 +3014,7 @@ bool test_rmd_weight_gather() {
     if (!check(metrics.weight_values_gathered == local_k.size() * columns &&
                    metrics.weight_baseline_address_resolutions == local_k.size() * columns &&
                    metrics.weight_address_resolutions == columns,
-               "native HP1 gather reports row-base resolution counts")) {
+               "native MXINT gather reports row-base resolution counts")) {
         return false;
     }
 
@@ -3031,7 +3029,7 @@ bool test_rmd_weight_gather() {
                        args, block_id, &block_local_k, 1, 0, 1, tile.data(), ggml::gemmini::rmd::kArrayDim) ==
                            ggml::gemmini::rmd::RmdStatus::success &&
                        tile[0] == h1[block_id].qs[block_local_k],
-                   "native HP1 gather preserves K=31/32/64 boundaries")) {
+                   "native MXINT gather preserves K=31/32/64 boundaries")) {
             return false;
         }
     }
@@ -3041,7 +3039,7 @@ bool test_rmd_weight_gather() {
                    args, 2, &last_native_k, 1, 0, 1, tile.data(), ggml::gemmini::rmd::kArrayDim) ==
                        ggml::gemmini::rmd::RmdStatus::success &&
                    tile[0] == h1[2].qs[31],
-               "native HP1 gather preserves K=95 boundary"))
+               "native MXINT gather preserves K=95 boundary"))
         return false;
     auto partial_native      = args;
     partial_native.K         = 65;
@@ -3050,7 +3048,7 @@ bool test_rmd_weight_gather() {
                    partial_native, 2, &last_native_k, 1, 0, 1, tile.data(), ggml::gemmini::rmd::kArrayDim) ==
                        ggml::gemmini::rmd::RmdStatus::unsupported_route &&
                    tile == native_before,
-               "native HP1 rejects unaligned K=65 without output publication"))
+               "native MXINT rejects unaligned K=65 without output publication"))
         return false;
     std::vector<elem_t> partial_weights(columns * 65);
     for (size_t j = 0; j < columns; ++j)
@@ -3101,7 +3099,7 @@ bool test_rmd_weight_gather() {
                        unchanged_metrics.weight_baseline_address_resolutions &&
                    metrics.weight_address_resolutions ==
                        unchanged_metrics.weight_address_resolutions,
-               "failed HP1 gather preserves destination and metrics")) {
+               "failed MXINT gather preserves destination and metrics")) {
         return false;
     }
 
@@ -3330,7 +3328,7 @@ bool run_rmd_gather_benchmark(const std::filesystem::path & json_path, double ma
     constexpr uint32_t                 block_count = 2;
     constexpr std::array<uint16_t, 10> local_k     = {0, 3, 7, 9, 12, 16, 21, 24, 27, 31};
 
-    std::vector<block_q8_hp1> h1(columns * block_count);
+    std::vector<block_mxint8> h1(columns * block_count);
     for (size_t j = 0; j < columns; ++j) {
         for (size_t block = 0; block < block_count; ++block) {
             for (size_t k = 0; k < QK8_0; ++k) {
@@ -3344,15 +3342,15 @@ bool run_rmd_gather_benchmark(const std::filesystem::path & json_path, double ma
     ggml_gemmini_args_t args{};
     args.J                     = columns;
     args.K                     = logical_k;
-    args.weight_format         = ggml_gemmini_args_t::weight_format_t::q8_hp1;
-    args.q8_hp1_blocks         = h1.data();
-    args.q8_hp1_block_count    = h1.size();
-    args.q8_hp1_blocks_per_row = block_count;
-    args.native_weight_bytes   = h1.size() * sizeof(block_q8_hp1);
+    args.weight_format         = ggml_gemmini_args_t::weight_format_t::mxint8;
+    args.mxint8_blocks         = h1.data();
+    args.mxint8_block_count    = h1.size();
+    args.mxint8_blocks_per_row = block_count;
+    args.native_weight_bytes   = h1.size() * sizeof(block_mxint8);
     args.block_size_k          = QK8_0;
 
     std::vector<GatherBenchResult> results;
-    results.push_back(benchmark_gather_layout("q8_hp1", args, block_count, local_k));
+    results.push_back(benchmark_gather_layout("mxint8", args, block_count, local_k));
 
     constexpr size_t    jxk_stride = logical_k + 7;
     constexpr size_t    kxj_stride = columns + 9;
@@ -3513,7 +3511,7 @@ bool profile_output_routing(const std::filesystem::path & expected, bool invalid
 bool test_compiled_width_rmd_suite() {
 #if GGML_GEMMINI_ACTIVATION_BITS == 8 && GGML_GEMMINI_WEIGHT_BITS == 8
     return test_rmd_cpu_ws_routes() && test_q8_srmd_software_ws_routing() &&
-           test_q8_hp1_srmd_reference_and_routing() && test_rmd_cpu_direct_parity() &&
+           test_mxint8_srmd_reference_and_routing() && test_rmd_cpu_direct_parity() &&
            test_rmd_lane_partition() && test_rmd_weight_gather();
 #else
     return true;
@@ -3650,7 +3648,7 @@ int main(int argc, char ** argv) {
     const bool known = case_name == "all" || case_name == "baseline" || case_name == "dispatch" ||
                        case_name == "rmd-routes" || case_name == "q8-srmd-software-ws" ||
                        case_name == "rmd-ws-contract-probe" ||
-                       case_name == "hp1-srmd-software-ws" || case_name == "rmd-direct-parity" ||
+                       case_name == "mxint-srmd-software-ws" || case_name == "rmd-direct-parity" ||
                        case_name == "direct-executor" || case_name == "rmd-gather" ||
                        case_name == "stripe-geometry" || case_name == "meta-rho" ||
                        case_name == "non-outlier-clipping" || case_name == "outlier-limb" ||
@@ -3674,7 +3672,7 @@ int main(int argc, char ** argv) {
         (case_name == "dispatch" && test_dispatch_modes()) ||
         (case_name == "rmd-routes" && test_rmd_cpu_ws_routes()) ||
         (case_name == "q8-srmd-software-ws" && test_q8_srmd_software_ws_routing()) ||
-        (case_name == "hp1-srmd-software-ws" && test_q8_hp1_srmd_reference_and_routing()) ||
+        (case_name == "mxint-srmd-software-ws" && test_mxint8_srmd_reference_and_routing()) ||
         (case_name == "rmd-ws-contract-probe" && test_rmd_ws_contract_probe()) ||
         (case_name == "rmd-direct-parity" && test_rmd_cpu_direct_parity() &&
          test_rmd_lane_partition()) ||

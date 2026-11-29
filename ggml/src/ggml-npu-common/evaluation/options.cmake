@@ -1,7 +1,7 @@
 # CUDA accuracy evaluation is separate from stock GGML_CUDA and NPU transport.
 option(GGML_GEMMINI_CUDA_CPU_EXACT           "ggml: CUDA A4/A8 compute inside the Gemmini CPU graph" OFF)
 option(GGML_GEMMINI_CUDA_RTN                 "ggml: CUDA RTN and FP16 matmuls inside the host graph" OFF)
-option(GGML_GEMMINI_CUDA_RTN_ATTENTION       "ggml: baseline CUDA FP attention with CPU-exact HP1 GEMM" OFF)
+option(GGML_GEMMINI_CUDA_RTN_ATTENTION       "ggml: baseline CUDA FP attention with CPU-exact MXINT GEMM" OFF)
 if (GGML_GEMMINI_CUDA_RTN_ATTENTION AND NOT GGML_GEMMINI_CUDA_CPU_EXACT)
     message(FATAL_ERROR "RTN attention reuse requires GGML_GEMMINI_CUDA_CPU_EXACT=ON")
 endif()

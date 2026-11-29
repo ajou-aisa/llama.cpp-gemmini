@@ -18,7 +18,7 @@
 //      injected emulator failures; no partial commit; repeated runs identical;
 //      the existing tile selection untouched
 //   I  host integration: real ExSIA stripes and packets of a GGML node (RMD ON)
-//      and the prepared Q8_HP1 weight, with the paired plan and with the
+//      and the prepared MXINT8 weight, with the paired plan and with the
 //      STRIPE_PIPELINE plan frozen; LEGACY_F32 == pipeline_golden bitwise
 
 #include "support/paired-support.hpp"
@@ -355,13 +355,13 @@ struct node {
     ggml_tensor *    w = nullptr;
     ggml_tensor *    x = nullptr;
     ggml_tensor *    y = nullptr;
-    hp1_weight       weight;
+    prepared_weight       weight;
     bool             ok = false;
 
     node(size_t M_, size_t N_, size_t K_, uint32_t seed) : M(M_), N(N_), K(K_) {
         ggml_init_params ip = { (M * K + N * K) * 8 + 4 * 1024 * 1024, nullptr, false };
         ctx.reset(ggml_init(ip));
-        w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_HP1, (int64_t) K, (int64_t) N);
+        w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_MXINT8, (int64_t) K, (int64_t) N);
         x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, (int64_t) K, (int64_t) M);
         y = ggml_mul_mat(ctx.get(), w, x);
         std::mt19937                    rng(seed);
@@ -373,7 +373,7 @@ struct node {
                 wf[n * K + k] = nd(rng) * mag[(k / 32 + n) % 4];
             }
         }
-        ggml_quantize_chunk(GGML_TYPE_Q8_HP1, wf.data(), w->data, 0, (int64_t) N, (int64_t) K, nullptr);
+        ggml_quantize_chunk(GGML_TYPE_MXINT8, wf.data(), w->data, 0, (int64_t) N, (int64_t) K, nullptr);
         float * v = static_cast<float *>(x->data);
         for (size_t m = 0; m < M; ++m) {
             for (size_t k = 0; k < K; ++k) {
@@ -385,11 +385,11 @@ struct node {
         }
         potal_tile_plan    plan;
         npu_matmul_args args;
-        hp1_shape          s = { (int64_t) M, (int64_t) N, (int64_t) K };
+        matmul_shape          s = { (int64_t) M, (int64_t) N, (int64_t) K };
         ok = potal_tile_select(M, N, K, 32 / PD, &plan) == POTAL_OK &&
              init_args(w, y, s, "gpt2", "paired-integration", ggml::npu::residual::ResidualRoute::ws_packet, plan,
                        args) &&
-             weight.allocate((int64_t) N, (int64_t) K) && prepare_weight(args, weight) == quants::weight::hp1::status::ok;
+             weight.allocate((int64_t) N, (int64_t) K) && prepare_weight(args, weight) == quants::weight::mxint::status::ok;
     }
 };
 
@@ -397,8 +397,8 @@ void integration(const std::string & name, node & nd, const paired_tile_plan & p
     // The ExSIA stripe height is the paired plan's: quantize with its tiles.
     potal_tile_plan     exsia_plan;
     npu_matmul_args args;
-    hp1_operands        o;
-    hp1_shape           s = { (int64_t) nd.M, (int64_t) nd.N, (int64_t) nd.K };
+    matmul_operands        o;
+    matmul_shape           s = { (int64_t) nd.M, (int64_t) nd.N, (int64_t) nd.K };
     bool ok = potal_frozen_plan(nd.M, nd.N, nd.K, plan.tile_I, plan.tile_J, plan.tile_K, 32 / PD, &exsia_plan) ==
                   POTAL_OK &&
               init_args(nd.w, nd.y, s, "gpt2", "paired-integration", ggml::npu::residual::ResidualRoute::ws_packet,

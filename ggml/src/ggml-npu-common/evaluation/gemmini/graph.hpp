@@ -3,17 +3,17 @@
 #if defined(GGML_GEMMINI_CUDA_CPU_EXACT)
 #include "ggml-gemmini.h"
 #include "../cuda-exact/ggml-cuda-cpu-exact.h"
-#include "../cuda-exact/ggml-cuda-hp1-scu.h"
+#include "../cuda-exact/ggml-cuda-mxint-scu.h"
 #if defined(GGML_GEMMINI_CUDA_RTN_ATTENTION)
 #include "../cuda-rtn/ggml-cuda-rtn.h"
 #endif
 namespace gemmini_gpu {
 constexpr auto enabled = ggml_cuda_cpu_exact_int_enabled;
 constexpr auto int_dot = ggml_cuda_cpu_exact_int_dot;
-constexpr auto hp1_dot = ggml_cuda_cpu_exact_hp1_dot;
-constexpr auto hp1_residual = ggml_cuda_cpu_exact_hp1_residual;
-inline uint64_t int_launches() { return ggml_cuda_cpu_exact_int_launches() + ggml_cuda_hp1_scu_stats().main_launches; }
-inline uint64_t residual_launches() { return ggml_cuda_cpu_exact_residual_launches() + ggml_cuda_hp1_scu_stats().residual_launches; }
+constexpr auto mxint_dot = ggml_cuda_cpu_exact_mxint_dot;
+constexpr auto mxint_residual = ggml_cuda_cpu_exact_mxint_residual;
+inline uint64_t int_launches() { return ggml_cuda_cpu_exact_int_launches() + ggml_cuda_mxint_scu_stats().main_launches; }
+inline uint64_t residual_launches() { return ggml_cuda_cpu_exact_residual_launches() + ggml_cuda_mxint_scu_stats().residual_launches; }
 inline bool attention_is_rtn() {
 #if defined(GGML_GEMMINI_CUDA_RTN_ATTENTION)
     return ggml_cuda_rtn_enabled();
@@ -25,7 +25,7 @@ inline bool attention_supported(const ggml_tensor * op) {
     // Explicit PoTal attention keeps develop's quantized attention executor.
     if (op && ggml_gemmini_get_attention_role(op) != GGML_GEMMINI_ATTENTION_NONE) return false;
 #if defined(GGML_GEMMINI_CUDA_RTN_ATTENTION)
-    // Keep the baseline attention on CUDA even when HP1 main GEMM is the CPU reference.
+    // Keep the baseline attention on CUDA even when MXINT main GEMM is the CPU reference.
     if (attention_is_rtn()) return op && op->src[1] &&
         (op->src[1]->ne[2] > 1 || op->src[1]->ne[3] > 1) && ggml_cuda_rtn_supported(op);
 #endif

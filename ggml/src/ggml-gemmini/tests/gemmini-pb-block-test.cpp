@@ -1,4 +1,5 @@
 #include "../pb/pb-exec.hpp"
+#include "pb-multicore-env.hpp"
 #include "../matmul/dense.hpp"
 #include "../../ggml-npu-common/quantization/activation/block/block.hpp"
 #include "matmul/execution.hpp"
@@ -234,7 +235,7 @@ void linear_case() {
             check(bits(meta.scales[i * f.blocks + block]) == bits(f.sa[i * f.blocks + block]),
                   "independent activation scale bits");
     }
-    std::vector<block_q8_hp1> weights(f.j * f.blocks);
+    std::vector<block_mxint8> weights(f.j * f.blocks);
     for (size_t j = 0; j < f.j; ++j)
         for (size_t block = 0; block < f.blocks; ++block) {
             auto & weight = weights[j * f.blocks + block];
@@ -242,9 +243,9 @@ void linear_case() {
             weight.m = (j == 0 && block == 1) ? INT16_MIN : int16_t((j + block) % 6);
             for (size_t p = 0; p < 32; ++p) weight.qs[p] = f.b[j * f.k + block * 32 + p];
         }
-    args.weight_format = ggml_gemmini_args_t::weight_format_t::q8_hp1;
-    args.q8_hp1_blocks = weights.data();
-    args.q8_hp1_block_count = weights.size(); args.q8_hp1_blocks_per_row = f.blocks;
+    args.weight_format = ggml_gemmini_args_t::weight_format_t::mxint8;
+    args.mxint8_blocks = weights.data();
+    args.mxint8_block_count = weights.size(); args.mxint8_blocks_per_row = f.blocks;
     args.native_weight_bytes = weights.size() * sizeof(weights[0]);
     args.blocks_per_row = args.blocks_K = f.blocks; args.blocks_J = f.j;
     args.block_size_k = 32; args.sA = args.sB = f.k;
@@ -296,6 +297,7 @@ void linear_case() {
 } // namespace
 
 int main() {
+    const bool multicore = pb_test_start_multicore();
     auto multi = patterned(67, 101, 77);
     core_case(multi);
     auto whole = patterned(65, 97, 96);
@@ -374,5 +376,6 @@ int main() {
     nan_source.nb[2] = nan_source.nb[3] = 64 * sizeof(float);
     check(!act::block::quantize_mxint(&nan_source, nan_args), "non-finite activation rejected by the quantizer");
     std::printf("gemmini-pb-block-test: PASS checks=%llu\n", static_cast<unsigned long long>(checks));
+    pb_test_finish_multicore(multicore);
     return 0;
 }

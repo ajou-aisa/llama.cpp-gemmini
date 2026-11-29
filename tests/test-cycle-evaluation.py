@@ -217,7 +217,7 @@ def test_lane_packing_never_merges_concurrent_threads() -> None:
 # Publication (fail closed)
 
 WORKLOAD: Record = {"model_sha256": "m", "input_tokens_sha256": "i", "generated_tokens_sha256": "g",
-                    "profile": "a8w8-d32-hp1"}
+                    "profile": "a8w8-d32-mxint"}
 
 
 def test_reconstruction_keeps_the_target_latency_deficiency_marker() -> None:

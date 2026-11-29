@@ -6,22 +6,22 @@
 //      (LoopMatmul, PoTalSCU, PoTalScaleMemory, AccPipe) vs the independent
 //      integer golden reference_gemm_i32(): multi-I/J/K tiles, K chunks,
 //      padding, zero carriers, saturation, scale slot release, fail-stop
-//   C  Q8_HP1 validation and unpacking (Gemmini weight reader, HP1 SCU domain)
+//   C  MXINT8 validation and unpacking (Gemmini weight reader, MXINT SCU domain)
 //   D  the configured activation dispatcher (GGML_GEMMINI_ACTIVATION_QUANT):
 //      metadata kind and route, never replaced by TENSOR; TENSOR scale rules
 //      when TENSOR with compensation OFF is configured
 //   E  the configured pipeline end to end on the emulator vs the golden
 //   G  every activation algorithm (TENSOR, TOKEN, BLOCK, STRIPE, EXSIA) through
 //      its own quantizer and route: integer-domain golden from the raw
-//      metadata, and the algorithm's own dequantization x dequantized HP1
+//      metadata, and the algorithm's own dequantization x dequantized MXINT
 //   H  error compensation as configured (GGML_GEMMINI_ENABLE_RMD): OFF captures
 //      and executes nothing; ON captures, corrects and merges (cpu_direct),
 //      and a ws_packet payload fails instead of being dropped
 //   I  scale generation wrap over more than POTAL_GENERATION_MAX invocations
-//   F  GGML contract: supports_op, no CPU fallback for Q8_HP1, no fake success
+//   F  GGML contract: supports_op, no CPU fallback for MXINT8, no fake success
 //
 // The emulator is a test double for the accelerator; passing here proves the
-// software contract, not the hardware. Hardware: potal-hp1-smoke on FireSim.
+// software contract, not the hardware. Hardware: potal-mxint-smoke on FireSim.
 
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -45,9 +45,9 @@
 #include "../../ggml-npu-common/quantization/activation/stripe/stripe.hpp"
 #include "../../ggml-npu-common/quantization/activation/tensor/tensor.hpp"
 #include "../../ggml-npu-common/quantization/activation/token/token.hpp"
-#include "../../ggml-npu-common/quantization/common/hp1_scu.hpp"
+#include "../../ggml-npu-common/quantization/common/mxint_scu.hpp"
 
-#include "ggml-quants.h" // block_q8_hp1 (ggml-common.h), Q8_HP1 reference quant/dequant
+#include "ggml-quants.h" // block_mxint8 (ggml-common.h), MXINT8 reference quant/dequant
 
 #include <algorithm>
 #include <cmath>
@@ -65,7 +65,7 @@
 #include <vector>
 
 using namespace ggml::potal;
-namespace hp1 = ggml::potal::quants::weight::hp1;
+namespace mxint = ggml::potal::quants::weight::mxint;
 namespace gq  = ggml::npu::quants;
 
 // NPU_D is the <gemmini_params.h> macro, i.e. the selected PoTal parameter header.
@@ -169,16 +169,16 @@ void test_tile_select() {
 using potal_test::emulator;
 
 // gemmini.h argument list of the one request the PoTal path implements.
-potal_status tiled(size_t M, size_t N, size_t K, const hp1_operands & o, potal_ws_session & session,
+potal_status tiled(size_t M, size_t N, size_t K, const matmul_operands & o, potal_ws_session & session,
                    potal_tile_plan * plan, const void * D = nullptr, int act = POTAL_NO_ACTIVATION,
                    bool transpose_B = false, bool full_C = true) {
-    const potal_scale_operand scales = { o.carriers, o.cstride, hp1::block_k };
+    const potal_scale_operand scales = { o.carriers, o.cstride, mxint::block_k };
     return potal_tiled_matmul_auto(M, N, K, o.a, o.b, D, o.c, o.lda, o.ldb, 0, o.ldc, POTAL_MVIN_SCALE_IDENTITY,
                                    POTAL_MVIN_SCALE_IDENTITY, 0, act, POTAL_ACC_SCALE_IDENTITY, 0, false, false,
                                    transpose_B, full_C, false, 0, POTAL_WS, scales, session, plan);
 }
 
-void fill_operands(hp1_operands & o, size_t M, size_t N, size_t K, std::mt19937 & rng, int carrier_mode) {
+void fill_operands(matmul_operands & o, size_t M, size_t N, size_t K, std::mt19937 & rng, int carrier_mode) {
     std::uniform_int_distribution<int> q(-128, 127);
     std::uniform_int_distribution<int> shift(0, 6);
     for (size_t m = 0; m < M; ++m) {
@@ -191,7 +191,7 @@ void fill_operands(hp1_operands & o, size_t M, size_t N, size_t K, std::mt19937 
             o.own.b[k * o.ldb + n] = (int8_t) q(rng);
         }
     }
-    for (size_t b = 0; b < K / hp1::block_k; ++b) {
+    for (size_t b = 0; b < K / mxint::block_k; ++b) {
         for (size_t n = 0; n < N; ++n) {
             uint32_t c = (uint32_t) shift(rng);
             if (carrier_mode == 1 && (b + n) % 7 == 0) {
@@ -212,7 +212,7 @@ void test_tiled_execution() {
         int    carriers;
     };
     const shape shapes[] = {
-        { NPU_D, NPU_D, 32, 0 }, // the validated single GEMM on either HP1 geometry
+        { NPU_D, NPU_D, 32, 0 }, // the validated single GEMM on either MXINT geometry
         { NPU_D, NPU_D, 96, 1 }, // beyond the bounded two-NPU_D legacy API: LOOP_WS
         { 5, 40, 96, 1 },    // padding in I and J
         { 37, 100, 640, 0 }, // multi-I/J, padded
@@ -222,11 +222,11 @@ void test_tiled_execution() {
         { 1, 300, 768, 1 },  // decode-like: one token
     };
     for (const shape & s : shapes) {
-        hp1_operands o;
+        matmul_operands o;
         const bool   alloc = o.allocate({ (int64_t) s.m, (int64_t) s.n, (int64_t) s.k });
         fill_operands(o, s.m, s.n, s.k, rng, s.carriers);
         std::vector<int32_t> want(s.m * o.ldc, 0);
-        reference_gemm_i32(o.a, o.lda, o.b, o.ldb, o.carriers, o.cstride, hp1::block_k, s.m, s.n, s.k, want.data(),
+        reference_gemm_i32(o.a, o.lda, o.b, o.ldb, o.carriers, o.cstride, mxint::block_k, s.m, s.n, s.k, want.data(),
                            o.ldc);
 
         emulator         emu;
@@ -270,7 +270,7 @@ void test_tiled_execution() {
 
     // Fail-stop: SCALE_WRITE failure -> nothing issued, written entries released, session disabled.
     {
-        hp1_operands o;
+        matmul_operands o;
         o.allocate({ 16, 64, 64 });
         fill_operands(o, 16, 64, 64, rng, 0);
         emulator emu;
@@ -287,7 +287,7 @@ void test_tiled_execution() {
     }
     // Fail-stop: FENCE failure -> fatal, scales kept (the GEMM may still run).
     {
-        hp1_operands o;
+        matmul_operands o;
         o.allocate({ 16, 16, 64 });
         fill_operands(o, 16, 16, 64, rng, 0);
         emulator emu;
@@ -301,7 +301,7 @@ void test_tiled_execution() {
     }
     // Unsupported Gemmini features are refused before any command.
     {
-        hp1_operands o;
+        matmul_operands o;
         o.allocate({ 16, 16, 32 });
         fill_operands(o, 16, 16, 32, rng, 0);
         emulator         emu;
@@ -317,7 +317,7 @@ void test_tiled_execution() {
     }
     // Invalid carrier: refused before any SCALE_WRITE.
     {
-        hp1_operands o;
+        matmul_operands o;
         o.allocate({ 16, 16, 32 });
         fill_operands(o, 16, 16, 32, rng, 0);
         o.own.carriers[3] = 32768;
@@ -330,30 +330,31 @@ void test_tiled_execution() {
     }
 }
 
-// ---- C: Q8_HP1 (weight reader copied from Gemmini + PoTal row checks) ----------
+// ---- C: MXINT8 (weight reader copied from Gemmini + PoTal row checks) ----------
 
-std::vector<block_q8_hp1> quantize_rows(const std::vector<float> & w, size_t N, size_t K) {
-    std::vector<block_q8_hp1> blocks(N * K / QK8_HP);
+std::vector<block_mxint8> quantize_rows(const std::vector<float> & w, size_t N, size_t K) {
+    std::vector<block_mxint8> blocks(N * K / QK8_HP);
     for (size_t n = 0; n < N; ++n) {
-        quantize_row_q8_hp1_ref(w.data() + n * K, blocks.data() + n * (K / QK8_HP), (int64_t) K);
+        quantize_row_mxint8_ref(w.data() + n * K, blocks.data() + n * (K / QK8_HP), (int64_t) K);
     }
     return blocks;
 }
 
-npu_matmul_args hp1_args(const std::vector<block_q8_hp1> & blocks, size_t N, size_t K) {
+npu_matmul_args mxint_args(const std::vector<block_mxint8> & blocks, size_t N, size_t K) {
     npu_matmul_args args;
-    args.weight_format         = npu_matmul_args::weight_format_t::q8_hp1;
+    args.weight_format         = npu_matmul_args::weight_format_t::mxint8;
     args.block_size_k          = QK8_HP;
     args.J                     = N;
     args.K                     = K;
-    args.q8_hp1_blocks         = blocks.data();
-    args.q8_hp1_blocks_per_row = K / QK8_HP;
-    args.q8_hp1_block_count    = N * (K / QK8_HP);
-    args.native_weight_bytes   = blocks.size() * sizeof(block_q8_hp1);
+    args.mxint8_blocks         = blocks.data();
+    args.mxint8_blocks_per_row = K / QK8_HP;
+    args.mxint8_block_count    = N * (K / QK8_HP);
+    args.native_weight_bytes   = blocks.size() * sizeof(block_mxint8);
     return args;
 }
 
-bool same_hp1_stats(const hp1::stats & a, const hp1::stats & b) {
+#ifndef POTAL_W4A4
+bool same_mxint_stats(const mxint::stats & a, const mxint::stats & b) {
     return a.blocks == b.blocks && a.zero_blocks == b.zero_blocks && a.shift_blocks == b.shift_blocks &&
            a.zero_rows == b.zero_rows && a.min_m == b.min_m && a.max_m == b.max_m &&
            std::memcmp(&a.sum_m, &b.sum_m, sizeof(double)) == 0 &&
@@ -361,27 +362,27 @@ bool same_hp1_stats(const hp1::stats & a, const hp1::stats & b) {
            std::memcmp(&a.max_channel_scale, &b.max_channel_scale, sizeof(float)) == 0;
 }
 
-void test_hp1_error_precedence() {
+void test_mxint_error_precedence() {
     using RS = gq::wreader::WeightReaderStatus;
     constexpr size_t N = 3, K = 128, nb = K / QK8_HP, ldb = 7, cs = 5;
-    std::vector<block_q8_hp1> blocks(N * nb);
+    std::vector<block_mxint8> blocks(N * nb);
     for (size_t n = 0; n < N; ++n) {
         for (size_t b = 0; b < nb; ++b) {
             blocks[n * nb + b].channel_scale = float(n + 1);
             blocks[n * nb + b].m = int16_t(b);
         }
     }
-    const hp1::stats sentinel = { 91, 92, 93, 94, -95, 96, 97.0, 98.0f, 99.0f };
-    const auto expect = [&](const std::string & name, auto mutate, hp1::status want, RS want_reader,
+    const mxint::stats sentinel = { 91, 92, 93, 94, -95, 96, 97.0, 98.0f, 99.0f };
+    const auto expect = [&](const std::string & name, auto mutate, mxint::status want, RS want_reader,
                             size_t written_blocks) {
         auto bad = blocks;
         mutate(bad);
         std::vector<int8_t> B(K * ldb, 90);
         std::vector<uint32_t> carriers(nb * cs, 0xdeadbeefu);
         std::vector<float> scales(cs, -9.0f);
-        hp1::stats st = sentinel;
+        mxint::stats st = sentinel;
         RS reader = RS::UnsupportedFormat;
-        const auto got = hp1::unpack(hp1_args(bad, N, K), B.data(), ldb, carriers.data(), cs, scales.data(),
+        const auto got = mxint::unpack(mxint_args(bad, N, K), B.data(), ldb, carriers.data(), cs, scales.data(),
                                      &st, &reader);
         bool partial = std::all_of(B.begin(), B.end(), [](int8_t v) { return v == 90; });
         for (size_t n = 0; n < cs; ++n) {
@@ -394,8 +395,8 @@ void test_hp1_error_precedence() {
                 partial = partial && carriers[b * cs + n] == carrier;
             }
         }
-        check("C HP1 precedence / sentinels / partial outputs: " + name,
-              got == want && reader == want_reader && same_hp1_stats(st, sentinel) && partial);
+        check("C MXINT precedence / sentinels / partial outputs: " + name,
+              got == want && reader == want_reader && same_mxint_stats(st, sentinel) && partial);
     };
     for (bool mismatch : { false, true }) {
         for (int fault = 0; fault < 3; ++fault) {
@@ -410,34 +411,35 @@ void test_hp1_error_precedence() {
                        if (fault == 0) b[9].padding[1] = 1;
                        if (fault == 1) b[9].channel_scale = std::nanf("");
                        if (fault == 2) b[9].m = -1;
-                   }, hp1::status::metadata, RS::InvalidMetadata, 0);
+                   }, mxint::status::metadata, RS::InvalidMetadata, 0);
         }
     }
     expect("early mismatch + later negative row", [](auto & b) {
         b[1].channel_scale *= 2.0f;
         for (size_t i = nb; i < 2 * nb; ++i) b[i].channel_scale = -2.0f;
-    }, hp1::status::scale_mismatch, RS::Success, 1);
+    }, mxint::status::scale_mismatch, RS::Success, 1);
     expect("later negative row", [](auto & b) {
         for (size_t i = nb; i < 2 * nb; ++i) b[i].channel_scale = -2.0f;
-    }, hp1::status::channel_scale, RS::Success, nb);
+    }, mxint::status::channel_scale, RS::Success, nb);
     expect("later mismatch after completed row", [](auto & b) { b[nb + 1].channel_scale *= 2.0f; },
-           hp1::status::scale_mismatch, RS::Success, nb + 1);
+           mxint::status::scale_mismatch, RS::Success, nb + 1);
     expect("signed scale bit mismatch", [](auto & b) { b[1].channel_scale = -1.0f; },
-           hp1::status::scale_mismatch, RS::Success, 1);
+           mxint::status::scale_mismatch, RS::Success, 1);
     expect("+0 / -0 bit mismatch", [](auto & b) {
         for (size_t i = 0; i < nb; ++i) { b[i].channel_scale = 0.0f; b[i].m = INT16_MIN; }
         b[1].channel_scale = -0.0f;
-    }, hp1::status::scale_mismatch, RS::Success, 1);
+    }, mxint::status::scale_mismatch, RS::Success, 1);
     expect("-0 with zero carriers", [](auto & b) {
         for (size_t i = 0; i < nb; ++i) { b[i].channel_scale = -0.0f; b[i].m = INT16_MIN; }
-    }, hp1::status::channel_scale, RS::Success, 0);
+    }, mxint::status::channel_scale, RS::Success, 0);
     expect("+0 with m=0", [](auto & b) {
         for (size_t i = 0; i < nb; ++i) { b[i].channel_scale = 0.0f; b[i].m = INT16_MIN; }
         b[0].m = 0;
-    }, hp1::status::channel_scale, RS::Success, 0);
+    }, mxint::status::channel_scale, RS::Success, 0);
 }
 
-void test_hp1() {
+#endif
+void test_mxint() {
     const size_t       N = 24, K = 128;
     std::vector<float> w(N * K);
     std::mt19937       rng(7);
@@ -455,28 +457,28 @@ void test_hp1() {
     for (size_t k = 0; k < K; ++k) {
         w[5 * K + k] = 0.0f; // zero row 5
     }
-    std::vector<block_q8_hp1> blocks = quantize_rows(w, N, K);
+    std::vector<block_mxint8> blocks = quantize_rows(w, N, K);
 
     const size_t          ldb = 64, cs = 32;
     std::vector<int8_t>   B(K * ldb, 0);
     std::vector<uint32_t> carriers((K / 32) * cs, 0);
     std::vector<float>    scale(N, 0.0f);
-    hp1::stats            st;
-    const hp1::status     s = hp1::unpack(hp1_args(blocks, N, K), B.data(), ldb, carriers.data(), cs, scale.data(), &st);
-    bool                  fields = s == hp1::status::ok;
+    mxint::stats            st;
+    const mxint::status     s = mxint::unpack(mxint_args(blocks, N, K), B.data(), ldb, carriers.data(), cs, scale.data(), &st);
+    bool                  fields = s == mxint::status::ok;
     bool                  dequant = true;
     bool                  distinct_m = false;
     for (size_t n = 0; n < N && fields; ++n) {
         std::vector<float> ref(K);
-        dequantize_row_q8_hp1(blocks.data() + n * (K / 32), ref.data(), (int64_t) K);
+        dequantize_row_mxint8(blocks.data() + n * (K / 32), ref.data(), (int64_t) K);
         for (size_t b = 0; b < K / 32; ++b) {
-            const block_q8_hp1 & blk = blocks[n * (K / 32) + b];
+            const block_mxint8 & blk = blocks[n * (K / 32) + b];
             const uint32_t       c   = carriers[b * cs + n];
             fields = fields && (blk.m == INT16_MIN ? c == POTAL_CARRIER_ZERO : c == (uint32_t) blk.m);
             distinct_m = distinct_m || (b > 0 && blk.m != blocks[n * (K / 32)].m);
             for (size_t i = 0; i < 32; ++i) {
                 fields = fields && B[(b * 32 + i) * ldb + n] == blk.qs[i];
-                // qs * channel_scale * 2^m, the HP1 value the SCU path computes.
+                // qs * channel_scale * 2^m, the MXINT value the SCU path computes.
                 const float v = c == POTAL_CARRIER_ZERO ? 0.0f :
                                     (float) blk.qs[i] * std::ldexp(scale[n], (int) c);
                 dequant = dequant && v == ref[b * 32 + i];
@@ -484,58 +486,58 @@ void test_hp1() {
         }
         fields = fields && std::memcmp(&scale[n], &blocks[n * (K / 32)].channel_scale, sizeof(float)) == 0;
     }
-    check("C HP1 unpack: qs -> B[k][n], m -> carrier, INT16_MIN -> zero carrier, channel_scale per column", fields);
-    check("C HP1 qs * channel_scale * 2^carrier == dequantize_row_q8_hp1", dequant);
-    check("C HP1 rows carry different exponents across blocks", distinct_m && st.max_m > st.min_m);
-    check("C HP1 stats: zero blocks and zero row counted", st.zero_rows == 1 && st.zero_blocks >= 1 + K / 32);
+    check("C MXINT unpack: qs -> B[k][n], m -> carrier, INT16_MIN -> zero carrier, channel_scale per column", fields);
+    check("C MXINT qs * channel_scale * 2^carrier == dequantize_row_mxint8", dequant);
+    check("C MXINT rows carry different exponents across blocks", distinct_m && st.max_m > st.min_m);
+    check("C MXINT stats: zero blocks and zero row counted", st.zero_rows == 1 && st.zero_blocks >= 1 + K / 32);
 
-    const auto expect = [&](const char * name, hp1::status want, gq::wreader::WeightReaderStatus want_reader,
+    const auto expect = [&](const char * name, mxint::status want, gq::wreader::WeightReaderStatus want_reader,
                             auto mutate) {
-        std::vector<block_q8_hp1> bad = blocks;
+        std::vector<block_mxint8> bad = blocks;
         mutate(bad);
-        hp1::stats                          ignored;
+        mxint::stats                          ignored;
         gq::wreader::WeightReaderStatus reader = gq::wreader::WeightReaderStatus::Success;
-        const hp1::status got = hp1::unpack(hp1_args(bad, N, K), B.data(), ldb, carriers.data(), cs, scale.data(),
+        const mxint::status got = mxint::unpack(mxint_args(bad, N, K), B.data(), ldb, carriers.data(), cs, scale.data(),
                                             &ignored, &reader);
         if (got != want || reader != want_reader) {
-            std::fprintf(stderr, "[HP1_DIAG] case=%s got=%s expected=%s reader=%s expected_reader=%s\n", name,
-                         hp1::status_name(got), hp1::status_name(want),
+            std::fprintf(stderr, "[MXINT_DIAG] case=%s got=%s expected=%s reader=%s expected_reader=%s\n", name,
+                         mxint::status_name(got), mxint::status_name(want),
                          gq::wreader::weight_reader_status_name(reader),
                          gq::wreader::weight_reader_status_name(want_reader));
         }
-        check(std::string("C HP1 rejects ") + name, got == want && reader == want_reader);
+        check(std::string("C MXINT rejects ") + name, got == want && reader == want_reader);
     };
     using RS = gq::wreader::WeightReaderStatus;
-    expect("non-zero padding (reader)", hp1::status::metadata, RS::InvalidMetadata,
+    expect("non-zero padding (reader)", mxint::status::metadata, RS::InvalidMetadata,
            [](auto & b) { b[9].padding[1] = 1; });
-    expect("negative exponent (reader)", hp1::status::metadata, RS::InvalidMetadata, [](auto & b) { b[4].m = -1; });
-    expect("NaN channel scale (reader)", hp1::status::metadata, RS::InvalidMetadata,
+    expect("negative exponent (reader)", mxint::status::metadata, RS::InvalidMetadata, [](auto & b) { b[4].m = -1; });
+    expect("NaN channel scale (reader)", mxint::status::metadata, RS::InvalidMetadata,
            [](auto & b) { b[2].channel_scale = std::nanf(""); });
-    expect("Inf channel scale (reader)", hp1::status::metadata, RS::InvalidMetadata,
+    expect("Inf channel scale (reader)", mxint::status::metadata, RS::InvalidMetadata,
            [](auto & b) { b[3].channel_scale = std::numeric_limits<float>::infinity(); });
-    expect("carrier below range, m = INT16_MIN + 1 (reader)", hp1::status::metadata, RS::InvalidMetadata,
+    expect("carrier below range, m = INT16_MIN + 1 (reader)", mxint::status::metadata, RS::InvalidMetadata,
            [](auto & b) { b[6].m = INT16_MIN + 1; });
-    expect("accepts m = 0 and m = 32767 carriers", hp1::status::ok, RS::Success, [](auto & b) {
+    expect("accepts m = 0 and m = 32767 carriers", mxint::status::ok, RS::Success, [](auto & b) {
         b[0].m = 0;
         b[1].m = 32767;
     });
-    expect("channel scale mismatch inside a row", hp1::status::scale_mismatch, RS::Success,
+    expect("channel scale mismatch inside a row", mxint::status::scale_mismatch, RS::Success,
            [](auto & b) { b[1].channel_scale *= 2.0f; });
-    expect("negative channel scale", hp1::status::channel_scale, RS::Success,
+    expect("negative channel scale", mxint::status::channel_scale, RS::Success,
            [](auto & b) { for (size_t i = 0; i < 4; ++i) b[i].channel_scale = -1.0f; });
-    expect("zero channel scale with a non-zero block", hp1::status::channel_scale, RS::Success,
+    expect("zero channel scale with a non-zero block", mxint::status::channel_scale, RS::Success,
            [](auto & b) { b[5 * 4 + 1].m = 0; });
-    hp1::stats        ignored;
-    npu_matmul_args short_k = hp1_args(blocks, N, K);
+    mxint::stats        ignored;
+    npu_matmul_args short_k = mxint_args(blocks, N, K);
     short_k.K                   = 100;
-    const hp1::status   short_s = hp1::unpack(short_k, B.data(), ldb, carriers.data(), cs, scale.data(), &ignored);
-    check("C HP1 rejects K not a multiple of 32 (storage contract)",
-          short_s == hp1::status::route || short_s == hp1::status::metadata);
+    const mxint::status   short_s = mxint::unpack(short_k, B.data(), ldb, carriers.data(), cs, scale.data(), &ignored);
+    check("C MXINT rejects K not a multiple of 32 (storage contract)",
+          short_s == mxint::status::route || short_s == mxint::status::metadata);
     uint32_t carrier = 0;
-    check("C carrier encoding (hp1_scu.hpp)",
-          gq::hp1::encode_carrier(0, carrier) && carrier == 0 && gq::hp1::encode_carrier(32767, carrier) &&
-              carrier == 32767 && gq::hp1::encode_carrier(INT16_MIN, carrier) &&
-              carrier == POTAL_CARRIER_ZERO && !gq::hp1::encode_carrier(-5, carrier));
+    check("C carrier encoding (mxint_scu.hpp)",
+          gq::mxint::encode_carrier(0, carrier) && carrier == 0 && gq::mxint::encode_carrier(32767, carrier) &&
+              carrier == 32767 && gq::mxint::encode_carrier(INT16_MIN, carrier) &&
+              carrier == POTAL_CARRIER_ZERO && !gq::mxint::encode_carrier(-5, carrier));
 }
 
 // ---- shared fixtures for D, E, G, H ------------------------------------------
@@ -579,23 +581,23 @@ algo configured_algo() {
     return algo::tensor;
 }
 
-// One F32 x Q8_HP1 MUL_MAT with staged weights and args as the backend sets them.
+// One F32 x MXINT8 MUL_MAT with staged weights and args as the backend sets them.
 struct mm_case {
     ggml_context_ptr ctx;
     ggml_tensor *    w = nullptr;
     ggml_tensor *    x = nullptr;
     ggml_tensor *    y = nullptr;
-    hp1_shape        s = {};
-    hp1_operands     o;
+    matmul_shape        s = {};
+    matmul_operands     o;
     npu_matmul_args args;
-    hp1::stats       ws;
+    mxint::stats       ws;
     bool             ok = false;
 
     // xf: M x K activations; weights N x K random with per-block magnitudes (distinct exponents).
     mm_case(int64_t M, int64_t N, int64_t K, const std::vector<float> & xf, ResidualRoute route, uint32_t seed) {
         ggml_init_params ip = { (size_t) (M * K + N * K) * 8 + 4 * 1024 * 1024, nullptr, false };
         ctx.reset(ggml_init(ip));
-        w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_HP1, K, N);
+        w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_MXINT8, K, N);
         x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, K, M);
         y = ggml_mul_mat(ctx.get(), w, x);
         std::mt19937                    rng(seed);
@@ -607,13 +609,13 @@ struct mm_case {
                 wf[n * K + k] = nd(rng) * mag[(k / 32 + n) % 4];
             }
         }
-        ggml_quantize_chunk(GGML_TYPE_Q8_HP1, wf.data(), w->data, 0, N, K, nullptr);
+        ggml_quantize_chunk(GGML_TYPE_MXINT8, wf.data(), w->data, 0, N, K, nullptr);
         std::memcpy(x->data, xf.data(), xf.size() * sizeof(float));
         potal_tile_plan plan;
-        ok = check_mul_mat_hp1(y, true, &s) == GGML_POTAL_REJECT_NONE &&
-             potal_tile_select((size_t) M, (size_t) N, (size_t) K, hp1::block_k / NPU_D, &plan) == POTAL_OK &&
+        ok = check_mul_mat_mxint(y, true, &s) == GGML_POTAL_REJECT_NONE &&
+             potal_tile_select((size_t) M, (size_t) N, (size_t) K, mxint::block_k / NPU_D, &plan) == POTAL_OK &&
              o.allocate(s) && init_args(w, y, s, "gpt2", "test", route, plan, args) &&
-             unpack_weights(args, o, &ws) == hp1::status::ok;
+             unpack_weights(args, o, &ws) == mxint::status::ok;
     }
 
     const float * out() const { return static_cast<const float *>(y->data); }
@@ -638,7 +640,7 @@ std::vector<float> random_activations(int64_t M, int64_t K, uint32_t seed, float
 }
 
 // The unmodified per-algorithm quantizer, exactly as quants/act/dispatch.cpp calls it.
-bool quantize_with(algo a, const ggml_tensor * x, npu_matmul_args & args, hp1_operands & o) {
+bool quantize_with(algo a, const ggml_tensor * x, npu_matmul_args & args, matmul_operands & o) {
     gq::reset_activation_quant_state(args);
     bool ok = false;
     switch (a) {
@@ -707,11 +709,11 @@ bool raw_scale(const npu_matmul_args & args, size_t m, size_t k, double & scale)
 // ACC accumulates).
 bool route_golden(const route_plan & route, const mm_case & c, std::vector<float> & want) {
     const npu_matmul_args & a = c.args;
-    const hp1_operands &        o = c.o;
+    const matmul_operands &        o = c.o;
     want.assign(a.I * a.J, 0.0f);
     std::vector<int32_t> g(o.m_pad * o.ldc, 0);
     if (!route.k_groups) {
-        reference_gemm_i32(o.a, o.lda, o.b, o.ldb, o.carriers, o.cstride, hp1::block_k, a.I, a.J, a.K, g.data(), o.ldc);
+        reference_gemm_i32(o.a, o.lda, o.b, o.ldb, o.carriers, o.cstride, mxint::block_k, a.I, a.J, a.K, g.data(), o.ldc);
         for (size_t m = 0; m < a.I; ++m) {
             double s = 0;
             if (!raw_scale(a, m, 0, s)) return false;
@@ -724,7 +726,7 @@ bool route_golden(const route_plan & route, const mm_case & c, std::vector<float
     std::vector<double> acc(a.I * a.J, 0.0);
     for (size_t k0 = 0; k0 < a.K; k0 += 32) {
         reference_gemm_i32(o.a + k0, o.lda, o.b + k0 * o.ldb, o.ldb, o.carriers + (k0 / 32) * o.cstride, o.cstride,
-                           hp1::block_k, a.I, a.J, 32, g.data(), o.ldc);
+                           mxint::block_k, a.I, a.J, 32, g.data(), o.ldc);
         for (size_t m = 0; m < a.I; ++m) {
             double s = 0;
             if (!raw_scale(a, m, k0, s)) return false;
@@ -745,7 +747,7 @@ std::vector<double> fp_reference(const mm_case & c, const std::vector<float> & x
     std::vector<double> r(I * J, 0.0);
     std::vector<float>  row(K);
     for (size_t n = 0; n < J; ++n) {
-        dequantize_row_q8_hp1(static_cast<const block_q8_hp1 *>(c.w->data) + n * (K / 32), row.data(), (int64_t) K);
+        dequantize_row_mxint8(static_cast<const block_mxint8 *>(c.w->data) + n * (K / 32), row.data(), (int64_t) K);
         for (size_t m = 0; m < I; ++m) {
             double v = 0;
             for (size_t k = 0; k < K; ++k) {
@@ -798,6 +800,28 @@ void test_configured_dispatcher() {
     route_plan none;
     npu_matmul_args empty;
     check("D no metadata -> no route", !select_route(empty, none));
+
+    for (uint8_t bits : {uint8_t{4}, uint8_t{8}}) {
+        npu_matmul_args staged;
+        staged.K = 4;
+        bool valid = staged.A.allocate(4, 6, bits);
+        const int8_t codes[2][4] = {{-8, 7, 0, 1}, {7, -8, 1, 0}};
+        for (size_t row = 0; valid && row < 2; ++row) {
+            for (size_t col = 0; valid && col < 4; ++col) {
+                valid = staged.A.set(row + 1, col, codes[row][col]);
+            }
+        }
+        check("D logical activation staging fixture", valid);
+        if (!valid) continue;
+        staged.A = staged.A.slice_rows(1, 2);
+        staged.A.cols = staged.K;
+        std::vector<int8_t> actual(12, 99);
+        const std::vector<int8_t> expected = {-8, 7, 0, 1, 99, 99, 7, -8, 1, 0, 99, 99};
+        check("D staging uses logical codes and sliced byte strides",
+              copy_activation_rows(staged, 0, 2, actual.data(), 6) && actual == expected);
+        check("D invalid source rows leave staging unchanged",
+              !copy_activation_rows(staged, 1, 2, actual.data(), 6) && actual == expected);
+    }
 
     if constexpr (options::activation_quant == options::ActivationQuantAlgo::TENSOR && !options::compensation) {
         // Gemmini TENSOR with RMD OFF: scale = max_abs / 127 over the whole tensor.
@@ -882,7 +906,7 @@ void test_routes() {
         const bool                dq   = dequantize_with(a, c.args, xhat);
         const double              err  = dq ? rel_l2(c.out(), fp_reference(c, xhat)) : 1.0;
         std::printf("     %s %s rel_l2(dst, dequant(A) x dequant(W)) = %.3g\n", algo_name(a), route.name, err);
-        check(name + " dst == the algorithm's dequantized activation x dequantized HP1 (rel_l2 < 1e-5)",
+        check(name + " dst == the algorithm's dequantized activation x dequantized MXINT (rel_l2 < 1e-5)",
               comp.ok && dq && err < 1e-5);
     }
 }
@@ -930,15 +954,15 @@ void test_compensation() {
 // ---- I: scale generation wrap ---------------------------------------------------
 
 void test_generation_wrap() {
-    hp1_operands     o;
-    const hp1_shape  s = { 16, 16, 32 };
+    matmul_operands     o;
+    const matmul_shape  s = { 16, 16, 32 };
     std::mt19937     rng(5);
     const bool       alloc = o.allocate(s);
     if (alloc) {
         fill_operands(o, 16, 16, 32, rng, 0);
     }
     std::vector<int32_t> want(o.m_pad * o.ldc, 0);
-    reference_gemm_i32(o.a, o.lda, o.b, o.ldb, o.carriers, o.cstride, hp1::block_k, 16, 16, 32, want.data(), o.ldc);
+    reference_gemm_i32(o.a, o.lda, o.b, o.ldb, o.carriers, o.cstride, mxint::block_k, 16, 16, 32, want.data(), o.ldc);
     emulator         emu;
     potal_ws_ops     ops     = emu.ops();
     potal_ws_session session = { &ops, 0, {} };
@@ -973,46 +997,46 @@ void test_ggml_contract() {
     const auto mm = [&](ggml_type wt, ggml_type xt, int64_t k, int64_t n, int64_t m) {
         return ggml_mul_mat(c, ggml_new_tensor_2d(c, wt, k, n), ggml_new_tensor_2d(c, xt, k, m));
     };
-    ggml_tensor * hp = mm(GGML_TYPE_Q8_HP1, GGML_TYPE_F32, 768, 2304, 5);
-    check("F Q8_HP1 x F32 2-D accepted", check_op(hp) == GGML_POTAL_REJECT_NONE);
-    check("F Q8_HP1 x F32 odd M/N accepted", check_op(mm(GGML_TYPE_Q8_HP1, GGML_TYPE_F32, 64, 37, 3)) ==
+    ggml_tensor * hp = mm(GGML_TYPE_MXINT8, GGML_TYPE_F32, 768, 2304, 5);
+    check("F MXINT8 x F32 2-D accepted", check_op(hp) == GGML_POTAL_REJECT_NONE);
+    check("F MXINT8 x F32 odd M/N accepted", check_op(mm(GGML_TYPE_MXINT8, GGML_TYPE_F32, 64, 37, 3)) ==
                                                  GGML_POTAL_REJECT_NONE);
-    check("F Q8_HP1 x F16 rejected (type)", check_op(mm(GGML_TYPE_Q8_HP1, GGML_TYPE_F16, 64, 16, 16)) ==
+    check("F MXINT8 x F16 rejected (type)", check_op(mm(GGML_TYPE_MXINT8, GGML_TYPE_F16, 64, 16, 16)) ==
                                                 GGML_POTAL_REJECT_TYPE);
-    check("F Q8_HP1 x I8 rejected (type)", check_op(mm(GGML_TYPE_Q8_HP1, GGML_TYPE_I8, 64, 16, 16)) ==
+    check("F MXINT8 x I8 rejected (type)", check_op(mm(GGML_TYPE_MXINT8, GGML_TYPE_I8, 64, 16, 16)) ==
                                                GGML_POTAL_REJECT_TYPE);
     check("F Q8_0 x F32 rejected (type)", check_op(mm(GGML_TYPE_Q8_0, GGML_TYPE_F32, 64, 16, 16)) ==
                                               GGML_POTAL_REJECT_TYPE);
     check("F batched F32 activations rejected (shape)",
-          check_op(ggml_mul_mat(c, ggml_new_tensor_2d(c, GGML_TYPE_Q8_HP1, 64, 16),
+          check_op(ggml_mul_mat(c, ggml_new_tensor_2d(c, GGML_TYPE_MXINT8, 64, 16),
                                 ggml_new_tensor_3d(c, GGML_TYPE_F32, 64, 4, 2))) == GGML_POTAL_REJECT_SHAPE);
     check("F strided (non-contiguous) activation rows rejected (layout)",
-          check_op(ggml_mul_mat(c, ggml_new_tensor_2d(c, GGML_TYPE_Q8_HP1, 64, 16),
+          check_op(ggml_mul_mat(c, ggml_new_tensor_2d(c, GGML_TYPE_MXINT8, 64, 16),
                                 ggml_view_2d(c, ggml_new_tensor_2d(c, GGML_TYPE_F32, 96, 4), 64, 4, 96 * sizeof(float),
                                              0))) == GGML_POTAL_REJECT_LAYOUT);
     check("F transposed activations rejected (layout)",
-          check_op(ggml_mul_mat(c, ggml_new_tensor_2d(c, GGML_TYPE_Q8_HP1, 64, 16),
+          check_op(ggml_mul_mat(c, ggml_new_tensor_2d(c, GGML_TYPE_MXINT8, 64, 16),
                                 ggml_transpose(c, ggml_new_tensor_2d(c, GGML_TYPE_F32, 4, 64)))) ==
               GGML_POTAL_REJECT_LAYOUT);
-    ggml_tensor * tagged = mm(GGML_TYPE_Q8_HP1, GGML_TYPE_F32, 64, 16, 16);
+    ggml_tensor * tagged = mm(GGML_TYPE_MXINT8, GGML_TYPE_F32, 64, 16, 16);
     tagged->op_params[1] = 1;
     check("F tagged MUL_MAT rejected (op_params)", check_op(tagged) == GGML_POTAL_REJECT_OP_PARAMS);
     check("F I8 x I8 NPU_D x NPU_D x K32 still accepted", check_op(mm(GGML_TYPE_I8, GGML_TYPE_I8, 32, NPU_D, NPU_D)) ==
                                                    GGML_POTAL_REJECT_NONE);
 
-    // The CPU backend refuses Q8_HP1 MUL_MAT: a PoTal reject can never become
-    // a silent CPU computation of an HP1 GEMM.
+    // The CPU backend refuses MXINT8 MUL_MAT: a PoTal reject can never become
+    // a silent CPU computation of an MXINT GEMM.
     ggml_backend_ptr cpu(ggml_backend_cpu_init());
-    check("F CPU backend does not run Q8_HP1 MUL_MAT (no silent fallback)", !ggml_backend_supports_op(cpu.get(), hp));
+    check("F CPU backend does not run MXINT8 MUL_MAT (no silent fallback)", !ggml_backend_supports_op(cpu.get(), hp));
 
     // Host: real backend, no accelerator -> failure, NaN dst, no success counted.
     ggml_backend_ptr potal(ggml_backend_potal_init());
     ggml_init_params dp = { 16 * 1024 * 1024, nullptr, false };
     ggml_context_ptr dctx(ggml_init(dp));
-    ggml_tensor *    w = ggml_new_tensor_2d(dctx.get(), GGML_TYPE_Q8_HP1, 64, 16);
+    ggml_tensor *    w = ggml_new_tensor_2d(dctx.get(), GGML_TYPE_MXINT8, 64, 16);
     ggml_tensor *    x = ggml_new_tensor_2d(dctx.get(), GGML_TYPE_F32, 64, 4);
     std::vector<float> wf(16 * 64, 0.5f);
-    ggml_quantize_chunk(GGML_TYPE_Q8_HP1, wf.data(), w->data, 0, 16, 64, nullptr);
+    ggml_quantize_chunk(GGML_TYPE_MXINT8, wf.data(), w->data, 0, 16, 64, nullptr);
     std::fill(static_cast<float *>(x->data), static_cast<float *>(x->data) + 4 * 64, 1.0f);
     ggml_tensor * y = ggml_mul_mat(dctx.get(), w, x);
     ggml_cgraph * g = ggml_new_graph(dctx.get());
@@ -1022,13 +1046,13 @@ void test_ggml_contract() {
     const ggml_status st = ggml_backend_graph_compute(potal.get(), g);
     ggml_backend_potal_get_stats(potal.get(), &after);
 #if defined(__riscv)
-    std::printf("     (target: graph_compute status=%d, hp1_completed=%llu)\n", (int) st,
-                (unsigned long long) after.hp1_completed);
-    check("F target: HP1 node counted", after.hp1_nodes == before.hp1_nodes + 1);
+    std::printf("     (target: graph_compute status=%d, mxint_completed=%llu)\n", (int) st,
+                (unsigned long long) after.mxint_completed);
+    check("F target: MXINT node counted", after.mxint_nodes == before.mxint_nodes + 1);
 #else
     check("F host: no accelerator -> FAILED, dst NaN, no completion counted",
           st == GGML_STATUS_FAILED && std::isnan(static_cast<float *>(y->data)[0]) &&
-              after.hp1_completed == before.hp1_completed && after.hp1_failed == before.hp1_failed + 1 &&
+              after.mxint_completed == before.mxint_completed && after.mxint_failed == before.mxint_failed + 1 &&
               after.tiled_fences == before.tiled_fences);
 #endif
     const char * keys[] = {"GEMMINI_MATMUL_MODE", "GEMMINI_RMD_BACKEND", "GGML_POTAL_PAIRED_STREAM"};
@@ -1049,7 +1073,7 @@ void test_ggml_contract() {
         ggml_backend_potal_get_stats(refused.get(), &after);
         check("F explicit stream never silently runs FULL or prepares weights",
               rejected == GGML_STATUS_FAILED && std::isnan(static_cast<float *>(y->data)[0]) &&
-              after.hp1_failed == before.hp1_failed + 1 && after.hp1_completed == before.hp1_completed &&
+              after.mxint_failed == before.mxint_failed + 1 && after.mxint_completed == before.mxint_completed &&
               after.hw_requests == before.hw_requests &&
               after.weight_cache_hits == before.weight_cache_hits &&
               after.weight_cache_misses == before.weight_cache_misses);
@@ -1066,7 +1090,7 @@ void test_ggml_contract() {
 
 namespace {
 
-// Q8_HP1 weights in a CPU backend buffer: w[0], w[1] (same shape, different
+// MXINT8 weights in a CPU backend buffer: w[0], w[1] (same shape, different
 // values) and a row view of w[0] at an offset.
 struct weight_set {
     ggml_context_ptr        ctx;
@@ -1078,8 +1102,8 @@ struct weight_set {
     weight_set(ggml_backend_t cpu, int64_t N, int64_t K, ggml_backend_buffer_usage usage) {
         ggml_init_params ip = { 8 * ggml_tensor_overhead(), nullptr, true };
         ctx.reset(ggml_init(ip));
-        w[0]      = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_HP1, K, N);
-        w[1]      = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_HP1, K, N);
+        w[0]      = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_MXINT8, K, N);
+        w[1]      = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_MXINT8, K, N);
         view_row0 = N / 4;
         view      = ggml_view_2d(ctx.get(), w[0], K, N / 2, w[0]->nb[1], (size_t) view_row0 * w[0]->nb[1]);
         buf.reset(ggml_backend_alloc_ctx_tensors(ctx.get(), cpu));
@@ -1098,18 +1122,18 @@ struct weight_set {
                 std::fill(f.begin() + 3 * K, f.begin() + 4 * K, 0.0f); // zero row
             }
             std::vector<uint8_t> q(ggml_nbytes(w[i]));
-            ggml_quantize_chunk(GGML_TYPE_Q8_HP1, f.data(), q.data(), 0, N, K, nullptr);
+            ggml_quantize_chunk(GGML_TYPE_MXINT8, f.data(), q.data(), 0, N, K, nullptr);
             ggml_backend_tensor_set(w[i], q.data(), 0, q.size());
         }
     }
 };
 
-// One MUL_MAT of src0 with M activation rows, as mul_mat_hp1 sets it up.
+// One MUL_MAT of src0 with M activation rows, as mul_mat_mxint sets it up.
 struct mm_args {
     ggml_context_ptr    ctx;
     ggml_tensor *       x = nullptr;
     ggml_tensor *       y = nullptr;
-    hp1_shape           s = {};
+    matmul_shape           s = {};
     npu_matmul_args args;
     bool                ok = false;
 
@@ -1122,18 +1146,18 @@ struct mm_args {
         std::memcpy(x->data, xf.data(), xf.size() * sizeof(float));
         y = ggml_mul_mat(ctx.get(), src0, x);
         potal_tile_plan plan;
-        ok = check_mul_mat_hp1(y, true, &s) == GGML_POTAL_REJECT_NONE &&
-             potal_tile_select((size_t) s.m, (size_t) s.n, (size_t) s.k, hp1::block_k / NPU_D, &plan) == POTAL_OK &&
+        ok = check_mul_mat_mxint(y, true, &s) == GGML_POTAL_REJECT_NONE &&
+             potal_tile_select((size_t) s.m, (size_t) s.n, (size_t) s.k, mxint::block_k / NPU_D, &plan) == POTAL_OK &&
              init_args(src0, y, s, "gpt2", "test", ResidualRoute::cpu_direct, plan, args);
     }
 };
 
 // The prepared operands against the Gemmini reader's per-element accessors
 // (the pre-cache unpacking), padding included.
-bool same_as_reader(const npu_matmul_args & args, const hp1_weight & w) {
+bool same_as_reader(const npu_matmul_args & args, const prepared_weight & w) {
     namespace wroute  = ggml::npu::quants::wroute;
     namespace wreader = ggml::npu::quants::wreader;
-    const auto plan   = wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualHp1Scu);
+    const auto plan   = wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualMxintScu);
     if (!plan.valid || w.n != args.J || w.k != args.K) {
         return false;
     }
@@ -1150,8 +1174,8 @@ bool same_as_reader(const npu_matmul_args & args, const hp1_weight & w) {
         if (std::memcmp(&w.scale[n], &scale, sizeof(float)) != 0) {
             return false;
         }
-        for (size_t b = 0; b < args.K / hp1::block_k; ++b) {
-            const uint32_t want = n < args.J ? wreader::read_hp1_carrier_validated(args, plan, n, b).carrier : 0;
+        for (size_t b = 0; b < args.K / mxint::block_k; ++b) {
+            const uint32_t want = n < args.J ? wreader::read_mxint_carrier_validated(args, plan, n, b).carrier : 0;
             if (w.carriers[b * w.cstride + n] != want) {
                 return false;
             }
@@ -1160,7 +1184,8 @@ bool same_as_reader(const npu_matmul_args & args, const hp1_weight & w) {
     return true;
 }
 
-void test_hp1_allocation_contract() {
+#ifndef POTAL_W4A4
+void test_mxint_allocation_contract() {
     constexpr size_t alignment = std::max(size_t(POTAL_HW_MAX_BYTES), size_t(NPU_D) * sizeof(int32_t));
     const auto rounded = [](size_t bytes) { return (bytes + alignment - 1) / alignment * alignment; };
     const size_t shapes[][2] = {
@@ -1177,7 +1202,7 @@ void test_hp1_allocation_contract() {
         };
         bool ok = true;
         for (size_t repeat = 0; repeat < 3; ++repeat) {
-            hp1_weight w;
+            prepared_weight w;
             if (!w.allocate(N, K)) {
                 ok = false;
                 break;
@@ -1198,17 +1223,17 @@ void test_hp1_allocation_contract() {
         }
         char name[160];
         std::snprintf(name, sizeof(name),
-                      "C HP1 allocation aligned/full-rounded-zero before prepare, poison/free x3 N=%zu K=%zu", N, K);
+                      "C MXINT allocation aligned/full-rounded-zero before prepare, poison/free x3 N=%zu K=%zu", N, K);
         check(name, ok);
     }
 }
 
-void test_hp1_padded_tails() {
+void test_mxint_padded_tails() {
     for (size_t N : { 1u, 15u, 16u, 17u, 31u, 32u, 33u, 63u, 64u, 65u, 127u, 129u }) {
         for (size_t K : { 32u, 64u, 96u, 128u }) {
             const size_t nb = K / QK8_HP;
-            std::vector<block_q8_hp1> blocks(N * nb);
-            hp1::stats want;
+            std::vector<block_mxint8> blocks(N * nb);
+            mxint::stats want;
             bool have_m = false, have_scale = false;
             for (size_t n = 0; n < N; ++n) {
                 const float scale = n % 5 == 0 ? 0.0f : float(n % 7 + 1) * 0.125f;
@@ -1240,35 +1265,36 @@ void test_hp1_padded_tails() {
                     have_scale = true;
                 }
             }
-            const auto args = hp1_args(blocks, N, K);
-            hp1_weight w;
+            const auto args = mxint_args(blocks, N, K);
+            prepared_weight w;
             auto reader = gq::wreader::WeightReaderStatus::UnsupportedFormat;
-            const bool ok = w.allocate(N, K) && prepare_weight(args, w, &reader) == hp1::status::ok &&
+            const bool ok = w.allocate(N, K) && prepare_weight(args, w, &reader) == mxint::status::ok &&
                             reader == gq::wreader::WeightReaderStatus::Success &&
-                            same_as_reader(args, w) && same_hp1_stats(w.stats, want);
+                            same_as_reader(args, w) && same_mxint_stats(w.stats, want);
             char name[160];
-            std::snprintf(name, sizeof(name), "C HP1 padded reader-exact B/carriers/scale/all stats N=%zu K=%zu", N, K);
+            std::snprintf(name, sizeof(name), "C MXINT padded reader-exact B/carriers/scale/all stats N=%zu K=%zu", N, K);
             check(name, ok);
         }
     }
 }
 
-bool same_weight(const hp1_weight & a, const hp1_weight & b) {
+#endif
+bool same_weight(const prepared_weight & a, const prepared_weight & b) {
     return a.n == b.n && a.k == b.k && a.ldb == b.ldb && a.cstride == b.cstride && a.n_pad == b.n_pad &&
            std::memcmp(a.b, b.b, a.k * a.ldb) == 0 &&
-           std::memcmp(a.carriers, b.carriers, a.k / hp1::block_k * a.cstride * sizeof(uint32_t)) == 0 &&
+           std::memcmp(a.carriers, b.carriers, a.k / mxint::block_k * a.cstride * sizeof(uint32_t)) == 0 &&
            std::memcmp(a.scale, b.scale, a.n_pad * sizeof(float)) == 0;
 }
 
 // dst of one MUL_MAT on the emulator: per-call operands (the pre-cache path)
 // or the prepared weight w.
-bool route_output(algo a, ggml_tensor * src0, int64_t M, uint32_t seed, const hp1_weight * w, std::vector<float> & out,
+bool route_output(algo a, ggml_tensor * src0, int64_t M, uint32_t seed, const prepared_weight * w, std::vector<float> & out,
                   route_plan & route) {
     mm_args      m(src0, M, seed);
-    hp1_operands o;
-    hp1::stats   ws;
+    matmul_operands o;
+    mxint::stats   ws;
     bool ok = m.ok && (w != nullptr ? o.allocate(m.s, *w)
-                                    : o.allocate(m.s) && unpack_weights(m.args, o, &ws) == hp1::status::ok) &&
+                                    : o.allocate(m.s) && unpack_weights(m.args, o, &ws) == mxint::status::ok) &&
               quantize_with(a, m.x, m.args, o) && select_route(m.args, route);
     emu_runner er;
     ok = ok && execute_route(route, m.args, o, er.fn()).ok;
@@ -1286,7 +1312,7 @@ void test_weight_cache() {
     const int64_t    N = 40, K = 192; // N not a multiple of NPU_D: padded columns
     weight_set       ws(cpu.get(), N, K, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
     weight_cache     cache(size_t(64) << 20);
-    const hp1_weight * first = nullptr;
+    const prepared_weight * first = nullptr;
 
     // W1-W3: miss, reader-exact operands, then a hit without any preparation.
     {
@@ -1299,10 +1325,10 @@ void test_weight_cache() {
                                                                           c.misses == 1 && c.bytes == l.weight->bytes());
         check("W2 prepared B / carriers / channel_scale == the reader's per-element values, padding zero",
               l.weight && same_as_reader(m.args, *l.weight));
-        hp1_operands o;
-        hp1::stats   st;
+        matmul_operands o;
+        mxint::stats   st;
         check("W2 prepared operands == the per-call unpacking (B, carriers, scale, stats)",
-              l.weight && o.allocate(m.s) && unpack_weights(m.args, o, &st) == hp1::status::ok &&
+              l.weight && o.allocate(m.s) && unpack_weights(m.args, o, &st) == mxint::status::ok &&
                   same_weight(*l.weight, o.own) && st.blocks == l.weight->stats.blocks &&
                   st.zero_blocks == l.weight->stats.zero_blocks && st.shift_blocks == l.weight->stats.shift_blocks &&
                   l.weight->stats.zero_rows == 1);
@@ -1365,14 +1391,14 @@ void test_weight_cache() {
     {
         weight_set   bad(cpu.get(), N, K, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         weight_cache c2(size_t(64) << 20);
-        auto *       blocks = static_cast<block_q8_hp1 *>(bad.w[0]->data);
+        auto *       blocks = static_cast<block_mxint8 *>(bad.w[0]->data);
         blocks[5].padding[0] = 1;
         mm_args       m(bad.w[0], 3, 8);
         weight_lookup f1 = c2.get(bad.w[0], m.args);
         weight_lookup f2 = c2.get(bad.w[0], m.args);
         check("W8 invalid weight (non-zero padding): rejected as metadata, not cached, rejected again",
-              f1.outcome == weight_cache_outcome::failed && f1.status == hp1::status::metadata && !f1.weight &&
-                  f2.outcome == weight_cache_outcome::failed && f2.status == hp1::status::metadata &&
+              f1.outcome == weight_cache_outcome::failed && f1.status == mxint::status::metadata && !f1.weight &&
+                  f2.outcome == weight_cache_outcome::failed && f2.status == mxint::status::metadata &&
                   c2.snapshot().entries == 0 && c2.snapshot().failures == 2);
         blocks[5].padding[0] = 0;
         weight_lookup ok = c2.get(bad.w[0], m.args);
@@ -1385,7 +1411,7 @@ void test_weight_cache() {
         weight_lookup after = c2.get(bad.w[0], m.args);
         check("W9 mutated weight: HIT before clear() (no re-read), rejected after clear(), nothing cached",
               h.outcome == weight_cache_outcome::hit && after.outcome == weight_cache_outcome::failed &&
-                  after.status == hp1::status::metadata && c2.snapshot().entries == 0 && c2.snapshot().bytes == 0);
+                  after.status == mxint::status::metadata && c2.snapshot().entries == 0 && c2.snapshot().bytes == 0);
         blocks[7].padding[1] = 0;
     }
 
@@ -1415,7 +1441,7 @@ void test_weight_cache() {
         weight_cache                c3(size_t(64) << 20);
         mm_args                     m(ws.w[0], 3, 10);
         std::vector<std::thread>    threads;
-        std::vector<const hp1_weight *> seen(8, nullptr);
+        std::vector<const prepared_weight *> seen(8, nullptr);
         for (size_t i = 0; i < seen.size(); ++i) {
             threads.emplace_back([&, i] { seen[i] = c3.get(ws.w[0], m.args).weight; });
         }
@@ -1425,14 +1451,14 @@ void test_weight_cache() {
         const auto c = c3.snapshot();
         check("W11 8 threads, one weight: 1 MISS + 7 HIT, one entry, every thread got it",
               c.misses == 1 && c.hits == 7 && c.entries == 1 &&
-                  std::all_of(seen.begin(), seen.end(), [&](const hp1_weight * p) { return p && p == seen[0]; }));
+                  std::all_of(seen.begin(), seen.end(), [&](const prepared_weight * p) { return p && p == seen[0]; }));
     }
 
     // W12: allocation failure and operand shape checks.
     {
-        hp1_weight huge;
+        prepared_weight huge;
         check("W12 impossible weight allocation fails cleanly", !huge.allocate(int64_t(1) << 40, int64_t(1) << 20));
-        hp1_operands o;
+        matmul_operands o;
         check("W12 operands refuse a prepared weight of another shape", !o.allocate({ 3, N, K + 32 }, *first) &&
                                                                          !o.allocate({ 3, N + 1, K }, *first));
     }
@@ -1441,6 +1467,8 @@ void test_weight_cache() {
     // failures are fatal and abandon the prepared weight. On the host a
     // Paired request instead gets NO_HARDWARE before any command takes
     // effect; its recoverable refusal safely retains the cached weight.
+    // Protocol builds require an explicit client attachment, so this
+    // unattached backend refuses with INVALID_ARGUMENT before issuing work.
     {
         ggml_backend_ptr potal(ggml_backend_potal_init());
         const auto selected = ggml::npu::resolve_matmul_options();
@@ -1468,8 +1496,13 @@ void test_weight_cache() {
                   s1.weight_packs == 1 && s1.weight_pack_bytes == first->bytes() && s1.weight_pack_s > 0 &&
                   (std::getenv("GGML_POTAL_WEIGHT_CACHE_MB") != nullptr ||
                    s1.weight_cache_budget == (uint64_t(1024) << 20)));
-        check("W13 backend: no hardware completes no work",
-              s1.last_status == POTAL_ERR_NO_HARDWARE && s1.hp1_completed == 0 && s2.hp1_completed == 0 &&
+#if defined(GGML_POTAL_PROTOCOL)
+        constexpr auto unavailable_status = POTAL_ERR_INVALID_ARGUMENT;
+#else
+        constexpr auto unavailable_status = POTAL_ERR_NO_HARDWARE;
+#endif
+        check("W13 backend: unavailable execution completes no work",
+              s1.last_status == unavailable_status && s1.mxint_completed == 0 && s2.mxint_completed == 0 &&
                   s1.tiled_invocations == 0 && s1.paired_main_loop_ws == 0 && s1.scale_writes == 0);
         check(retain ? "W13 backend: Paired no-effect refusal retains the entry; the next node is a HIT"
                      : "W13 backend: fatal hardware failure abandons the entry; the next node prepares again",
@@ -1508,7 +1541,7 @@ void test_weight_cache() {
         for (int i = 0; i < 2; ++i) {
             ggml_init_params      ip = { 2 * ggml_tensor_overhead(), nullptr, true };
             ggml_context_ptr      ctx(ggml_init(ip));
-            ggml_tensor *         t     = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_HP1, K, N);
+            ggml_tensor *         t     = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_MXINT8, K, N);
             ggml_backend_buffer_t alias = ggml_backend_dev_buffer_from_host_ptr(dev, const_cast<void *>(data), bytes, bytes);
             if (alias == nullptr || ggml_backend_tensor_alloc(alias, t, const_cast<void *>(data)) != GGML_STATUS_SUCCESS) {
                 same_operands = false;
@@ -1546,10 +1579,12 @@ int main() {
                 options::activation_quant_name(), options::compensation_name);
     test_tile_select();
     test_tiled_execution();
-    test_hp1();
-    test_hp1_error_precedence();
-    test_hp1_allocation_contract();
-    test_hp1_padded_tails();
+    test_mxint();
+#ifndef POTAL_W4A4
+    test_mxint_error_precedence();
+    test_mxint_allocation_contract();
+    test_mxint_padded_tails();
+#endif
     test_configured_dispatcher();
     test_end_to_end();
     test_routes();

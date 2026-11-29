@@ -90,7 +90,7 @@ std::ofstream output(const std::string & path) {
 struct Observation {
     llama_context * context = nullptr;
     std::array<std::array<uint64_t, GGML_OP_COUNT>, 3> operations{};
-    uint64_t cpu_hp1 = 0, unknown_matmul = 0, cpu_attention = 0, potal_attention = 0;
+    uint64_t cpu_mxint = 0, unknown_matmul = 0, cpu_attention = 0, potal_attention = 0;
     json matmuls = json::array();
 };
 
@@ -104,8 +104,8 @@ bool observe(ggml_tensor * tensor, bool ask, void * opaque) {
     ++data.operations[owner][tensor->op];
     if (tensor->op == GGML_OP_MUL_MAT || tensor->op == GGML_OP_MUL_MAT_ID) {
         if (!backend) ++data.unknown_matmul;
-        const bool hp1 = tensor->src[0] && tensor->src[0]->type == GGML_TYPE_Q8_HP1;
-        if (owner == 1 && hp1) ++data.cpu_hp1;
+        const bool mxint = tensor->src[0] && tensor->src[0]->type == GGML_TYPE_MXINT8;
+        if (owner == 1 && mxint) ++data.cpu_mxint;
         const auto role = ggml_gemmini_get_attention_role(tensor);
         if (role != GGML_GEMMINI_ATTENTION_NONE) {
             if (owner == 0) ++data.potal_attention;
@@ -126,7 +126,7 @@ bool observe(ggml_tensor * tensor, bool ask, void * opaque) {
 json counters(const ggml_backend_potal_stats & before, const ggml_backend_potal_stats & after) {
     json data;
 #define COUNTER(field) data[#field] = after.field - before.field
-    COUNTER(hp1_nodes); COUNTER(hp1_completed); COUNTER(hp1_failed);
+    COUNTER(mxint_nodes); COUNTER(mxint_completed); COUNTER(mxint_failed);
     COUNTER(prefill_shaped_nodes); COUNTER(decode_shaped_nodes);
     COUNTER(weight_cache_hits); COUNTER(weight_cache_misses);
     COUNTER(weight_cache_bypasses); COUNTER(weight_cache_uncached);
@@ -290,7 +290,7 @@ public:
                     throw std::runtime_error("Attention backend assignments are incomplete or used CPU");
                 steps[step] = {{"step", step}, {"input_position", batch.value.pos[0]},
                     {"kv_tokens", cached}, {"kv_position_max", position}, {"selected", best},
-                    {"emitted_ms", emitted[step]}, {"cpu_hp1_matmul", observation.cpu_hp1},
+                    {"emitted_ms", emitted[step]}, {"cpu_mxint_matmul", observation.cpu_mxint},
                     {"cpu_attention_matmul", observation.cpu_attention},
                     {"potal_attention_matmul", observation.potal_attention},
                     {"matmuls", observation.matmuls}, {"operations", json::array()}};
@@ -337,11 +337,11 @@ public:
             file.write(reinterpret_cast<const char *>(logits.data()), std::streamsize(logits.size() * sizeof(float)));
         }
         if (options.backend == "potal") {
-            if (after.hp1_completed <= before.hp1_completed ||
-                after.hp1_failed != before.hp1_failed || after.gemm_failed != before.gemm_failed ||
+            if (after.mxint_completed <= before.mxint_completed ||
+                after.mxint_failed != before.mxint_failed || after.gemm_failed != before.gemm_failed ||
                 after.stripe_pipeline_failed != before.stripe_pipeline_failed ||
                 hardware["scale_writes"] != hardware["scale_releases"] ||
-                hardware["hp1_completed"].get<uint64_t>() != uint64_t(49 * generated) ||
+                hardware["mxint_completed"].get<uint64_t>() != uint64_t(49 * generated) ||
                 hardware["main_loop_ws"].get<uint64_t>() + hardware["paired_main_loop_ws"].get<uint64_t>() == 0 ||
                 hardware["residual_loop_ws"].get<uint64_t>() + hardware["paired_residual_loop_ws"].get<uint64_t>() == 0)
                 throw std::runtime_error("incomplete or failed GPT2 hardware execution");
@@ -355,7 +355,7 @@ public:
                  hardware["attention_qk_limb_jobs"].get<uint64_t>() == 0 ||
                  hardware["attention_bias_mvins"].get<uint64_t>() == 0))
                 throw std::runtime_error("incomplete or failed PoTal Attention hardware execution");
-        } else if (after.hp1_completed != before.hp1_completed) {
+        } else if (after.mxint_completed != before.mxint_completed) {
             throw std::runtime_error("CPU reference unexpectedly used POTAL");
         }
         std::printf("H7_HARDWARE request=%s counters=%s\n", label.c_str(), hardware.dump().c_str());

@@ -1,5 +1,5 @@
 #include "rmd-reference.hpp"
-#include "../../quantization/common/hp1_scu.hpp"
+#include "../../quantization/common/mxint_scu.hpp"
 #include "rmd-builder.hpp"
 
 #include "../../types/matmul.hpp"
@@ -41,7 +41,7 @@ RmdStatus accumulate(const npu_matmul_args &            args,
     const wroute::WeightRoutePlan plan =
         wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::Residual);
     if (!plan.valid) {
-        if (plan.route == wroute::WeightRouteKind::HP1 && plan.weight_bits == 8 &&
+        if (plan.route == wroute::WeightRouteKind::MXINT && plan.weight_bits == 8 &&
             wreader::validate(args, plan) == wreader::WeightReaderStatus::ScaleOverflow) {
             return RmdStatus::overflow;
         }
@@ -121,7 +121,7 @@ RmdStatus accumulate(const npu_matmul_args &            args,
         for (size_t j = 0; j < args.J; ++j) {
             uint64_t integer_block_scale = 0;
             if (plan.route == wroute::WeightRouteKind::H1 ||
-                plan.route == wroute::WeightRouteKind::HP1) {
+                plan.route == wroute::WeightRouteKind::MXINT) {
                 const wreader::WeightScaleResult reference_scale =
                     wreader::read_scale(args, plan, j, 0);
                 const wreader::WeightScaleResult scale =
@@ -158,15 +158,15 @@ RmdStatus accumulate(const npu_matmul_args &            args,
 
 } // namespace
 
-RmdStatus reference_hp1_packet_correction(const npu_matmul_args & args,
+RmdStatus reference_mxint_packet_correction(const npu_matmul_args & args,
                                           const StripePacket &        packet,
                                           std::vector<OutputValue> &  correction) {
     if (validate_packet(packet) != RmdStatus::success || packet.logical_j != args.J ||
         packet.logical_k != args.K || (packet.digit_bits != 4 && packet.digit_bits != 8))
         return RmdStatus::invalid_packet;
     const auto plan =
-        wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualHp1Scu);
-    if (!plan.valid || !plan.hp1_carriers)
+        wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualMxintScu);
+    if (!plan.valid || !plan.mxint_carriers)
         return RmdStatus::unsupported_route;
     if (packet.row_count > SIZE_MAX / args.J)
         return RmdStatus::overflow;
@@ -187,7 +187,7 @@ RmdStatus reference_hp1_packet_correction(const npu_matmul_args & args,
                     for (size_t row = 0; row < packet.row_count; ++row) {
                         for (size_t j = 0; j < args.J; ++j) {
                             const auto metadata =
-                                wreader::read_hp1_carrier_validated(args, plan, j, block.block_id);
+                                wreader::read_mxint_carrier_validated(args, plan, j, block.block_id);
                             if (!metadata.ok())
                                 return RmdStatus::unsupported_route;
                             int32_t      accumulator = 0;
@@ -214,11 +214,11 @@ RmdStatus reference_hp1_packet_correction(const npu_matmul_args & args,
                                 }
                                 if (raw < INT32_MIN || raw > INT32_MAX)
                                     return RmdStatus::overflow;
-                                const auto scaled = quants::hp1::apply_validated(
+                                const auto scaled = quants::mxint::apply_validated(
                                     static_cast<int32_t>(raw), metadata.carrier);
                                 accumulator = begin == 0
                                                   ? scaled
-                                                  : quants::hp1::accumulate(accumulator, scaled);
+                                                  : quants::mxint::accumulate(accumulator, scaled);
                             }
                             __int128 contribution;
                             if (__builtin_mul_overflow(
@@ -257,8 +257,8 @@ RmdStatus reference_rmd_correction(const npu_matmul_args &            args,
                                    const std::vector<ReferenceResidual> & residuals,
                                    std::vector<OutputValue> &             correction) {
     using Format = npu_matmul_args::weight_format_t;
-    if (args.weight_format == Format::q4_hp1 || args.weight_format == Format::q8_hp1) {
-        const uint8_t    bits = args.weight_format == Format::q4_hp1 ? 4 : 8;
+    if (args.weight_format == Format::mxint4 || args.weight_format == Format::mxint8) {
+        const uint8_t    bits = args.weight_format == Format::mxint4 ? 4 : 8;
         RmdStripeBuilder builder;
         builder.reset(0, 0, row_count, args.K, args.J, bits);
         for (const auto & r : residuals)
@@ -268,7 +268,7 @@ RmdStatus reference_rmd_correction(const npu_matmul_args &            args,
             if (!row_count || !args.J || !args.K || row_count > SIZE_MAX / args.J)
                 return RmdStatus::invalid_arguments;
             const auto plan = wroute::resolve_weight_route_plan(
-                args, wroute::WeightScaleInfoMode::ResidualHp1Scu);
+                args, wroute::WeightScaleInfoMode::ResidualMxintScu);
             if (!plan.valid)
                 return RmdStatus::unsupported_route;
             correction.assign(row_count * args.J, 0);
@@ -277,7 +277,7 @@ RmdStatus reference_rmd_correction(const npu_matmul_args &            args,
         const auto packet = builder.finish();
         if (!packet)
             return builder.status();
-        return reference_hp1_packet_correction(args, *packet, correction);
+        return reference_mxint_packet_correction(args, *packet, correction);
     }
     return accumulate(args, row_count, residuals, true, correction);
 }

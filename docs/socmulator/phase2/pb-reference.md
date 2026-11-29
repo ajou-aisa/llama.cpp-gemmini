@@ -20,7 +20,7 @@ Invalid command sequences produce a sticky transport failure; execution
 does not turn that into success. It supports PB's no-bias,
 non-transposed INT8 WS contract, not every Gemmini operation.
 
-Each synchronous PB execution owns a model. The existing five-core runtime
+Each synchronous PB execution owns a model. The existing multicore runtime
 constructs its model on the issuer thread; that model lives until the issuer
 exits and is never selected by another thread through a global accessor.
 The existing release/acquire request handoff, buffer lifetimes, flush
@@ -83,9 +83,9 @@ ctest --test-dir build-npu/phase2a-linux/gemmini-int8-d32-pb-mxint8-reference \
   --output-on-failure -R '^gemmini-(pb-|functional-test)'
 
 # Existing issuer + three helpers + coordinator, on available container CPUs:
-GGML_GEMMINI_PB_TEST_FIVE_CORE=0:1,2,3 taskset -c 4 \
+GGML_GEMMINI_PB_TEST_MULTICORE=0:1,2,3 taskset -c 4 \
   build-npu/phase2a-linux/gemmini-int8-d32-pb-reference/bin/gemmini-pb-q8-0-block-test
-GGML_GEMMINI_PB_TEST_FIVE_CORE=0:1,2,3 taskset -c 4 \
+GGML_GEMMINI_PB_TEST_MULTICORE=0:1,2,3 taskset -c 4 \
   build-npu/phase2a-linux/gemmini-int8-d32-pb-reference/bin/gemmini-pb-q8-0-attention-test
 ```
 

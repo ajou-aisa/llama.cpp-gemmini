@@ -138,11 +138,6 @@ endif()
 if(_GGML_GEMMINI_OPTION_UPPER STREQUAL "OS")
     message(FATAL_ERROR "Gemmini OPTION=OS is unsupported; use CPU or WS")
 endif()
-if(NOT GGML_GEMMINI_ACTIVATION_BITS STREQUAL
-       "${GGML_GEMMINI_WEIGHT_BITS}")
-    message(FATAL_ERROR
-        "Gemmini requires matched activation and weight widths")
-endif()
 set(GGML_GEMMINI_DIM "16" CACHE STRING
     "Gemmini array dimension: 16, 32, or 64")
 set_property(CACHE GGML_GEMMINI_DIM PROPERTY STRINGS 16 32 64)
@@ -161,7 +156,7 @@ set_property(CACHE GGML_GEMMINI_EXSIA_STRIPE_ANCHOR PROPERTY STRINGS 2 3)
 if(NOT GGML_GEMMINI_EXSIA_STRIPE_ANCHOR MATCHES "^(2|3)$")
     message(FATAL_ERROR "GGML_GEMMINI_EXSIA_STRIPE_ANCHOR must be 2 or 3")
 endif()
-option(GGML_GEMMINI_ENABLE_A4NKS_ATTENTION "Enable PoTal Q/K/P/V quantization on A4W4 or A8W8" OFF)
+option(GGML_GEMMINI_ENABLE_A4NKS_ATTENTION "Enable PoTal Q/K/P/V quantization with 4-bit or 8-bit attention limbs" OFF)
 if(GGML_GEMMINI_ENABLE_A4NKS_ATTENTION)
     if(NOT GGML_GEMMINI)
         message(FATAL_ERROR "PoTal attention quantization requires GGML_GEMMINI=ON")
@@ -171,7 +166,7 @@ if(GGML_GEMMINI_ENABLE_A4NKS_ATTENTION)
        NOT GGML_GEMMINI_BLOCK_SIZE STREQUAL "32" OR
        NOT GGML_GEMMINI_EXSIA_SIGMA STREQUAL "2" OR
        NOT _GGML_GEMMINI_COMPUTE_TYPE_UPPER STREQUAL "INT" )
-        message(FATAL_ERROR "PoTal attention requires INT A4W4/A8W8, DIM32/BK32, sigma=2")
+        message(FATAL_ERROR "PoTal attention requires INT 4-bit/8-bit attention limbs, DIM32/BK32, sigma=2")
     endif()
 endif()
 if(NOT "${GGML_GEMMINI_EXSIA_SIGMA}" MATCHES "^[1-9][0-9]*$")
@@ -371,14 +366,12 @@ option(GGML_GEMMINI_PB "Run Gemmini matmuls as K-blocks of INT8xINT8 with FP32 p
 if(GGML_GEMMINI_PB)
     if(GGML_POTAL OR
        NOT _GGML_GEMMINI_COMPUTE_TYPE_UPPER STREQUAL "INT" OR
-       NOT GGML_GEMMINI_ACTIVATION_BITS STREQUAL "8" OR
-       NOT GGML_GEMMINI_WEIGHT_BITS STREQUAL "8" OR
        NOT GGML_GEMMINI_BLOCK_SIZE STREQUAL "32" OR
        NOT _GGML_GEMMINI_OPTION_UPPER STREQUAL "WS" OR
        NOT GGML_GEMMINI_EXECUTION_BACKEND STREQUAL "HARDWARE" OR
        NOT _GGML_GEMMINI_ACTIVATION_QUANT_UPPER STREQUAL "BLOCK" OR
        GGML_GEMMINI_ENABLE_RMD)
-        message(FATAL_ERROR "GGML_GEMMINI_PB requires GGML_POTAL=OFF, COMPUTE_TYPE=INT, activation and weight bits 8, BLOCK_SIZE=32, OPTION=WS, EXECUTION_BACKEND=HARDWARE, ACTIVATION_QUANT=BLOCK and ENABLE_RMD=OFF")
+        message(FATAL_ERROR "GGML_GEMMINI_PB requires GGML_POTAL=OFF, COMPUTE_TYPE=INT, BLOCK_SIZE=32, OPTION=WS, EXECUTION_BACKEND=HARDWARE, ACTIVATION_QUANT=BLOCK and ENABLE_RMD=OFF")
     endif()
     # llama-graph.cpp consumes this; the llama target does not exist until src/ is added.
     cmake_language(DEFER CALL target_compile_definitions llama PRIVATE GGML_GEMMINI_PB=1)

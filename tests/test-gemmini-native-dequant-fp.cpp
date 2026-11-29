@@ -33,10 +33,6 @@ constexpr ggml_type H0_TYPE           = GGML_TYPE_Q8_0;
 constexpr ggml_type PRIMARY_TYPE      = GGML_TYPE_MXINT8;
 constexpr ggml_type H2_TYPE           = GGML_TYPE_Q8_H2;
 constexpr int64_t   NATIVE_BLOCK_SIZE = QK8_0;
-#elif GGML_GEMMINI_WEIGHT_BITS == 16
-constexpr ggml_type H0_TYPE           = GGML_TYPE_Q16_0;
-constexpr ggml_type PRIMARY_TYPE      = GGML_TYPE_Q16_H1;
-constexpr int64_t   NATIVE_BLOCK_SIZE = QK16_0;
 #else
 #error "Unsupported Gemmini weight width"
 #endif
@@ -377,8 +373,7 @@ int main(int argc, char ** argv) {
                               const bool h0_ok = run_valid_case(backend, H0_TYPE);
                               return native_ok && h2_ok && h0_ok;
 #else
-                              return native_ok && run_valid_case(backend, H0_TYPE) &&
-                                     run_valid_case(backend, GGML_TYPE_Q16_HP1);
+                              return native_ok;
 #endif
                           }();
 

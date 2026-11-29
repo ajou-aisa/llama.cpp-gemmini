@@ -4,7 +4,9 @@
 namespace ggml::gemmini {
 using namespace ggml::npu;
 
-constexpr NpuGeometryResult make_potal_geometry(NpuLogicalShape shape, unsigned bits) {
+// Fixed numerical profile: these stripe boundaries affect quantization.
+// They are independent of the generated physical NPU geometry.
+constexpr NpuGeometryResult make_potal_quantization_geometry(NpuLogicalShape shape, unsigned bits) {
     if (bits != 4 && bits != 8)
         return {{}, NpuGeometryError::unsupported_operand_width};
     if (shape.i == 0 || shape.j == 0 || shape.k == 0)

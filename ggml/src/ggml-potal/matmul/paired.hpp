@@ -1,6 +1,6 @@
 #pragma once
 
-// Paired Main/Residual GEMM: the software execution model of one F32 x Q8_HP1
+// Paired Main/Residual GEMM: the software execution model of one F32 x MXINT
 // MUL_MAT whose Main GEMM and Residual GEMM share one stationary weight and
 // run as alternating micro-tiles (docs/paired-gemm-software-contract.md).
 // Nothing here issues a RoCC command: the current PoTal RTL has no paired
@@ -39,8 +39,8 @@
 //             never zero-expanded to original K), SCU by the run's block carrier,
 //             Sat32 in that order. A fragment whose digits are all zero for a
 //             group is not executed: SCU(0) = 0 and Sat32(acc + 0) = acc.
-//   INT64     R[row][n] = sum C_r[(lane, row)][n] * 256^lane (checked __int128)
-//   merge     LEGACY_F32: the pipeline's Main F32 + merge_prepared_hp1 (bitwise
+//   INT64 R[row][n] = sum C_r[(lane, row)][n] * 2^(packet.digit_bits * lane), checked in __int128
+//   merge     LEGACY_F32: the pipeline's Main F32 + merge_prepared_mxint (bitwise
 //             the STRIPE_PIPELINE output); INT64: Y = check64(C_main + R),
 //             out = float(double(Y) * (double(channel_scale) * double(2^theta))).
 
@@ -70,7 +70,7 @@ constexpr size_t paired_partition_rows = paired_sp_bank_rows / 2; // Main | Resi
 // POTAL_HW_ACC_ROWS (hardware-required: export the bank count).
 constexpr size_t paired_acc_banks      = 2;
 constexpr size_t paired_acc_bank_rows  = (size_t) POTAL_HW_ACC_ROWS / paired_acc_banks;
-constexpr size_t paired_block_k        = 32; // HP1 scale block = one residual run (rmd::kBlockSize)
+constexpr size_t paired_block_k        = 32; // MXINT scale block = one residual run (rmd::kBlockSize)
 
 static_assert(paired_sp_banks == 2 * paired_sp_pairs, "paired layout: one activation and one weight bank per pair");
 static_assert(paired_block_k % paired_dim == 0, "a scale block is a whole number of DIM passes");
@@ -158,7 +158,7 @@ struct paired_residual_request {
     std::vector<int8_t>                   limbs;     // [rows][k_compact] radix digits
     std::vector<paired_fragment>          fragments; // run order, compact order
     std::vector<paired_residual_group>    groups;
-    const hp1_weight *                    weight = nullptr;
+    const prepared_weight *                    weight = nullptr;
 
     bool     empty() const { return rows.empty(); }
     // Original weight K of the x-th K of fragment f.
@@ -168,7 +168,7 @@ struct paired_residual_request {
 // decode_packet (the run-aware rows/runs of build_request), fragments, groups
 // of at most group_rows rows (lane-major order kept), per-group nonzero
 // fragments. Transactional: out is reset first and complete only on success.
-prmd::RmdStatus build_paired_residual_request(const prmd::StripePacket & packet, const hp1_weight & w,
+prmd::RmdStatus build_paired_residual_request(const prmd::StripePacket & packet, const prepared_weight & w,
                                               size_t group_rows, paired_residual_request & out);
 
 // ---- schedule ----------------------------------------------------------------------
@@ -324,9 +324,9 @@ struct paired_stripe_input {
 
 struct paired_gemm_desc {
     size_t                      m = 0, n = 0, k = 0;
-    const int8_t *              a = nullptr; // Main A8 codes [m][lda]
+    const int8_t *              a = nullptr; // Main [m][lda elements]; INT4 row pitch lda/2 bytes
     size_t                      lda = 0;
-    const hp1_weight *          weight = nullptr; // the shared prepared weight
+    const prepared_weight *          weight = nullptr; // the shared prepared weight
     size_t                      stripe_rows = 0;  // ExSIA stripe height of `stripes`: must equal the plan's
     const paired_stripe_input * stripes      = nullptr;
     size_t                      stripe_count = 0;

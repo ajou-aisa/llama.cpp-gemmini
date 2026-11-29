@@ -1,5 +1,32 @@
 # PoTal minimal RoCC API and GGML backend
 
+INT8 and packed INT4 now share this source directory. Select them with
+`NPU_PRECISION=INT8` or `NPU_PRECISION=INT4`; `GGML_POTAL_W4A4` remains the
+derived compatibility selector. INT4 defines `POTAL_W4A4=1` at compile time
+and retains its existing DIM32 packing ABI.
+The backend API/target names stay the same.
+
+`NPU_ACTIVATION_QUANT_BITS` and `NPU_WEIGHT_QUANT_BITS` select software
+quantization independently of `NPU_PRECISION`, which describes physical MAC
+inputs and packing. Configuration and API-only builds accept all 4/8-bit
+software combinations on either physical precision. This does not establish
+that every GGML execution route implements the required lowering.
+
+The dense MXINT route checks actual tensor formats in `check_mul_mat_mxint`;
+it does not equate software quantization settings with physical precision.
+Packing and residual executors check their input representations.
+ExSIA's `ResidualClipper` and residual capture use
+`GGML_GEMMINI_ACTIVATION_BITS` as the limb width.
+INT4 stripe staging requires every digit to fit signed INT4.
+INT8 staging can represent A4 codes in signed bytes, including sliced buffers
+with padded byte strides. WS residual decoding and reconstruction use the
+sealed packet's digit width; physical packing checks the actual digit range.
+
+Attention owns a separate split/reconstruct path: its INT4 implementation
+already splits wider attention codes into signed 4-bit limbs. The Gemmini
+attention option likewise derives attention limbs from the activation setting;
+the linear weight quantization width does not constrain that option.
+
 Standalone C11 API for the PoTal SCU hardware (Gemmini-derived, Sat32 ACC),
 and the `POTAL` GGML backend built on it. Neither uses `gemmini.h`,
 `xcustom.h` or an external Gemmini header path. `build-riscv.sh` builds this
@@ -21,9 +48,9 @@ backend by default (`GGML_GEMMINI=OFF`, `GGML_POTAL=ON`).
 | `tests/potal-api-smoke.c` | DIM16 hardware test (`potal-api-smoke`) |
 | `../../include/ggml-potal.h` | GGML backend API: init/reg, reject reasons, counters |
 | `ggml-potal.cpp` | Backend, device and registry; `supports_op`, `graph_compute` |
-| `ops.{hpp,cpp}` | GGML op validation and dispatch (I8 and Q8_HP1 MUL_MAT), logging |
+| `ops.{hpp,cpp}` | GGML op validation and dispatch (I8 and MXINT8 MUL_MAT), logging |
 | `matmul/options.hpp` | The configured options (activation algorithm, compensation ON/OFF) for logs and checks; no fixed policy |
-| `matmul/dense.{hpp,cpp}` | F32 x Q8_HP1 contract, DMA staging operands, args as Gemmini sets them, route selection and execution, compensation step, integer golden |
+| `matmul/dense.{hpp,cpp}` | F32 x MXINT8 contract, DMA staging operands, args as Gemmini sets them, route selection and execution, compensation step, integer golden |
 | `matmul/tiling.{hpp,cpp}` | `potal_tiled_matmul_auto/_tiled_matmul/_outer/_sp_tiled_matmul_ws` (gemmini.h layering) |
 | `matmul/paired-auto.{hpp,cpp}` | `potal_paired_matmul_auto` planner (H3-0 tile plan, H3-1 execution plan + validator): Main-derived I/J, final common K, H2 bank-pair / ACC0-ACC1 / Index Window capacities, ordered ops with dependencies (`docs/potal-paired-matmul-auto.md`) |
 | `tests/potal-paired-auto-test.cpp` | Hardware-free planner test (`potal-paired-auto-test`) |
@@ -31,12 +58,12 @@ backend by default (`GGML_GEMMINI=OFF`, `GGML_POTAL=ON`).
 | `tests/potal-paired-smoke.cpp` | FireSim paired-route test (`potal-paired-smoke`; `GGML_POTAL_PAIRED_AUTO`) |
 | `matmul/pack.{hpp,cpp}` | I8 MUL_MAT <-> validated PoTal GEMM contract, A/B packing, C -> F32 |
 | `matmul/execution.{hpp,cpp}` | hart-0 issuer thread: TLB flush, then validated GEMMs and tiled jobs (TLB flush per job, caller trace context) |
-| `quants/weight/hp1/hp1.{hpp,cpp}` | Q8_HP1 -> B / carriers / channel scales on the Gemmini weight reader (HP1 SCU route), PoTal row checks |
+| `quants/weight/mxint/mxint.{hpp,cpp}` | MXINT8 -> B / carriers / channel scales on the Gemmini weight reader (MXINT SCU route), PoTal row checks |
 | `../ggml-gemmini/{quants,residual,matmul/options.cpp,ggml-gemmini-telemetry.cpp}` | Unmodified Gemmini sources compiled into ggml-potal: `ggml_gemmini_args_t`, the five activation quantizers and their metadata, the weight reader/route, cpu_direct residual compensation, matmul options (see CMakeLists.txt `POTAL_GEMMINI_SHARED_SOURCES`) |
 | `tests/potal-ggml-unit-test.cpp` | Hardware-free backend test (`potal-ggml-unit-test`) |
 | `tests/potal-tiling-unit-test.cpp` | Hardware-free tiling/route/compensation test (`potal-tiling-unit-test`) |
 | `tests/potal-ggml-smoke.cpp` | FireSim GGML MUL_MAT hardware test (`potal-ggml-smoke`) |
-| `tests/potal-hp1-smoke.cpp` | FireSim F32 x Q8_HP1 hardware test (`potal-hp1-smoke`) |
+| `tests/potal-mxint-smoke.cpp` | FireSim F32 x MXINT8 hardware test (`potal-mxint-smoke`) |
 | `../../../cmake/potal-hw-params.cmake` | Hardware header validation (single implementation) |
 | `../../../scripts/potal-hw-params-test.sh` | Configure-level positive/negative header tests |
 | `../../../scripts/potal-build-baremetal.sh` | Bare-metal ELF of the smoke test |
@@ -184,7 +211,7 @@ guest rootfs (toolchain sysroot `lib/libgomp.so.1`).
 
 Device `POTAL` (type ACCEL, statically registered before CPU; `GGML_BACKEND_DL`
 is not supported). It executes `GGML_OP_MUL_MAT` in two forms: the validated
-I8 GEMM below (W4-4, unchanged) and F32 x Q8_HP1 through the tiled path
+I8 GEMM below (W4-4, unchanged) and F32 x MXINT8 through the tiled path
 (W4-5, next section). The I8 form:
 
 | | GGML | PoTal (`potal.h`) |
@@ -254,7 +281,7 @@ else `./output/log/debug-log.jsonl`, or `--gemmini-debug-log`), one
 printed to stdout/stderr. Layers `potal.backend` (`[POTAL_BACKEND] registered`,
 written with the first `device_init`), `potal.issuer`, `potal.tlb`,
 `potal.matmul`, `potal.supports_op`, `potal.summary`, and the resolved matmul
-layer for HP1 per-node records. Per node `node=... op=MUL_MAT src0_type=i8 ... M N K`,
+layer for MXINT per-node records. Per node `node=... op=MUL_MAT src0_type=i8 ... M N K`,
 `[POTAL_MATMUL] pack_A_bytes/pack_B_bytes`, `scale_base/generation`,
 `dispatch=HARDWARE issue_status=POTAL_OK` (printed only after the issue
 returned `POTAL_OK`), `fence_status=POTAL_OK`, `scale_release=POTAL_OK`,
@@ -278,18 +305,18 @@ Tests:
 `potal-ggml-smoke [--case=k16|k32|sched|all] [--verbose]`; `--verbose` adds
 GGML DEBUG lines. Exit 0 pass, 1 fail, 2 usage/environment error.
 
-Not implemented in the I8 form: other shapes; those go through the Q8_HP1 form
+Not implemented in the I8 form: other shapes; those go through the MXINT8 form
 only. Not implemented in the backend: F16/other quantized MUL_MAT,
 Paired Main/Residual execution, DIM32/64, dynamic backend loading, concurrent
 processes. The stripe pipeline (STRIPE_PIPELINE) has its own section below.
 
-## Q8_HP1 path: configured activation quantization, routes, compensation
+## MXINT8 path: configured activation quantization, routes, compensation
 
-`GGML_OP_MUL_MAT` with `src0` `GGML_TYPE_Q8_HP1` (`ne = {K, N}`, contiguous)
+`GGML_OP_MUL_MAT` with `src0` `GGML_TYPE_MXINT8` (`ne = {K, N}`, contiguous)
 and `src1` F32 (`ne = {K, M}`, contiguous), 2-D, any M and N, `K % 32 == 0`.
 Four separate notions: the *activation granularity* (the quantizer's
-metadata), the *weight granularity* (HP1: one carrier per 32-wide K block and
-column, `block`), the *weight format* (Q8_HP1 payload/scale contract) and the
+metadata), the *weight granularity* (MXINT: one carrier per 32-wide K block and
+column, `block`), the *weight format* (MXINT8 payload/scale contract) and the
 *hardware tile* (SPAD/ACC capacity, `potal_tile_select`).
 
 ```
@@ -297,7 +324,7 @@ matmul options          ggml::gemmini::resolve_matmul_options() (mode, rmd backe
 tile plan               potal_tile_select() -> args.tile_I/J/K, activation_rows_per_stripe
 src1 F32 --ggml::gemmini::quants::quantize_activation--> A int8 [M][K] + act::Meta (+ residuals if RMD)
                          GGML_GEMMINI_ACTIVATION_QUANT: EXSIA | TENSOR | TOKEN | BLOCK | STRIPE
-src0 HP1 --weight reader (HP1 SCU route)--> B int8 [K][N], carrier[K/32][N], channel_scale[N]
+src0 MXINT --weight reader (MXINT SCU route)--> B int8 [K][N], carrier[K/32][N], channel_scale[N]
 route = activation metadata x block weight
   Tensor/Token/Stripe/ExSIA+block: one potal_tiled_matmul_auto over K,
       dst[m][n] = C[m][n] * row_scale[m] * channel_scale[n]
@@ -340,10 +367,10 @@ scale factors, no transpose, `full_C`; anything else is
 overlap of consecutive invocations are not used (every invocation is fenced and
 releases its scale slots before the next one writes).
 
-Q8_HP1 validation: the Gemmini `wreader::validate` / block readers (storage
+MXINT8 validation: the Gemmini `wreader::validate` / block readers (storage
 contract, zero padding, finite `channel_scale`, `m` in `0..32767` or
 `INT16_MIN` = zero carrier), plus one bit-identical, non-negative
-`channel_scale` per row (a row of 0 only with all blocks zero). The HP1
+`channel_scale` per row (a row of 0 only with all blocks zero). The MXINT
 exponent is applied only by the SCU, never again in reconstruction, and
 weights are never dequantized and requantized.
 
@@ -359,13 +386,13 @@ issuer (fail-stop) and leaks that job's DMA buffers on purpose.
 
 Logging uses the existing `ggml-gemmini-utils` system (no PoTal logger, no new
 schema): `log::debug` JSONL (`LOG_DEBUG=1`, `debug-log.jsonl` under
-`GEMMINI_LOG_DIR`), per HP1 node with the caller's trace context
+`GEMMINI_LOG_DIR`), per MXINT node with the caller's trace context
 (`gemmini_trace_operator`, bound on the issuer thread for the node's jobs):
 
 | Record | Proves |
 |---|---|
-| `[POTAL] config backend=POTAL node= ... weight_type=Q8_HP1 weight_granularity=block activation_quant= compensation= rmd_backend= M= N= K= rows=prefill_shaped\|decode_shaped params_sha256=` | the configuration this node ran with |
-| `[POTAL] route=Tensor+block activation_meta=Tensor dispatcher=potal_tiled_matmul_auto ... shift_carrier_count=` | the route chosen from the metadata the quantizer actually produced; HP1 carrier statistics |
+| `[POTAL] config backend=POTAL node= ... weight_type=MXINT8 weight_granularity=block activation_quant= compensation= rmd_backend= M= N= K= rows=prefill_shaped\|decode_shaped params_sha256=` | the configuration this node ran with |
+| `[POTAL] route=Tensor+block activation_meta=Tensor dispatcher=potal_tiled_matmul_auto ... shift_carrier_count=` | the route chosen from the metadata the quantizer actually produced; MXINT carrier statistics |
 | `[POTAL] route= ... jobs= k_groups= tile_I/J/K I0/J0/K0 pads spad/acc rows scale_slots generation= tlb_flushes= loop_ws_issued= fence_ok= scale_writes= scale_releases= status=` | the hardware work actually issued and fenced |
 | `[POTAL] weight= weight_cache=HIT\|MISS\|BYPASS\|UNCACHED validation=performed\|skipped pack=performed\|skipped prepare_ms= alloc_ms= lookup_ms= weight_bytes= cache_entries= cache_bytes= cache_budget=` | whether this node validated and unpacked its weight or reused the prepared one |
 | `[POTAL] compensation= residual_payloads= corrections_merged= residual_events=` | what the compensation step actually did (OFF: all 0) |
@@ -390,7 +417,7 @@ only (the control). Each planned GEMM runs as the issuer's owner step
 (`run_planned_stripe_gemm`: preflight, TLB FLUSH + FENCE, then the execution of
 the C API `potal_tiled_matmul_stripe()`); a descriptor the preflight refuses
 issues no command. The residual merge uses the prepared weight's channel scales
-(no per-stripe HP1 revalidation), and every `[POTAL_STRIPE] event=` stage record
+(no per-stripe MXINT revalidation), and every `[POTAL_STRIPE] event=` stage record
 carries the run's `event_sequence`, written in that order.
 
 ```
@@ -408,7 +435,7 @@ other capacities. Details, numerics, logs and commands:
 
 ### Prepared weights (`matmul/weight_cache.hpp`)
 
-A Q8_HP1 weight is validated and unpacked into B / carriers / channel_scale
+A MXINT8 weight is validated and unpacked into B / carriers / channel_scale
 once per backend instance and reused by every later MUL_MAT of it, so decode
 steps do no O(N x K) weight work. Only a weight in a
 `GGML_BACKEND_BUFFER_USAGE_WEIGHTS` buffer is cached (llama.cpp sets it on
@@ -431,7 +458,7 @@ directly in column tiles instead of one checked reader call per element.
 `potal-weight-prep-bench [--gguf model.gguf]` measures both on the host.
 
 `log::cycle` intervals with `LOG_CYCLE=1`: `potal.act_quant`,
-`potal.weight_pack_hp1` (preparing nodes only), `potal.route_call` (caller side: submission, issuer
+`potal.weight_pack_mxint` (preparing nodes only), `potal.route_call` (caller side: submission, issuer
 wait and reconstruction, not SCU time), `potal.compensation`, each with the
 node's semantic identity (phase, graph occurrence, ordinal) and source role.
 Every completed node adds a performance NPU record `POTAL/dense/work_total_cycles`
@@ -447,14 +474,14 @@ prefill/decode-shaped node counts, jobs, LOOP_WS, fences, scale writes/
 releases, TLB flushes, zero/shift carriers, compensation counters and
 `supports_op_mul_mat_rejected_answers` (answers, not executions). Which backend
 the scheduler assigned is printed by ggml itself with `GGML_SCHED_DEBUG=2`.
-Guest seconds are not FPGA cycles. The CPU backend does not run Q8_HP1
-MUL_MAT, so an HP1 GEMM is never silently computed on the CPU.
+Guest seconds are not FPGA cycles. The CPU backend does not run MXINT8
+MUL_MAT, so an MXINT GEMM is never silently computed on the CPU.
 
 | Binary | Runs on | Checks | Final line |
 |---|---|---|---|
-| `potal-tiling-unit-test` | host and target (emulator, no accelerator) | tile choice vs gemmini.h, tiled execution on an RTL-semantics emulator == integer golden (multi-tile, K chunks, padding, zero carriers, Sat32), scale release, fail-stop, HP1 validation, the configured dispatcher (metadata kind, route, never TENSOR in its place), all five algorithms through their own quantizer and route vs a golden from the raw metadata and vs their own dequantization, compensation as configured, generation wrap, GGML contract | `POTAL_TILING_UNIT_TEST PASS` |
+| `potal-tiling-unit-test` | host and target (emulator, no accelerator) | tile choice vs gemmini.h, tiled execution on an RTL-semantics emulator == integer golden (multi-tile, K chunks, padding, zero carriers, Sat32), scale release, fail-stop, MXINT validation, the configured dispatcher (metadata kind, route, never TENSOR in its place), all five algorithms through their own quantizer and route vs a golden from the raw metadata and vs their own dequantization, compensation as configured, generation wrap, GGML contract | `POTAL_TILING_UNIT_TEST PASS` |
 | `potal-tiling-unit-test` (W) | host and target | prepared-weight cache: MISS then HIT, operands == the reader's per-element values, cached dst == per-call dst bitwise for all five algorithms, distinct weights and views, uncached/bypass/budget, invalid weights never cached, mutation only after clear(), concurrent first use, fatal abandon through the backend | (same) |
-| `potal-hp1-smoke` | FireSim (RISC-V Linux) | F32 x Q8_HP1 graphs on the POTAL backend (configured route), every element == CPU golden of the same route, invocations fenced, scales released, one TLB flush per job, compensation counters; GPT-2 qkv/lm_head shapes; 2-layer chain; DMA reallocation; generation wrap asserted from the totals | `POTAL_HP1_SMOKE PASS` |
+| `potal-mxint-smoke` | FireSim (RISC-V Linux) | F32 x MXINT8 graphs on the POTAL backend (configured route), every element == CPU golden of the same route, invocations fenced, scales released, one TLB flush per job, compensation counters; GPT-2 qkv/lm_head shapes; 2-layer chain; DMA reallocation; generation wrap asserted from the totals | `POTAL_MXINT_SMOKE PASS` |
 | `potal-stripe-api-test` | host and target (emulator) | C11 caller of `potal_tiled_matmul_stripe` (header, link, layout), frozen plans (tail lowers tile_i only, N tail, K chunks) == integer reference, no tile search while executing, refused descriptors issue nothing, generation wrap, fatal session, shared generations with the legacy API | `POTAL_STRIPE_API_TEST PASS` |
 | `potal-residual-unit-test` | host and target (emulator) | PoTal WS residual: run-aware request, K32 padded lowering == compact-run golden (INT32 bit-exact) for run lengths 1/15/16/17/31/32, multi-run, carry lanes, zero/large carriers, saturation, Sat32 cancellation order; INT64 reconstruction and checked merge == golden; failure cases | `POTAL_RESIDUAL_UNIT_TEST PASS` |
 | `potal-stripe-pipeline-test` | host and target (emulator thread) | real ExSIA events through the production run/driver: overlap and backpressure gates, semantic capacity, serialized == pipelined == golden, immutable accepted stripes, failure wake-up, no partial commit, repeated runs, producer placement | `POTAL_STRIPE_PIPELINE_TEST PASS` |
@@ -491,7 +518,7 @@ OMP_NUM_THREADS=3 OMP_DYNAMIC=FALSE OMP_PROC_BIND=FALSE OMP_DISPLAY_ENV=TRUE \
 # Bare-metal ELF (needs riscv64-unknown-elf-gcc: source chipyard env.sh)
 scripts/potal-build-baremetal.sh build-potal-host
 
-# GGML backend, host. The HP1 validation configuration is spelled out; plain
+# GGML backend, host. The MXINT validation configuration is spelled out; plain
 # cmake defaults differ (GGML_GEMMINI_ACTIVATION_QUANT=EXSIA, GGML_GEMMINI_ENABLE_RMD=ON).
 POTAL_OPTS=(-DGGML_GEMMINI=OFF -DGGML_POTAL=ON -DPOTAL_API_ONLY=OFF -DGGML_BACKEND_DL=OFF -DLLAMA_CURL=OFF
   -DPOTAL_EXPECTED_DIM=16 -DPOTAL_HW_PARAMS:FILEPATH="$PARAMS/gemmini_potal_params.h"
@@ -518,7 +545,7 @@ B=/root/workspace/llama.cpp-potal/build-potal-ggml-d16/bin
 MODEL=/root/workspace/llama.cpp-potal/models/gpt2/gpt2.Q8_HP1.gguf
 cd "$B"
 ./potal-ggml-smoke --case=k16 --verbose; ./potal-ggml-smoke --case=k32 --verbose; ./potal-ggml-smoke --case=sched
-./potal-hp1-smoke --quick && ./potal-hp1-smoke      # expects "POTAL_HP1_SMOKE PASS"
+./potal-mxint-smoke --quick && ./potal-mxint-smoke      # expects "POTAL_MXINT_SMOKE PASS"
 
 # End to end: short prompt, prefill + decode. Exit status kept separately from the logs.
 export GEMMINI_LOG_DIR=/root/potal-log-gpt2; mkdir -p "$GEMMINI_LOG_DIR"
@@ -528,7 +555,7 @@ echo "llama-cli exit=$?"
 ```
 
 A run counts as PoTal end to end only if `llama-cli` exits 0, the
-`potal.summary` record (`[POTAL] summary`) in the debug log shows `hp1_failed=0`, `hp1_completed > 0` with every
+`potal.summary` record (`[POTAL] summary`) in the debug log shows `mxint_failed=0`, `mxint_completed > 0` with every
 completion on `route_tensor_block`, `prefill_shaped > 0` and `decode_shaped >
 0`, `residual_payloads=0 compensation_executed=0` (compensation OFF), `fences
 == loop_ws_issued`, `scale_writes == scale_releases`, `tlb_flushes ==

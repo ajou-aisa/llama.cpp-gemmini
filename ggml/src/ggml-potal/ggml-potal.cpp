@@ -14,6 +14,9 @@
 #include "matmul/pack.hpp"
 #include "ops.hpp"
 #include "potal.h"
+#if defined(GGML_POTAL_PROTOCOL)
+#include "matmul/protocol-session.hpp"
+#endif
 #include "trace/timeline.hpp"
 
 #include "../ggml-npu-common/profiling/include/npu/log.hpp"
@@ -39,6 +42,9 @@ namespace {
 struct potal_context : ggml::potal::backend_state {
     // Monotonic across failed compute, scheduler reset and weight-cache clear.
     std::atomic<bool> compute_started{ false };
+#if defined(GGML_POTAL_PROTOCOL)
+    potal_protocol_client *protocol = nullptr;
+#endif
 };
 
 // supports_op is a device call without a backend instance: device-wide counters.
@@ -231,8 +237,8 @@ void potal_free(ggml_backend_t backend) {
     const auto                       cache = static_cast<const potal_context *>(backend->context)->weights.snapshot();
     ggml::potal::log::debug(
         "potal.summary",
-        "[POTAL] summary i8_completed=%llu i8_failed=%llu hp1_nodes=%llu hp1_completed=%llu "
-        "hp1_failed=%llu prefill_shaped=%llu decode_shaped=%llu route_tensor_block=%llu "
+        "[POTAL] summary i8_completed=%llu i8_failed=%llu mxint_nodes=%llu mxint_completed=%llu "
+        "mxint_failed=%llu prefill_shaped=%llu decode_shaped=%llu route_tensor_block=%llu "
         "route_token_block=%llu route_stripe_block=%llu route_exsia_block=%llu route_block_block=%llu "
         "tiled_jobs=%llu loop_ws_issued=%llu validated_api=%llu fences=%llu scale_writes=%llu "
         "scale_releases=%llu tlb_flushes=%llu zero_carriers=%llu shift_carriers=%llu "
@@ -251,8 +257,8 @@ void potal_free(ggml_backend_t backend) {
         "paired_index_configs=%llu paired_index_writes=%llu paired_readbacks=%llu paired_readback_tiles=%llu "
         "paired_fences=%llu paired_drains=%llu",
         (unsigned long long) st.gemm_completed, (unsigned long long) st.gemm_failed,
-        (unsigned long long) st.hp1_nodes, (unsigned long long) st.hp1_completed,
-        (unsigned long long) st.hp1_failed, (unsigned long long) st.prefill_shaped_nodes,
+        (unsigned long long) st.mxint_nodes, (unsigned long long) st.mxint_completed,
+        (unsigned long long) st.mxint_failed, (unsigned long long) st.prefill_shaped_nodes,
         (unsigned long long) st.decode_shaped_nodes,
         (unsigned long long) st.route_completed[GGML_POTAL_ROUTE_TENSOR_BLOCK],
         (unsigned long long) st.route_completed[GGML_POTAL_ROUTE_TOKEN_BLOCK],
@@ -311,6 +317,9 @@ void potal_free(ggml_backend_t backend) {
 ggml_status potal_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     potal_context & ctx = *static_cast<potal_context *>(backend->context);
     ctx.compute_started.store(true, std::memory_order_relaxed);
+#if defined(GGML_POTAL_PROTOCOL)
+    ggml::potal::protocol_graph_scope protocol_scope(ctx.protocol);
+#endif
     const uint64_t      graph_index = g_graph_count.fetch_add(1, std::memory_order_relaxed);
     const dump_config & dump        = dump_cfg();
     // Strict issuer (H3-8I-25S): hart 0's CPU runs only the issuer, so the calling thread
@@ -420,11 +429,20 @@ const char * potal_device_get_description(ggml_backend_dev_t dev) {
     static char description[256];
     static const int written = std::snprintf(
         description, sizeof(description),
+#if defined(POTAL_W4A4)
+        "PoTal W4A4 WS Sat32 DIM%u RoCC custom-3 on hart 0: F32 x MXINT4 -> F32 "
+        "(%s act quant, packed INT4 ABI 1, MXINT SCU carriers, Top-3, "
+#else
         "PoTal A8W8 WS Sat32 DIM%u RoCC custom-3 on hart 0: MUL_MAT I8 x I8 -> F32 (x1 carriers, M=N=%u, "
-        "K=%u|%u); F32 x Q8_HP1 -> F32 (%s act quant, HP1 SCU carriers, potal_tiled_matmul_auto, "
+        "K=%u|%u); F32 x MXINT8 -> F32 (%s act quant, MXINT SCU carriers, potal_tiled_matmul_auto, "
+#endif
         "compensation %s)",
+#if defined(POTAL_W4A4)
+        (unsigned) potal_hw_dim(), ggml::potal::options::activation_quant_name(),
+#else
         (unsigned) potal_hw_dim(), (unsigned) potal_hw_dim(), (unsigned) potal_hw_dim(),
         (unsigned) (2 * potal_hw_dim()), ggml::potal::options::activation_quant_name(),
+#endif
         ggml::potal::options::compensation_name);
     GGML_UNUSED(written);
     return description;
@@ -550,7 +568,11 @@ ggml_status potal_prepare_node(ggml_backend_t backend, const ggml_tensor * node)
     potal_context & ctx = *static_cast<potal_context *>(backend->context);
     if (ctx.compute_started.load(std::memory_order_relaxed) || node == nullptr ||
         node->op != GGML_OP_MUL_MAT || node->src[0] == nullptr ||
-        node->src[0]->type != GGML_TYPE_Q8_HP1 ||
+#if defined(POTAL_W4A4)
+        node->src[0]->type != GGML_TYPE_MXINT4 ||
+#else
+        node->src[0]->type != GGML_TYPE_MXINT8 ||
+#endif
         ggml::potal::attention::get_role(node) != ggml::potal::attention::role::none) {
         return GGML_STATUS_SUCCESS;
     }
@@ -562,7 +584,7 @@ ggml_status potal_prepare_node(ggml_backend_t backend, const ggml_tensor * node)
     try {
         if (ctx.weights.snapshot().budget == 0) return GGML_STATUS_SUCCESS;
         // Scheduling has not allocated activation/output data yet.
-        const ggml_potal_reject reason = ggml::potal::check_mul_mat_hp1(node, false, nullptr);
+        const ggml_potal_reject reason = ggml::potal::check_mul_mat_mxint(node, false, nullptr);
         if (reason != GGML_POTAL_REJECT_NONE) {
             ggml::potal::log::failure("potal.init", "[POTAL_INIT] node=%s invalid static MUL_MAT (%s)",
                                       node->name, ggml_potal_reject_name(reason));
@@ -603,7 +625,11 @@ ggml_backend_t ggml_backend_potal_init(void) {
         return true;
     }();
     GGML_UNUSED(registered);
+#if defined(POTAL_W4A4)
+    ggml::potal::log::debug("potal.backend", "[POTAL_BACKEND] device_init dim=%u precision=W4A4 params_sha256=%s",
+#else
     ggml::potal::log::debug("potal.backend", "[POTAL_BACKEND] device_init dim=%u precision=A8W8 params_sha256=%s",
+#endif
                             (unsigned) potal_hw_dim(), potal_hw_params_sha256());
     ggml_backend_t backend = new ggml_backend{
         /* .guid      = */ potal_guid(),
@@ -664,6 +690,23 @@ bool ggml_backend_potal_get_stats(ggml_backend_t backend, ggml_backend_potal_sta
     stats->weight_cache_bytes             = cache.bytes;
     stats->weight_cache_budget            = cache.budget;
     return true;
+}
+
+bool ggml_backend_potal_set_protocol(ggml_backend_t backend, potal_protocol_client *client) {
+#if defined(GGML_POTAL_PROTOCOL)
+    if (!ggml_backend_is_potal(backend) || !client || !client->device.active ||
+        client->device.quarantined || client->paired || client->direct_pending ||
+        client->device.outstanding || client->state.acquired)
+        return false;
+    auto &ctx = *static_cast<potal_context *>(backend->context);
+    if (ctx.compute_started.load(std::memory_order_relaxed)) return false;
+    ctx.protocol = client;
+    return true;
+#else
+    GGML_UNUSED(backend);
+    GGML_UNUSED(client);
+    return false;
+#endif
 }
 
 bool ggml_backend_potal_get_last_stats(ggml_backend_potal_stats * out) {

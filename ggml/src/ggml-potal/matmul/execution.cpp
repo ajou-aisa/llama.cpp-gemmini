@@ -1,8 +1,20 @@
 #include "execution.hpp"
+#if defined(GGML_POTAL_PROTOCOL)
+#include "protocol-session.hpp"
+#include "paired-auto.hpp"
+#include <thread>
+#include <system_error>
+#endif
+#if defined(POTAL_W4A4)
+#include "potal-int4.h"
+#endif
 
 #include "ggml-impl.h"
 #include "log.hpp"
 #include "stripe-api.hpp"
+#if defined(POTAL_W4A4)
+#include "../trace/issuer-profile.h"
+#endif
 
 #include "potal_hw_params.h"
 
@@ -254,8 +266,13 @@ constexpr uint32_t SCALE_SLOT = 192;
 // DMA staging buffers for the whole process, in the validated smoke-test
 // layout. Only the issuer thread touches them, and only while no GEMM is in
 // flight; they are never freed, so an unfinished GEMM cannot hit reused memory.
+#if defined(POTAL_W4A4)
+alignas(POTAL_HW_MAX_BYTES) int8_t  stage_a[DIM * K_STAGE / 2];
+alignas(POTAL_HW_MAX_BYTES) int8_t  stage_b[K_STAGE * DIM / 2];
+#else
 alignas(POTAL_HW_MAX_BYTES) int8_t  stage_a[DIM * K_STAGE];
 alignas(POTAL_HW_MAX_BYTES) int8_t  stage_b[K_STAGE * DIM];
+#endif
 alignas(DIM * sizeof(int32_t)) int32_t stage_c[DIM * DIM];
 
 potal_gemm_ws make_request(uint32_t k, uint32_t generation) {
@@ -271,7 +288,7 @@ potal_gemm_ws make_request(uint32_t k, uint32_t generation) {
     g.k                = k;
     g.scale_base       = SCALE_SLOT;
     g.scale_generation = generation;
-    g.passes_per_block = k / DIM; // one scale block: the x1 carriers cover all of K
+    g.passes_per_block = k / DIM; // one x1 carrier covers all passes of this internal job
     g.flags            = 0;
     return g;
 }
@@ -455,6 +472,9 @@ void issuer::main_loop() {
         std::string  why;
         potal_status status = POTAL_OK;
         const bool   fatal  = (*task)(why, status);
+#if defined(POTAL_W4A4)
+        potal_issuer_profile_flush(stderr);
+#endif
         lock.lock();
         if (fatal) {
             failure        = why;
@@ -487,6 +507,8 @@ bool issuer::bring_up() {
     cpu = hart0_cpu;
     log::debug("potal.issuer", "[POTAL_ISSUER] tid=%ld cpu=%d hart=0 affinity={%d}", tid, cpu, cpu);
 
+    // In INT4 builds, potal_tlb_flush requires the exact stream capability
+    // even without streaming, so a mismatched image cannot reach DMA.
     // Drop accelerator TLB entries an earlier process left behind. FLUSH has
     // no response; the FENCE behind it completing means it was applied.
     const char * step = "tlb_flush";
@@ -525,10 +547,23 @@ gemm_report issuer::execute(const gemm_job & job) {
     }
 
     auto t = clock_type::now();
+#if defined(POTAL_W4A4)
+    r.status = potal_int4_pack_rows(reinterpret_cast<uint8_t *>(stage_a), sizeof(stage_a),
+        K_STAGE / 2, job.a, job.k, DIM, job.k);
+    if (r.status == POTAL_OK) {
+        r.status = potal_int4_pack_rows(reinterpret_cast<uint8_t *>(stage_b), sizeof(stage_b),
+            DIM / 2, job.b, DIM, job.k, DIM);
+    }
+    if (r.status != POTAL_OK) {
+        r.stage = "pack_int4";
+        return r;
+    }
+#else
     for (uint32_t m = 0; m < DIM; ++m) {
         std::memcpy(stage_a + m * K_STAGE, job.a + m * job.k, job.k);
     }
     std::memcpy(stage_b, job.b, job.k * DIM);
+#endif
     std::fill(stage_c, stage_c + DIM * DIM, C_UNWRITTEN);
     r.stage_s += seconds_since(t);
 
@@ -676,7 +711,48 @@ issuer & get_issuer() {
 } // namespace
 
 gemm_report run_gemm(const gemm_job & job) {
-#if defined(__riscv)
+#if defined(GGML_POTAL_PROTOCOL)
+    gemm_report r;
+    auto *client = production_protocol_client();
+    if (!client) {
+        r.status = POTAL_ERR_INVALID_ARGUMENT;
+        r.stage = "protocol_attachment";
+        return r;
+    }
+    auto ops = production_protocol_ops(client);
+    potal_ws_session session{&ops, 0, {}};
+    const auto check = make_request(job.k, 1);
+    r.status = potal_gemm_ws_check(&check);
+    if (r.status != POTAL_OK || !job.a || !job.b || !job.c) {
+        if (r.status == POTAL_OK) r.status = POTAL_ERR_INVALID_ARGUMENT;
+        r.stage = "check";
+        return r;
+    }
+#if defined(POTAL_W4A4)
+    r.status = potal_int4_pack_rows(reinterpret_cast<uint8_t *>(stage_a), sizeof(stage_a),
+        K_STAGE / 2, job.a, job.k, DIM, job.k);
+    if (r.status == POTAL_OK)
+        r.status = potal_int4_pack_rows(reinterpret_cast<uint8_t *>(stage_b), sizeof(stage_b),
+            DIM / 2, job.b, DIM, job.k, DIM);
+    if (r.status != POTAL_OK) { r.stage = "pack_int4"; return r; }
+#else
+    for (uint32_t row = 0; row < DIM; ++row)
+        std::memcpy(stage_a + row * K_STAGE, job.a + row * job.k, job.k);
+    std::memcpy(stage_b, job.b, job.k * DIM);
+#endif
+    uint32_t carriers[POTAL_HW_DIM]{};
+    const tiled_job tiled{POTAL_HW_DIM, POTAL_HW_DIM, job.k, stage_a, K_STAGE, stage_b, POTAL_HW_DIM,
+                          carriers, POTAL_HW_DIM, job.k, stage_c, POTAL_HW_DIM};
+    const auto result = tiled_matmul(tiled, session);
+    r.ok = result.ok;
+    r.fatal = result.fatal;
+    r.status = result.status;
+    r.stage = result.stage;
+    r.issued = result.work.invocations != 0;
+    r.fenced = result.work.fences != 0;
+    if (r.ok) std::memcpy(job.c, stage_c, sizeof(stage_c));
+    return r;
+#elif defined(__riscv)
     issuer &    iss = get_issuer();
     gemm_report r;
     const bool  ran = iss.run([&](std::string & why, potal_status & status) {
@@ -709,7 +785,18 @@ gemm_report run_gemm(const gemm_job & job) {
 }
 
 tiled_report run_tiled(const tiled_job & job) {
-#if defined(__riscv)
+#if defined(GGML_POTAL_PROTOCOL)
+    auto *client = production_protocol_client();
+    if (!client) {
+        tiled_report r;
+        r.status = POTAL_ERR_INVALID_ARGUMENT;
+        r.stage = "protocol_attachment";
+        return r;
+    }
+    auto ops = production_protocol_ops(client);
+    potal_ws_session session{&ops, 0, {}};
+    return tiled_matmul(job, session);
+#elif defined(__riscv)
     issuer &     iss = get_issuer();
     tiled_report r;
     const bool   ran = iss.run([&](std::string & why, potal_status & status) {
@@ -854,6 +941,9 @@ int producer_affinity::cpu() const {
 }
 
 struct issuer_owner::state {
+#if defined(GGML_POTAL_PROTOCOL)
+    std::thread protocol_worker;
+#endif
 #if defined(__riscv)
     issuer *                     iss    = nullptr;
     std::unique_lock<std::mutex> hold;          // the issuer's one-request lock, start() .. join()
@@ -870,7 +960,36 @@ issuer_owner::~issuer_owner() {
 }
 
 bool issuer_owner::start(stripe_consumer consume, std::string & why, potal_status & status) {
-#if defined(__riscv)
+#if defined(GGML_POTAL_PROTOCOL)
+    auto *client = production_protocol_client();
+    if (!client || st_->protocol_worker.joinable()) {
+        why = "protocol client unavailable or issuer already started";
+        status = client ? POTAL_ERR_BUSY : POTAL_ERR_INVALID_ARGUMENT;
+        return false;
+    }
+    try {
+        st_->protocol_worker = std::thread([client, consume = std::move(consume)] {
+            protocol_thread_scope borrow(client);
+            auto ops = production_protocol_ops(client);
+            potal_stripe_session session{{&ops, 0, {}}};
+            owner_runners runners;
+            runners.planned = [&](const potal_stripe_gemm_desc &desc) {
+                return run_planned_stripe_gemm(session, desc);
+            };
+            runners.paired = [&](const potal_paired_request &req, potal_paired_report &report) {
+                return run_paired_on_owner(req, &session.ws.generation, true, report);
+            };
+            const auto result = consume(runners);
+            if (result.fatal) client->device.quarantined = client->device.registry->quarantined = 1;
+        });
+    } catch (const std::system_error &error) {
+        why = error.what();
+        status = POTAL_ERR_BUSY;
+        return false;
+    }
+    status = POTAL_OK;
+    return true;
+#elif defined(__riscv)
     if (st_->hold.owns_lock()) {
         why    = "stripe stream already started";
         status = POTAL_ERR_BUSY;
@@ -911,6 +1030,9 @@ bool issuer_owner::start(stripe_consumer consume, std::string & why, potal_statu
 }
 
 void issuer_owner::join() {
+#if defined(GGML_POTAL_PROTOCOL)
+    if (st_->protocol_worker.joinable()) st_->protocol_worker.join();
+#endif
 #if defined(__riscv)
     if (st_->posted) {
         st_->iss->wait_done();
@@ -923,7 +1045,12 @@ void issuer_owner::join() {
 }
 
 bool issuer_owner::pin_producer(bool one_cpu, std::string & why) {
-#if defined(__riscv)
+#if defined(GGML_POTAL_PROTOCOL)
+    (void)one_cpu;
+    if (st_->protocol_worker.joinable()) return true;
+    why = "protocol issuer is not running";
+    return false;
+#elif defined(__riscv)
     const issuer_info i = st_->posted ? st_->iss->info() : issuer_info{};
     if (!i.ready || i.cpu < 0) {
         why = "the issuer is not running a stripe stream";

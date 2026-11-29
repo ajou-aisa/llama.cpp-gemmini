@@ -18,7 +18,7 @@ namespace seq = potal_test::e4c1;
 
 namespace ggml::potal {
 potal_status e4c1_tile_select(size_t, size_t, size_t, uint32_t, potal_tile_plan *);
-pipeline_report e4c1_run_pipeline(const ggml_tensor *, npu_matmul_args &, const hp1_weight &,
+pipeline_report e4c1_run_pipeline(const ggml_tensor *, npu_matmul_args &, const prepared_weight &,
                                  const potal_tile_plan &, const pipeline_config &, stripe_owner &);
 }
 
@@ -141,7 +141,7 @@ struct raw_stripe {
 std::vector<raw_stripe> * active_raw = nullptr;
 bool raw_ok = true;
 
-std::vector<raw_stripe> packet_direct_golden(const npu_matmul_args & args, const hp1_operands & o) {
+std::vector<raw_stripe> packet_direct_golden(const npu_matmul_args & args, const matmul_operands & o) {
     namespace rmd = ggml::npu::rmd;
     const auto * meta = std::get_if<ggml::npu::quants::act::exsia::Meta>(&args.act_quant.storage());
     require_e4c1(meta != nullptr, "raw golden metadata");
@@ -411,7 +411,7 @@ void controlled_case(ggml_backend_t backend, const bench_case & c, int repeats, 
     ggml_init_params ip{size_t(4 * (c.n*c.k + 2*c.m*c.n + c.m*c.k) + 64*1024*1024), nullptr, false};
     ggml_context_ptr context(ggml_init(ip));
     require_e4c1(bool(context), "context allocation");
-    auto * w = hp1_weight_tensor(context.get(), c.k, c.n, rng);
+    auto * w = mxint_weight_tensor(context.get(), c.k, c.n, rng);
     auto * x = activations(context.get(), c.k, c.m, rng, c.outlier, c.blocks, c.step);
     auto * expected = ggml_new_tensor_2d(context.get(), GGML_TYPE_F32, c.n, c.m);
     potal_tile_plan original, frozen;
@@ -425,12 +425,12 @@ void controlled_case(ggml_backend_t backend, const bench_case & c, int repeats, 
                      frozen.tile_I == original.tile_I && frozen.tile_J == original.tile_J,
                      "target requires original I1J9K48 and retained I/J K28");
     npu_matmul_args args;
-    hp1_operands operands;
-    hp1::stats unpack_stats;
+    matmul_operands operands;
+    mxint::stats unpack_stats;
     require_e4c1(operands.allocate({c.m,c.n,c.k}) &&
         init_args(w, expected, {c.m,c.n,c.k}, "", "e4c1_prepare",
                   ggml::npu::residual::ResidualRoute::ws_packet, original, args) &&
-        unpack_weights(args, operands, &unpack_stats) == hp1::status::ok &&
+        unpack_weights(args, operands, &unpack_stats) == mxint::status::ok &&
         quantize_activations(x, args, operands), "independent preparation");
     const uint64_t expected_hash = fingerprint_prepared(args);
     if (!std::strcmp(c.name, "decode_1x768x768"))
@@ -450,7 +450,7 @@ void controlled_case(ggml_backend_t backend, const bench_case & c, int repeats, 
     ggml_init_params wip{2*ggml_tensor_overhead(), nullptr, true};
     ggml_context_ptr weight_context(ggml_init(wip));
     require_e4c1(bool(weight_context), "weight context allocation");
-    auto * cached = ggml_new_tensor_2d(weight_context.get(), GGML_TYPE_Q8_HP1, c.k, c.n);
+    auto * cached = ggml_new_tensor_2d(weight_context.get(), GGML_TYPE_MXINT8, c.k, c.n);
     auto * buft = ggml_backend_cpu_buffer_type();
     ggml_backend_buffer_ptr buffer(ggml_backend_buft_alloc_buffer(buft, ggml_backend_buft_get_alloc_size(buft,cached)));
     require_e4c1(buffer && ggml_backend_tensor_alloc(buffer.get(),cached,ggml_backend_buffer_get_base(buffer.get())) ==
@@ -480,7 +480,7 @@ void controlled_case(ggml_backend_t backend, const bench_case & c, int repeats, 
         capture_prepared = false;
         active_raw = nullptr; // owner joined before graph_compute returns
         require_e4c1(run.ok && !run.fallback, "route/output failed or paired fallback attempted");
-        require_e4c1(run.after.hp1_completed-run.before.hp1_completed == 1 &&
+        require_e4c1(run.after.mxint_completed-run.before.mxint_completed == 1 &&
                      run.after.stripe_pipeline_nodes-run.before.stripe_pipeline_nodes == 1 &&
                      run.after.route_completed[GGML_POTAL_ROUTE_EXSIA_BLOCK]-
                          run.before.route_completed[GGML_POTAL_ROUTE_EXSIA_BLOCK] == 1 &&
@@ -591,7 +591,7 @@ potal_status e4c1_tile_select(size_t m,size_t n,size_t k,uint32_t ppb,potal_tile
     return POTAL_OK;
 }
 
-pipeline_report e4c1_run_pipeline(const ggml_tensor * x,npu_matmul_args & args,const hp1_weight & w,
+pipeline_report e4c1_run_pipeline(const ggml_tensor * x,npu_matmul_args & args,const prepared_weight & w,
                                  const potal_tile_plan & plan,const pipeline_config & config,stripe_owner & owner) {
     auto cfg = config;
     if (diagnostic_run || capture_prepared) {

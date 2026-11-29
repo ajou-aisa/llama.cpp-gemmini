@@ -25,7 +25,7 @@ constexpr bool compact_rmd_backend_available(bool hardware_target) {
     return hardware_target;
 }
 
-// Final integer tile result (SCU-scaled for production HP1). Physical tile
+// Final integer tile result (SCU-scaled for production MXINT). Physical tile
 // order is executor-internal; the assembler validates tags before storing
 // compressed output or composing the correction.
 struct PhysicalTile {
@@ -77,10 +77,10 @@ RmdStatus execute_rmd_stripe_ws_with_weights(const ggml_gemmini_args_t & args,
 
 } // namespace detail
 
-// Production HP1 executes a whole compact group K on the NPU, including SCU and
+// Production MXINT executes a whole compact group K on the NPU, including SCU and
 // signed32 fragment accumulation. Host work is radix composition and final
-// float reconstruction only. Legacy non-HP1 routes remain explicitly separate;
-// the checked-software HP1 oracle is available only through the test entry
+// float reconstruction only. Legacy non-MXINT routes remain explicitly separate;
+// the checked-software MXINT oracle is available only through the test entry
 // point.
 RmdStatus execute_rmd_stripe_ws(const ggml_gemmini_args_t & args,
                                 const StripePacket &        packet,

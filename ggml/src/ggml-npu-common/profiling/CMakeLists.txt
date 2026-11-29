@@ -84,6 +84,7 @@ if(Python3_Interpreter_FOUND AND DEFINED GGML_GEMMINI_ACTIVATION_BITS AND DEFINE
             --llama "${_OPTRACE_SOURCE_ROOT}" --headers "${_OPTRACE_SOURCE_ROOT}/ggml/src/ggml-gemmini"
             --out "${_OPTRACE_BUILD_DIR}" --cache "${CMAKE_BINARY_DIR}/CMakeCache.txt"
             --backend "${_OPTRACE_BACKEND}" --bits "${GGML_GEMMINI_ACTIVATION_BITS}"
+            --weight-bits "${GGML_GEMMINI_WEIGHT_BITS}"
             --dim "${GGML_GEMMINI_DIM}" --mode "${GGML_GEMMINI_DEFAULT_MATMUL_MODE}"
             --rmd "$<IF:$<BOOL:${GGML_GEMMINI_ENABLE_RMD}>,ON,OFF>"
         BYPRODUCTS "${_OPTRACE_BUILD_DIR}/optrace-build-config.hpp" "${_OPTRACE_BUILD_DIR}/source-identities.json"

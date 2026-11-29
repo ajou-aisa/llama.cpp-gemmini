@@ -1,6 +1,6 @@
 #pragma once
 
-// Prepared Q8_HP1 weights of one POTAL backend instance (backend_state).
+// Prepared MXINT8 weights of one POTAL backend instance (backend_state).
 //
 // A model weight is immutable for the life of the backend that computes with
 // it: llama.cpp creates the backends with a llama_context, and the model (its
@@ -60,9 +60,9 @@ const char * weight_cache_outcome_name(weight_cache_outcome o);
 
 struct weight_lookup {
     weight_cache_outcome        outcome = weight_cache_outcome::failed;
-    const hp1_weight *          weight  = nullptr;    // valid while the entry (or `transient`) lives
-    std::unique_ptr<hp1_weight> transient;            // owner of a bypass/uncached weight
-    quants::weight::hp1::status status  = quants::weight::hp1::status::ok;
+    const prepared_weight *          weight  = nullptr;    // valid while the entry (or `transient`) lives
+    std::unique_ptr<prepared_weight> transient;            // owner of a bypass/uncached weight
+    quants::weight::mxint::status status  = quants::weight::mxint::status::ok;
     ggml::npu::quants::wreader::WeightReaderStatus reader =
         ggml::npu::quants::wreader::WeightReaderStatus::Success;
     bool   alloc_failed = false;
@@ -84,7 +84,7 @@ class weight_cache {
     // clear/abandon preconditions as get().
     ggml_status prepare(const ggml_tensor * src0);
 
-    void abandon(const hp1_weight * w); // drop the entry of w and leak its buffers
+    void abandon(const prepared_weight * w); // drop the entry of w and leak its buffers
     void clear();                       // free every entry
 
     struct counters {
@@ -101,7 +101,7 @@ class weight_cache {
     static key key_of(const ggml_tensor * t);
 
     mutable std::mutex                             mutex_;
-    std::map<key, std::unique_ptr<hp1_weight>>     entries_;
+    std::map<key, std::unique_ptr<prepared_weight>>     entries_;
     counters                                       c_;
     bool                                           eager_grow_ = false;
 };

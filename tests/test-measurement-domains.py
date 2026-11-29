@@ -196,7 +196,7 @@ from metric_run import validate_metric_recipe
 
 def compiled(**changes):
     info = {"activation_metrics": 0, "residual_metrics": 0, "scale_metrics": 0, "backend": "HARDWARE",
-            "hp1": True, "gemmini": 1, "gemmini_option": "WS", "activation_bits": 8, "weight_bits": 8, "dim": 32,
+            "mxint": True, "gemmini": 1, "gemmini_option": "WS", "activation_bits": 8, "weight_bits": 8, "dim": 32,
             "activation_mode": "EXSIA", "block_size": 32, "rmd_enabled": 1, "rmd_backend": "WS"}
     info.update(changes)
     return info

@@ -354,13 +354,12 @@ static bool check_backend_neutral_checked_merge() {
     constexpr size_t row_stride = 7;
     constexpr size_t col_stride = 2;
 
-    std::vector<block_q16_h1> weights(columns * 2);
+    std::vector<block_mxint8> weights(columns * 2);
     for (size_t j = 0; j < columns; ++j) {
         for (size_t block = 0; block < 2; ++block) {
-            block_q16_h1 & weight = weights[j * 2 + block];
-            weight.c_b            = 1;
-            weight.R              = 0;
-            weight.s_rf           = j == 0 ? 0.5f : 2.0f;
+            block_mxint8 & weight = weights[j * 2 + block];
+            weight.m             = 0;
+            weight.channel_scale = j == 0 ? 0.5f : 2.0f;
         }
     }
 
@@ -368,11 +367,11 @@ static bool check_backend_neutral_checked_merge() {
     args.I                     = rows;
     args.J                     = columns;
     args.K                     = 64;
-    args.weight_format         = ggml_gemmini_args_t::weight_format_t::q16_h1;
-    args.q16_h1_blocks         = weights.data();
-    args.native_block_count    = weights.size();
-    args.native_blocks_per_row = 2;
-    args.native_weight_bytes   = weights.size() * sizeof(block_q16_h1);
+    args.weight_format         = ggml_gemmini_args_t::weight_format_t::mxint8;
+    args.mxint8_blocks         = weights.data();
+    args.mxint8_block_count     = weights.size();
+    args.mxint8_blocks_per_row  = 2;
+    args.native_weight_bytes   = weights.size() * sizeof(block_mxint8);
     args.activation_row_offset = 1;
     auto & meta                = args.act_quant.storage().emplace<act::token::Meta>();
     meta.scales                = {11.0f, 13.0f, 17.0f, 19.0f, 3.0f, 5.0f, 23.0f};
@@ -428,7 +427,7 @@ static bool check_backend_neutral_checked_merge() {
     const ggml::npu::rmd::Correction sparse_correction =
         ggml::npu::rmd::BlockScaledInt64Correction{{0, -3, 7, 0}};
     for (auto & weight : weights)
-        weight.s_rf = 0.0f;
+        weight.channel_scale = 0.0f;
     wrapped       = sentinel;
     nonzero_count = 99;
     if (ggml::npu::rmd::merge_rmd_correction(
@@ -439,8 +438,8 @@ static bool check_backend_neutral_checked_merge() {
                    stderr);
         return false;
     }
-    weights[0].s_rf = weights[1].s_rf = 0.5f;
-    weights[2].s_rf = weights[3].s_rf = 2.0f;
+    weights[0].channel_scale = weights[1].channel_scale = 0.5f;
+    weights[2].channel_scale = weights[3].channel_scale = 2.0f;
 
     ggml::npu::rmd::RmdStripeBuilder block_zero_builder;
     block_zero_builder.reset(5, row_begin, row_end - row_begin, args.K, columns);
@@ -455,14 +454,14 @@ static bool check_backend_neutral_checked_merge() {
         return false;
     }
 
-    weights[1].s_rf = 9.0f;
-    weights[3].s_rf = 10.0f;
+    weights[1].channel_scale = 9.0f;
+    weights[3].channel_scale = 10.0f;
     wrapped         = sentinel;
     args.f_out      = wrapped.data();
     if (ggml::npu::rmd::merge_rmd_correction(args, *block_zero_packet, correction) !=
             ggml::npu::rmd::RmdStatus::success ||
         wrapped != direct) {
-        std::fputs("FAIL: packet merge rejected mismatched s_rf in an untouched block\n", stderr);
+        std::fputs("FAIL: packet merge rejected mismatched column scale in an untouched block\n", stderr);
         return false;
     }
 
@@ -471,7 +470,7 @@ static bool check_backend_neutral_checked_merge() {
     if (ggml::npu::rmd::merge_rmd_correction(args, *packet, correction) !=
             ggml::npu::rmd::RmdStatus::unsupported_route ||
         wrapped != sentinel) {
-        std::fputs("FAIL: packet merge accepted touched mismatched s_rf or modified output\n",
+        std::fputs("FAIL: packet merge accepted touched mismatched column scale or modified output\n",
                    stderr);
         return false;
     }
@@ -481,12 +480,12 @@ static bool check_backend_neutral_checked_merge() {
     if (ggml::npu::rmd::merge_rmd_correction(args, row_begin, row_end, correction) !=
             ggml::npu::rmd::RmdStatus::unsupported_route ||
         wrapped != sentinel) {
-        std::fputs("FAIL: direct merge did not conservatively validate every Q16_H1 block\n",
+        std::fputs("FAIL: direct merge did not conservatively validate every MXINT8 block\n",
                    stderr);
         return false;
     }
-    weights[1].s_rf = 0.5f;
-    weights[3].s_rf = 2.0f;
+    weights[1].channel_scale = 0.5f;
+    weights[3].channel_scale = 2.0f;
 
     auto fails_without_writing = [&](const char *                           name,
                                      ggml::npu::rmd::RmdStatus          expected,
@@ -541,7 +540,7 @@ static bool check_backend_neutral_checked_merge() {
     }
     args.stride_f_out = row_stride;
 
-    weights[0].s_rf = weights[1].s_rf = std::numeric_limits<float>::quiet_NaN();
+    weights[0].channel_scale = weights[1].channel_scale = std::numeric_limits<float>::quiet_NaN();
     if (!fails_without_writing("invalid column weight scale",
                                ggml::npu::rmd::RmdStatus::unsupported_route,
                                row_begin,
@@ -549,7 +548,7 @@ static bool check_backend_neutral_checked_merge() {
                                correction)) {
         return false;
     }
-    weights[0].s_rf = weights[1].s_rf = 0.5f;
+    weights[0].channel_scale = weights[1].channel_scale = 0.5f;
 
     const ggml::npu::rmd::Correction overflowing =
         ggml::npu::rmd::BlockScaledInt64Correction{{
@@ -558,7 +557,7 @@ static bool check_backend_neutral_checked_merge() {
             std::numeric_limits<int64_t>::max(),
             1,
         }};
-    weights[0].s_rf = weights[1].s_rf = std::numeric_limits<float>::max();
+    weights[0].channel_scale = weights[1].channel_scale = std::numeric_limits<float>::max();
     if (!fails_without_writing("late floating merge overflow",
                                ggml::npu::rmd::RmdStatus::overflow,
                                row_begin,
@@ -566,7 +565,7 @@ static bool check_backend_neutral_checked_merge() {
                                overflowing)) {
         return false;
     }
-    weights[0].s_rf = weights[1].s_rf = 0.5f;
+    weights[0].channel_scale = weights[1].channel_scale = 0.5f;
 
     direct               = sentinel;
     args.f_out           = direct.data();

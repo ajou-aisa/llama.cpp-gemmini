@@ -437,7 +437,7 @@ void check_results(const paired_fixture &f, const paired_inputs &in, const expec
     if (in.packets[stripe]) {
         ggml::npu::quants::act::exsia::StripeMetadataSnapshot meta;
         meta.theta = in.theta[stripe];
-        require(residual::merge_prepared_hp1(f.weight, begin, begin + v.request.rows, meta, correction,
+        require(residual::merge_prepared_mxint(f.weight, begin, begin + v.request.rows, meta, correction,
                                             actual.data(), f.M, f.N, 1, nullptr) == grmd::RmdStatus::success,
                 "existing checked legacy F32 merge");
     }
@@ -490,7 +490,7 @@ void compare_existing_models(const paired_fixture &f, const paired_inputs &in, c
 
 void numerical(kind mode) {
     auto f = make_fixture(mode);
-    require(f.ok, "prepared HP1 fixture");
+    require(f.ok, "prepared MXINT fixture");
     const auto in = inputs(f, mode);
     const auto g = golden(f, in);
     if (mode == kind::zero)

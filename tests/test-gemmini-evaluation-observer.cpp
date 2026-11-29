@@ -23,8 +23,8 @@ int main(int argc, char **argv) {
         source[row * columns + 1] = 8.0f;
         source[row * columns + 40] = -17.0f;
     }
-    std::vector<block_q4_hp1> q4(outputs * 2);
-    std::vector<block_q8_hp1> q8(outputs * 2);
+    std::vector<block_mxint4> q4(outputs * 2);
+    std::vector<block_mxint8> q8(outputs * 2);
     for (size_t index = 0; index < q8.size(); ++index) {
         q4[index].channel_scale = q8[index].channel_scale = 0.5f;
         q4[index].m = q8[index].m = static_cast<int16_t>(index % 3);
@@ -36,21 +36,21 @@ int main(int argc, char **argv) {
         args->I = rows; args->J = outputs; args->K = columns; args->sA = columns;
         args->tile_I = 1; args->tile_J = 2; args->tile_K = 2;
         args->activation_rows_per_stripe = DIM;
-        args->matmul_layer = "synthetic.hp1.producer";
+        args->matmul_layer = "synthetic.mxint.producer";
         args->residual_route = residual::ResidualRoute::ws_packet;
         args->block_size_k = 32;
         args->native_block_count = outputs * 2;
         args->native_blocks_per_row = 2;
         if (GGML_GEMMINI_ACTIVATION_BITS == 4) {
-            args->weight_format = ggml_gemmini_args_t::weight_format_t::q4_hp1;
-            args->q4_hp1_blocks = q4.data();
-            args->native_weight_bytes = q4.size() * sizeof(block_q4_hp1);
+            args->weight_format = ggml_gemmini_args_t::weight_format_t::mxint4;
+            args->mxint4_blocks = q4.data();
+            args->native_weight_bytes = q4.size() * sizeof(block_mxint4);
         } else {
-            args->weight_format = ggml_gemmini_args_t::weight_format_t::q8_hp1;
-            args->q8_hp1_blocks = q8.data();
-            args->q8_hp1_block_count = q8.size();
-            args->q8_hp1_blocks_per_row = 2;
-            args->native_weight_bytes = q8.size() * sizeof(block_q8_hp1);
+            args->weight_format = ggml_gemmini_args_t::weight_format_t::mxint8;
+            args->mxint8_blocks = q8.data();
+            args->mxint8_block_count = q8.size();
+            args->mxint8_blocks_per_row = 2;
+            args->native_weight_bytes = q8.size() * sizeof(block_mxint8);
         }
         assert(args->A.allocate(rows, columns, GGML_GEMMINI_ACTIVATION_BITS));
     }
@@ -61,7 +61,7 @@ int main(int argc, char **argv) {
     quants::act::exsia::Meta first_meta, second_meta;
     assert(first.run(first_meta, &tensor, baseline));
     evaluation::Config config;
-    config.run_id = "synthetic-hp1-producer";
+    config.run_id = "synthetic-mxint-producer";
     config.workload_id = "small-tensor-shape-and-carrier-observer";
     const char *hash = std::getenv("EVALUATION_MANIFEST_SHA256");
     config.manifest_sha256 = hash ? hash : std::string(64, 'a');
@@ -93,7 +93,7 @@ int main(int argc, char **argv) {
             fragments += (run.compact_k_count + DIM - 1) / DIM;
 #if GGML_GEMMINI_SCALE_METRICS
             const auto plan = quants::wroute::resolve_weight_route_plan(
-                observed, quants::wroute::WeightScaleInfoMode::ResidualHp1Scu);
+                observed, quants::wroute::WeightScaleInfoMode::ResidualMxintScu);
             evaluation::observe_scu_block(observed, plan, packet->stripe_id, evaluation::ScaleWorkType::Residual,
                 run.original_block_id, request.m, (run.compact_k_count + DIM - 1) / DIM);
 #endif
@@ -121,5 +121,5 @@ int main(int argc, char **argv) {
     }
     assert(dense_count == outputs * 2 * 2 && residual_count > 0);
 #endif
-    std::cout << "EVALUATION_PRODUCER_OBSERVER numerical=PASS actual_hp1_carriers=PASS compact_runs=PASS\n";
+    std::cout << "EVALUATION_PRODUCER_OBSERVER numerical=PASS actual_mxint_carriers=PASS compact_runs=PASS\n";
 }

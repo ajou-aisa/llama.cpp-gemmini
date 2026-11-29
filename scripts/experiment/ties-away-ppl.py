@@ -33,7 +33,7 @@ class RTNResult(TypedDict):
 
 
 class MXResult(RTNResult):
-    hp1_proof: dict[str,str | int | bool]
+    mxint_proof: dict[str,str | int | bool]
 
 
 type Result = runtime.Result | MXResult | RTNResult
@@ -98,7 +98,7 @@ def verify(log: Path, job: runtime.Job, chunks: int) -> Result:
         outlier_selection=False,stripe_folding=False,residual=False,
         mxint4_matmuls=dense if job["bits"] == 4 else 0,mxint8_matmuls=dense if job["bits"] == 8 else 0),
         "Wrong MXINT-WA rounding/scaling/coverage")
-    return dict(**result,hp1_proof=proof)
+    return dict(**result,mxint_proof=proof)
 
 
 @lru_cache(maxsize=40)

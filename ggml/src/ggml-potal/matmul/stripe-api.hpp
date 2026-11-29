@@ -31,10 +31,13 @@ struct prepared_stripe_gemm {
 // The preflight of a planned GEMM: everything potal_tiled_matmul() and the
 // invocations below it would check, on the whole request (work_kind, m/n/k,
 // strides, scale_block_k, the frozen tiles against the shape and the
-// SPAD/ACC/WorkIdsPerLoop/scale-window limits, A/B DIM-byte and C DIM*4-byte
+// SPAD/ACC/WorkIdsPerLoop/scale-window limits, A/B alignment (INT4: 64 bytes,
+// INT8: DIM bytes), and C DIM*4-byte
 // alignment, operand extents within the 32-bit DRAM offset, C disjoint from A
 // and B, every carrier valid). Issues no command and touches no session. On
 // failure *stage names the check: request, tiles, operands or carriers.
+// INT4 A/B are packed, with even logical lda/ldb and physical pitch ld/2.
+// INT8 A/B use one byte per element.
 potal_status prepare_stripe_gemm(const potal_stripe_gemm_desc & desc, prepared_stripe_gemm & out, const char ** stage);
 
 // One planned GEMM as the accelerator owner runs it (the hart-0 issuer after

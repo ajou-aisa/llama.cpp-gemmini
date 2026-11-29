@@ -55,7 +55,9 @@ endif()
 
 set(GGML_NPU "" CACHE STRING "NPU architecture: NONE, GEMMINI or POTAL (empty: derived from GGML_GEMMINI/GGML_POTAL)")
 set_property(CACHE GGML_NPU PROPERTY STRINGS "" NONE GEMMINI POTAL)
-set(NPU_PRECISION "" CACHE STRING "Single NPU precision: INT8 or INT4 (POTAL); INT8 or INT16 (GEMMINI, INT16 REFERENCE only)")
+set(NPU_PRECISION "" CACHE STRING "Physical NPU datapath: INT8/FP32 (Gemmini), INT4/INT8 (PoTAL)")
+set_property(CACHE NPU_PRECISION PROPERTY STRINGS "" INT4 INT8 FP32)
+include(${CMAKE_CURRENT_LIST_DIR}/npu-software-config.cmake)
 set(NPU_TRANSPORT "" CACHE STRING "Command transport: ROCC or REFERENCE")
 set(NPU_MATMUL_ALGORITHM "" CACHE STRING "Gemmini matmul algorithm: BASELINE or PARTIAL_SUM (empty: derive from GGML_GEMMINI_PB)")
 set_property(CACHE NPU_MATMUL_ALGORITHM PROPERTY STRINGS "" BASELINE PARTIAL_SUM)
@@ -148,12 +150,6 @@ endif()
 npu_require_one_of(_npu_arch NONE GEMMINI POTAL)
 set(GGML_NPU "${_npu_arch}")
 
-if(GGML_NPU STREQUAL "GEMMINI" AND NPU_PRECISION STREQUAL "FP32")
-    if(NOT EXISTS "${GEMMINI_SW_PATH}/gemmini.h" OR
-       NOT EXISTS "${GEMMINI_SW_PATH}/gemmini_params.h")
-        message(FATAL_ERROR "FP32 baseline requires -DGEMMINI_SW_PATH=<FP32 DIM8 SDK overlay> with gemmini.h and gemmini_params.h; presets use GEMMINI_FP32_SDK. No overlay is supplied by this repository.")
-    endif()
-endif()
 if(DEFINED GEMMINI_SW_PATH AND NOT GEMMINI_SW_PATH STREQUAL "" AND
    NOT GGML_GEMMINI_FP32 AND NOT (GGML_NPU STREQUAL "GEMMINI" AND NPU_PRECISION STREQUAL "FP32"))
     message(FATAL_ERROR "NPU: GEMMINI_SW_PATH is no longer used: the Gemmini API is internal "
@@ -162,6 +158,7 @@ if(DEFINED GEMMINI_SW_PATH AND NOT GEMMINI_SW_PATH STREQUAL "" AND
 endif()
 
 if(GGML_NPU STREQUAL "NONE")
+    npu_resolve_software_precision()
     foreach(_npu_param IN ITEMS NPU_PRECISION NPU_TRANSPORT NPU_MATMUL_ALGORITHM NPU_D NPU_SPAD_BANKS NPU_SPAD_BANK_ROWS NPU_ACC_BANKS
             NPU_ACC_ROWS NPU_DMA_MAX_BYTES NPU_INDEX_ENTRIES NPU_SCALE_ENTRIES)
         if(NOT "${${_npu_param}}" STREQUAL "")
@@ -276,8 +273,9 @@ elseif(NOT NPU_MATMUL_ALGORITHM STREQUAL "")
 endif()
 
 # ---- precision -----------------------------------------------------------
+npu_resolve_software_precision()
 if(GGML_NPU STREQUAL "GEMMINI")
-    npu_require_one_of(NPU_PRECISION INT8 INT16 FP32)
+    npu_require_one_of(NPU_PRECISION INT8 FP32)
     if(NPU_PRECISION STREQUAL "FP32")
         # Independent FP32 DIM8 baseline: its own SDK overlay (GEMMINI_SW_PATH)
         # defines the hardware; no header is generated here.
@@ -287,20 +285,6 @@ if(GGML_NPU STREQUAL "GEMMINI")
         npu_derive_legacy(GGML_GEMMINI_FP32 ON BOOL)
     elseif(GGML_GEMMINI_FP32)
         message(FATAL_ERROR "NPU: GGML_GEMMINI_FP32=ON needs NPU_PRECISION=FP32")
-    elseif(NPU_PRECISION STREQUAL "INT16")
-        if(NOT NPU_TRANSPORT STREQUAL "REFERENCE")
-            message(FATAL_ERROR "NPU: Gemmini INT16 has no RTL configuration; it is supported with NPU_TRANSPORT=REFERENCE only")
-        endif()
-        npu_derive_legacy(GGML_GEMMINI_ACTIVATION_BITS 16 STRING)
-        npu_derive_legacy(GGML_GEMMINI_WEIGHT_BITS 16 STRING)
-    else()
-        # INT8 datapath; GGML_GEMMINI_ACTIVATION/WEIGHT_BITS (4 or 8) stay the
-        # software quantization width of values held in int8 elements.
-        foreach(_npu_bits IN ITEMS GGML_GEMMINI_ACTIVATION_BITS GGML_GEMMINI_WEIGHT_BITS)
-            if(DEFINED ${_npu_bits} AND "${${_npu_bits}}" STREQUAL "16")
-                message(FATAL_ERROR "NPU: ${_npu_bits}=16 needs NPU_PRECISION=INT16")
-            endif()
-        endforeach()
     endif()
     npu_require_unset_or_zero(GEMMINI NPU_INDEX_ENTRIES)
     npu_require_unset_or_zero(GEMMINI NPU_SCALE_ENTRIES)
@@ -308,17 +292,18 @@ if(GGML_NPU STREQUAL "GEMMINI")
     set(NPU_SCALE_ENTRIES "")
 else()
     npu_require_one_of(NPU_PRECISION INT8 INT4)
-    # PoTAL quantizes activations and weights at the datapath width.
+    # Select the physical packing ABI independently of software quantization.
     if(NPU_PRECISION STREQUAL "INT4")
         npu_derive_legacy(GGML_POTAL_W4A4 ON BOOL)
-        set(_npu_potal_bits 4)
     else()
         npu_derive_legacy(GGML_POTAL_W4A4 OFF BOOL)
-        set(_npu_potal_bits 8)
     endif()
-    if(NOT NPU_API_ONLY)
-        npu_derive_legacy(GGML_GEMMINI_ACTIVATION_BITS ${_npu_potal_bits} STRING)
-        npu_derive_legacy(GGML_GEMMINI_WEIGHT_BITS ${_npu_potal_bits} STRING)
+endif()
+
+if(NPU_PRECISION STREQUAL "FP32")
+    if(NOT EXISTS "${GEMMINI_SW_PATH}/gemmini.h" OR
+       NOT EXISTS "${GEMMINI_SW_PATH}/gemmini_params.h")
+        message(FATAL_ERROR "FP32 baseline requires -DGEMMINI_SW_PATH=<FP32 DIM8 SDK overlay> with gemmini.h and gemmini_params.h; presets use GEMMINI_FP32_SDK. No overlay is supplied by this repository.")
     endif()
 endif()
 
@@ -365,15 +350,17 @@ elseif(NPU_TRANSPORT STREQUAL "REFERENCE")
     set(_NPU_TRANSPORT_REFERENCE 1)
 endif()
 set(_NPU_ACC_BITS 32)
+set(_NPU_ARITHMETIC_TYPE "integer")
+set(_NPU_PRECISION_NAME "${NPU_PRECISION}")
+if(NPU_PRECISION STREQUAL "FP32")
+    set(_NPU_ARITHMETIC_TYPE "float")
+endif()
 math(EXPR _NPU_ACC_ROW_BYTES "${NPU_D} * ${_NPU_ACC_BITS} / 8")
 math(EXPR _NPU_SPAD_TOTAL_ROWS "${NPU_SPAD_BANKS} * ${NPU_SPAD_BANK_ROWS}")
 set(_NPU_PACKING_ABI 0)
 if(NPU_PRECISION STREQUAL "FP32")
     set(_NPU_PRECISION_BITS 32)
     set(_NPU_INPUT_STORAGE_BYTES 4)
-elseif(NPU_PRECISION STREQUAL "INT16")
-    set(_NPU_PRECISION_BITS 16)
-    set(_NPU_INPUT_STORAGE_BYTES 2)
 elseif(NPU_PRECISION STREQUAL "INT4")
     set(_NPU_PRECISION_BITS 4)
     set(_NPU_INPUT_STORAGE_BYTES 1) # int8_t container in DRAM; packed in SPAD
@@ -428,21 +415,12 @@ configure_file("${_NPU_TEMPLATE_DIR}/npu_config.json.in" "${NPU_GENERATED_DIR}/n
 file(SHA256 "${NPU_GENERATED_DIR}/npu_config.json" _NPU_CONFIG_HASH)
 configure_file("${_NPU_TEMPLATE_DIR}/npu_config.h.in" "${NPU_GENERATED_DIR}/npu_config.h" @ONLY)
 
-if(_NPU_PRECISION_BITS EQUAL 16)
-    set(_NPU_ELEM_T int16_t)
-    set(_NPU_ELEM_MAX 32767)
-    set(_NPU_ELEM_MIN -32768)
-    set(_NPU_ELEM_C_MAX INT16_MAX)
-    set(_NPU_ELEM_C_MIN INT16_MIN)
-elseif(_NPU_PRECISION_BITS EQUAL 4)
+if(_NPU_PRECISION_BITS EQUAL 4)
     set(_NPU_ELEM_MAX 7)
     set(_NPU_ELEM_MIN -8)
 else()
-    set(_NPU_ELEM_T int8_t)
     set(_NPU_ELEM_MAX 127)
     set(_NPU_ELEM_MIN -128)
-    set(_NPU_ELEM_C_MAX INT8_MAX)
-    set(_NPU_ELEM_C_MIN INT8_MIN)
 endif()
 # GemminiConfigs.scala generateHeader: the formula when one row fits MAX_BYTES, else 1.
 if(_NPU_SPAD_ROW_BYTES GREATER NPU_DMA_MAX_BYTES)
@@ -460,6 +438,11 @@ unset(_npu_params_header)
 if(NPU_PRECISION STREQUAL "FP32")
     set(_npu_source "legacy FP32 overlay GEMMINI_SW_PATH=${GEMMINI_SW_PATH}")
 elseif(GGML_NPU STREQUAL "GEMMINI")
+    # Only Gemmini's scaling macros consume C storage limits. PoTAL uses
+    # identity scaling and its own logical element range, including INT4.
+    set(_NPU_ELEM_T int8_t)
+    set(_NPU_ELEM_C_MAX INT8_MAX)
+    set(_NPU_ELEM_C_MIN INT8_MIN)
     set(_NPU_GEMMINI_MAX_BLOCK_LEN_LINE "${_npu_block_line}")
     set(_NPU_GEMMINI_MAX_BLOCK_LEN_ACC_LINE "${_npu_block_acc_line}")
     set(_npu_params_header "${NPU_GENERATED_DIR}/gemmini_params.h")
@@ -536,7 +519,9 @@ endif()
 file(WRITE "${NPU_GENERATED_DIR}/npu_build_manifest.json" "{
   \"schema\": \"socmulator.npu_build_manifest/1\",
   \"architecture\": \"${GGML_NPU}\",
-  \"precision\": \"${NPU_PRECISION}\",
+  \"precision\": \"${_NPU_PRECISION_NAME}\",
+  \"arithmetic_type\": \"${_NPU_ARITHMETIC_TYPE}\",
+  \"software_quantization\": {\"activation_bits\": ${_NPU_ACTIVATION_QUANT_BITS}, \"weight_bits\": ${_NPU_WEIGHT_QUANT_BITS}},
   \"geometry\": {\"d\": ${NPU_D}, \"spad_banks\": ${NPU_SPAD_BANKS}, \"spad_bank_rows\": ${NPU_SPAD_BANK_ROWS}, \"acc_banks\": ${_NPU_ACC_BANKS_JSON}, \"acc_rows\": ${NPU_ACC_ROWS}},
   \"potal\": {\"index_entries\": ${_NPU_INDEX_ENTRIES_VALUE}, \"scale_entries\": ${_NPU_SCALE_ENTRIES_VALUE}},
   \"dma\": {\"max_bytes\": ${NPU_DMA_MAX_BYTES}},

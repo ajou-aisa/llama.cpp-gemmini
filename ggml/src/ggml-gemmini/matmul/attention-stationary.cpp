@@ -1,7 +1,7 @@
 #include "attention-stationary.hpp"
 #include "npu-matmul-config.hpp"
 #include "../../ggml-npu-common/quantization/activation/exsia/local.hpp"
-#include "../../ggml-npu-common/quantization/common/hp1_scu.hpp"
+#include "../../ggml-npu-common/quantization/common/mxint_scu.hpp"
 #include "../../ggml-npu-common/quantization/common/math.hpp"
 #include "../../ggml-npu-common/residual/rmd/rmd-types.hpp"
 
@@ -168,7 +168,7 @@ AttentionPreparation prepare_attention_stationary(
         w.base[j] = base == std::numeric_limits<int16_t>::max() ? 0 : base;
         for (size_t b = 0; b < blocks; ++b) {
             const auto & block = w.columns[j][b];
-            require(quants::hp1::encode_carrier(
+            require(quants::mxint::encode_carrier(
                 block.theta == zero_exp ? zero_exp : block.theta-w.base[j], w.carriers[b*stride+j]));
             if (repack || input.qk ||
                 (b*block_size < input.end && (b+1)*block_size > input.begin))
@@ -177,7 +177,7 @@ AttentionPreparation prepare_attention_stationary(
                     w.codes[0][index] = block.low[c];
                     if (input.qk) w.codes[1][index] = block.high[c];
                 }
-            if (!input.qk && w.carriers[b*stride+j] != quants::hp1::zero_carrier)
+            if (!input.qk && w.carriers[b*stride+j] != quants::mxint::zero_carrier)
                 add_scaled(w.colsum[j], block.sum, w.carriers[b*stride+j]);
         }
     }

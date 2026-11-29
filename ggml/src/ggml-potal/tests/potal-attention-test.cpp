@@ -1826,6 +1826,61 @@ struct thread_owner final : ggml::potal::stripe_owner {
     }
 };
 
+#ifdef POTAL_W4A4
+void strict_case(role r, size_t k, size_t m, size_t n, size_t heads, size_t repeat, ggml_type wt, ggml_type at,
+                 uint32_t seed) {
+    graph g(r,k,n,m,false,heads,repeat,1,1,wt,at);
+    uint32_t s = seed;
+    const auto next = [&s] { s = s * 1664525u + 1013904223u; return s >> 8; };
+    for (size_t h = 0; h < heads; ++h)
+        for (size_t j = 0; j < n; ++j)
+            for (size_t x = 0; x < k; ++x)
+                g.w.set(x,j,std::ldexp(float(int(next() % 255) - 127) / 64.0f,int(next() % 5) - 2),h,0);
+    for (size_t h = 0; h < heads*repeat; ++h)
+        for (size_t i = 0; i < m; ++i)
+            for (size_t x = 0; x < k; ++x) {
+                const float u = float(next() % 65536) / 65535.0f;
+                // QK: per-block magnitudes over several exponents (anchor rank, outliers, upper limbs).
+                g.a.set(x,i,r == role::pv ? u : std::ldexp(u - 0.5f,int((x/32 + i + next() % 3) % 7) - 2),h,0);
+            }
+    const std::string name = std::string(r == role::qk ? "strict QK " : "strict PV ") + std::to_string(k) + "x" +
+                             std::to_string(m) + "x" + std::to_string(n) + " heads " + std::to_string(heads) + "x" +
+                             std::to_string(repeat);
+    plain_runner sequential;
+    const auto want = attention::execute(&g.out.t,[&](const potal_stripe_gemm_desc & d) { return sequential.run(d); });
+    if (!check(name + " sequential reference executes", want.status == POTAL_OK)) return;
+    const auto expected = g.out.storage;
+    g.out.fill(12345.0f);
+    plain_runner pipelined;
+    thread_owner owner;
+    owner.runner = &pipelined;
+    const std::array<int, 5> cpus{{-1,-1,-1,-1,-1}};
+    const auto got = attention::execute_strict(&g.out.t, owner, cpus, false);
+    check(name + " executes", got.status == POTAL_OK && !got.fatal);
+    check(name + " bitwise equal to execute()", g.out.storage == expected);
+    check(name + " same GEMMs and command counts", got.jobs == want.jobs && got.loops == want.loops &&
+          got.fences == want.fences && got.scale_writes == want.scale_writes &&
+          got.scale_releases == want.scale_releases && got.residual_jobs == want.residual_jobs &&
+          got.qk_limb_jobs == want.qk_limb_jobs && pipelined.calls == sequential.calls);
+    check(name + " no CPU numeric step on the owner thread", got.strict_tasks > 0 &&
+          got.cpu_work_on_issuer_thread == 0 && got.cpu_work_on_issuer_cpu == 0);
+    check(name + " balanced scales, no live DMA", pipelined.emu.writes == pipelined.emu.releases &&
+          pipelined.emu.scales.empty() && !pipelined.emu.in_flight);
+    for (bool fatal : {false, true}) {
+        g.out.fill(12345.0f);
+        const auto untouched = g.out.storage;
+        plain_runner failing;
+        failing.fail_at = (sequential.calls + 1) / 2;
+        failing.fail_fatal = fatal;
+        thread_owner failing_owner;
+        failing_owner.runner = &failing;
+        const auto failed = attention::execute_strict(&g.out.t, failing_owner, cpus, false);
+        check(name + (fatal ? " fatal" : " nonfatal") + " injected failure propagates, nothing published",
+              failed.status != POTAL_OK && failed.fatal == fatal && g.out.storage == untouched);
+    }
+}
+
+#else
 void strict_case(role r, size_t k, size_t m, size_t n, size_t heads, size_t repeat, ggml_type wt, ggml_type at,
                  uint32_t seed, int weight_exponent = 0, int stream_exponent = 0, size_t batches = 1,
                  int output_layout = 0, bool digit_transitions = false) {
@@ -1945,14 +2000,18 @@ void test_reuse_layouts() {
                 33, 0, 0, 2, 3);
 }
 
+#endif
 void test_strict_pipeline() {
+#ifndef POTAL_W4A4
     test_reuse_layouts();
+#endif
     strict_case(role::qk, 64, 1, 40, 2, 7, GGML_TYPE_F16, GGML_TYPE_F32, 11);     // Qwen2-like decode QK
     strict_case(role::pv, 40, 1, 64, 2, 7, GGML_TYPE_F16, GGML_TYPE_F32, 12);     // Qwen2-like decode PV
     strict_case(role::qk, 64, 70, 70, 2, 2, GGML_TYPE_F16, GGML_TYPE_F32, 13);    // prefill, several stripes
     strict_case(role::pv, 70, 70, 64, 2, 2, GGML_TYPE_F16, GGML_TYPE_F32, 14);
     strict_case(role::qk, 129, 33, 17, 1, 1, GGML_TYPE_F32, GGML_TYPE_F16, 15);   // odd K and rows
     strict_case(role::pv, 129, 130, 33, 1, 3, GGML_TYPE_F32, GGML_TYPE_F32, 16);
+#ifndef POTAL_W4A4
     // Multi-row scaling must preserve subnormal/large F32 outputs, including signed zero.
     strict_case(role::qk, 33, 32, 17, 1, 1, GGML_TYPE_F32, GGML_TYPE_F32, 17, -100, -40);
     strict_case(role::pv, 33, 32, 17, 1, 1, GGML_TYPE_F32, GGML_TYPE_F32, 18, -100, -40);
@@ -1960,6 +2019,7 @@ void test_strict_pipeline() {
     strict_case(role::pv, 33, 32, 17, 1, 1, GGML_TYPE_F32, GGML_TYPE_F32, 20, 100, 0);
     strict_case(role::qk, 33, 65, 17, 2, 2, GGML_TYPE_F32, GGML_TYPE_F32, 21, 0, 0, 2);
     strict_case(role::pv, 33, 65, 17, 2, 2, GGML_TYPE_F32, GGML_TYPE_F32, 22, 0, 0, 2);
+#endif
     graph legacy(role::pv,32,3,2);
     plain_runner unused;
     thread_owner owner;
@@ -1975,6 +2035,9 @@ void test_strict_pipeline() {
           unused.calls == 0);
 }
 
+#ifdef POTAL_W4A4
+int main() {
+#else
 void test_q8_residual_policy() {
     test_reuse_layouts();
     tensor q(GGML_TYPE_F32, 96, 1);
@@ -2030,6 +2093,7 @@ void test_q8_residual_policy() {
 }
 
 int main(int argc, char ** argv) {
+#endif
     // Initialize GGML's F16 conversion tables without constructing a backend.
     const ggml_init_params params = {1u << 20,nullptr,true};
     ggml_context * context = ggml_init(params);
@@ -2038,12 +2102,14 @@ int main(int argc, char ** argv) {
         ggml_free(context);
         return 1;
     }
+#ifndef POTAL_W4A4
     if (argc == 2 && std::strcmp(argv[1], "qk-policy") == 0) {
         test_q8_residual_policy();
         ggml_free(context);
         std::printf("POTAL_QK_POLICY_TEST %s\n", failures ? "FAIL" : "PASS");
         return failures ? 1 : 0;
     }
+#endif
     test_reference();
     test_prepare();
     test_contract();

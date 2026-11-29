@@ -68,6 +68,7 @@ def main() -> None:
         parser.add_argument('--' + name, type=Path, required=True)
     parser.add_argument('--backend', required=True)
     parser.add_argument('--bits', type=int, required=True)
+    parser.add_argument('--weight-bits', type=int, required=True)
     parser.add_argument('--dim', type=int, required=True)
     parser.add_argument('--mode', choices=('FULL', 'STRIPE_PIPELINE'), required=True)
     parser.add_argument('--rmd', choices=('ON', 'OFF'), required=True)
@@ -85,9 +86,14 @@ def main() -> None:
         if key.startswith(('GGML_', 'NPU_', 'LOG_', 'CYCLE_DETAIL')):
             configuration[key] = value
     encoded = json.dumps(configuration, sort_keys=True, separators=(',', ':')).encode()
-    hardware = {key: value for key, value in configuration.items() if key.startswith('NPU_')}
-    values = dict(profile=f'a{a.bits}w{a.bits}-d{a.dim}-hp1', activation_bits=a.bits,
-                  weight_bits=a.bits, dim=a.dim, backend=a.backend, mode=a.mode,
+    hardware_keys = {
+        'GGML_NPU', 'NPU_PRECISION', 'NPU_D',
+        'NPU_SPAD_BANKS', 'NPU_SPAD_BANK_ROWS', 'NPU_ACC_BANKS', 'NPU_ACC_ROWS',
+        'NPU_DMA_MAX_BYTES', 'NPU_INDEX_ENTRIES', 'NPU_SCALE_ENTRIES',
+    }
+    hardware = {key: value for key, value in configuration.items() if key in hardware_keys}
+    values = dict(profile=f'a{a.bits}w{a.weight_bits}-d{a.dim}-mxint', activation_bits=a.bits,
+                  weight_bits=a.weight_bits, dim=a.dim, backend=a.backend, mode=a.mode,
                   residual_enabled=a.rmd == 'ON', source_commits=commits,
                   source_worktree_sha256=digests,
                   hardware_contract_sha256=hashlib.sha256(json.dumps(hardware, sort_keys=True).encode()).hexdigest(),

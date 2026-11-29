@@ -70,10 +70,10 @@ RmdStatus resolve_plan(const ggml_gemmini_args_t & args,
     if (args.J != packet.logical_j || args.K != packet.logical_k)
         return RmdStatus::invalid_arguments;
 
-    plan = wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualHp1Scu);
+    plan = wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualMxintScu);
     if (!plan.valid)
         return map_plan_status(plan);
-    if (!plan.hp1_carriers || plan.route != wroute::WeightRouteKind::HP1)
+    if (!plan.mxint_carriers || plan.route != wroute::WeightRouteKind::MXINT)
         return RmdStatus::unsupported_route;
     return RmdStatus::success;
 }
@@ -212,7 +212,7 @@ RmdStatus build_run_aware_request(const ggml_gemmini_args_t & args,
             }
             for (size_t column = 0; column < staged.n; ++column) {
                 const auto carrier =
-                    wreader::read_hp1_carrier_validated(args, plan, column, run.original_block_id);
+                    wreader::read_mxint_carrier_validated(args, plan, column, run.original_block_id);
                 if (!carrier.ok())
                     return RmdStatus::invalid_arguments;
                 staged.carriers[run_index * staged.n + column] = carrier.carrier;

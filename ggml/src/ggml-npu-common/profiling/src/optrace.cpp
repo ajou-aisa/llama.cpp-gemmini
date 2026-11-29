@@ -74,10 +74,10 @@ std::string serialize_counts(const Counts &counts) {
 void validate(const RunInfo &r) {
     require(!r.run_id.empty() && !r.model.empty(), "run/model identity is required");
     require((r.activation_bits == 4 || r.activation_bits == 8) &&
-            r.activation_bits == r.weight_bits &&
+            (r.weight_bits == 4 || r.weight_bits == 8) &&
             (r.dim == 16 || r.dim == 32 || r.dim == 64), "unsupported profile");
     require(r.profile == "a" + number(r.activation_bits) + "w" + number(r.weight_bits) +
-            "-d" + number(r.dim) + "-hp1", "profile identity mismatch");
+            "-d" + number(r.dim) + "-mxint", "profile identity mismatch");
     require(!r.backend.empty(), "backend identity is required");
     require(!r.mode.empty(), "mode identity is required");
     require(hex_digest(r.hardware_contract_sha256, 64) &&
@@ -107,8 +107,8 @@ void validate(const Work &w, const RunInfo &r) {
             w.output_stride_bytes % 4 == 0 && w.scale_stride_elements >= w.n,
             "invalid descriptor strides");
     require(w.block_size == 32 && w.vector_op == 5 && w.output_domain == 2 &&
-            w.production_geometry_version == 1, "non-HP1 or unsupported production contract");
-    require(!w.rmd_raw && !w.host_integer_block_multiply, "raw/host-integer residual paths are not production HP1");
+            w.production_geometry_version == 1, "non-MXINT or unsupported production contract");
+    require(!w.rmd_raw && !w.host_integer_block_multiply, "raw/host-integer residual paths are not production MXINT");
     require(!w.host_slot || *w.host_slot < 2, "host slot must be 0 or 1");
     if (w.provenance == "residual") {
         require(r.residual_enabled, "residual work in residual-disabled run");
@@ -282,7 +282,7 @@ void Session::accepted(const Context &context, const Work &w) {
     auto s = x.base("npu_work"); field(s, "phase_id", number(context.phase_id));
     field(s, "parent_invocation_id", number(context.parent_invocation_id));
     field(s, "layer", quote(w.layer)); field(s, "operation", quote(w.operation));
-    field(s, "provenance", quote(w.provenance)); field(s, "numerical_datapath", quote("hp1_scu"));
+    field(s, "provenance", quote(w.provenance)); field(s, "numerical_datapath", quote("mxint_scu"));
     field(s, "scope", quote(w.scope));
 #define NUM(name) field(s, #name, number(w.name))
     NUM(activation_bits); NUM(weight_bits); NUM(dim); NUM(m); NUM(n); NUM(k);

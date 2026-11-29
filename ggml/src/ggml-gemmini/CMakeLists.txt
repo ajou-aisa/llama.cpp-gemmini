@@ -70,6 +70,10 @@ if(GGML_GEMMINI_FP32)
     return()
 endif()
 
+if (NOT DEFINED GGML_GEMMINI_COMPILE_DEFS OR "${GGML_GEMMINI_COMPILE_DEFS}" STREQUAL "")
+    message(FATAL_ERROR "GEMMINI requires validated compile definitions from cmake/ggml-gemmini-config.cmake")
+endif()
+
 # Standalone Gemmini API (ISA, encoders, transports) and the WS tiler.
 add_subdirectory(api)
 
@@ -141,6 +145,13 @@ if (GGML_GEMMINI_PB)
         target_compile_definitions(ggml-gemmini PUBLIC GEMMINI_ROCC_MODEL=1)
         target_sources(ggml-gemmini PRIVATE pb/pb-rocc-model.cpp)
     endif()
+    if (NPU_PROTOCOL)
+        target_compile_definitions(ggml-gemmini PRIVATE GGML_GEMMINI_PB_PROTOCOL=1)
+        target_link_libraries(ggml-gemmini PRIVATE gemmini-protocol)
+        if (NPU_PROFILING)
+            target_compile_definitions(ggml-gemmini PRIVATE GGML_GEMMINI_PB_PROTOCOL_TRACE=1)
+        endif()
+    endif()
     if (LLAMA_BUILD_TESTS)
         target_compile_definitions(ggml-gemmini PUBLIC GGML_GEMMINI_TESTING=1)
         if (GGML_GEMMINI_PB_WEIGHT_FORMAT STREQUAL "Q8_0")
@@ -204,18 +215,7 @@ else()
     target_compile_options(ggml-gemmini PRIVATE ${GEMMINI_COMMON_FLAGS})
 endif()
 
-if (DEFINED GGML_GEMMINI_COMPILE_DEFS AND NOT "${GGML_GEMMINI_COMPILE_DEFS}" STREQUAL "")
-    target_compile_definitions(ggml-gemmini PRIVATE ${GGML_GEMMINI_COMPILE_DEFS})
-else()
-    # Standalone/subdir safety fallback with legacy defaults.
-    target_compile_definitions(ggml-gemmini PRIVATE
-        PRINT_TILE=0
-        OPTION=CPU
-        FULL_C=1
-        LOW_D=0
-        TRANSPOSE_B=1
-    )
-endif()
+target_compile_definitions(ggml-gemmini PRIVATE ${GGML_GEMMINI_COMPILE_DEFS})
 
 target_include_directories(ggml-gemmini PUBLIC
     ${GGML_GEMMINI_GENERATED_CONFIG_DIR}

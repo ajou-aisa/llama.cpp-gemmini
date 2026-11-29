@@ -175,7 +175,7 @@ DenseMatmulStatus tiled_matmul_auto_baseline_dense(
       return DenseMatmulStatus::success;
 #endif
     const bool native_q8 = args->weight_format == ggml_gemmini_args_t::weight_format_t::q8_h2 ||
-        args->weight_format == ggml_gemmini_args_t::weight_format_t::q8_hp1 ||
+        args->weight_format == ggml_gemmini_args_t::weight_format_t::mxint8 ||
         args->weight_format == ggml_gemmini_args_t::weight_format_t::q8_hp2;
     if (route.activation_quant == baseline_activation_quant_t::TENSOR &&
         route.weight_quant == baseline_weight_quant_t::TENSOR && native_q8) {

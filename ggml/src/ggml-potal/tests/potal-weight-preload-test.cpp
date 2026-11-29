@@ -33,12 +33,12 @@ struct budget_env {
 };
 
 #ifdef POTAL_W4A4
-using block_type = block_q4_hp1;
+using block_type = block_mxint4;
 constexpr ggml_type weight_type = GGML_TYPE_MXINT4;
 constexpr size_t packing = 2;
 #else
-using block_type = block_q8_hp1;
-constexpr ggml_type weight_type = GGML_TYPE_Q8_HP1;
+using block_type = block_mxint8;
+constexpr ggml_type weight_type = GGML_TYPE_MXINT8;
 constexpr size_t packing = 1;
 #endif
 

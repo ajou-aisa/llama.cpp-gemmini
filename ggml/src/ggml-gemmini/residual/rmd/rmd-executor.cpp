@@ -10,7 +10,7 @@
 #include "../../ggml-gemmini-args.h"
 #include "../../../ggml-npu-common/profiling/evaluation-observer.hpp"
 
-#include "../../../ggml-npu-common/quantization/common/hp1_scu.hpp"
+#include "../../../ggml-npu-common/quantization/common/mxint_scu.hpp"
 #include "../../../ggml-npu-common/quantization/common/weight_reader.hpp"
 #include "../../../ggml-npu-common/quantization/common/weight_route.hpp"
 
@@ -236,7 +236,7 @@ RmdStatus gather_weight_tile_for_test(const ggml_gemmini_args_t & args,
                                       size_t                      tile_stride,
                                       RmdExecutionMetrics *       metrics) {
     const wroute::WeightRoutePlan plan =
-        wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualHp1Scu);
+        wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualMxintScu);
     if (!plan.valid || !wroute::route_supports_integer_block_scale(plan)) {
         return RmdStatus::unsupported_route;
     }
@@ -268,7 +268,7 @@ RmdStatus gather_wide_weight_tile_for_test(const ggml_gemmini_args_t & args,
                                            size_t                      tile_stride,
                                            RmdExecutionMetrics *       metrics) {
     const wroute::WeightRoutePlan plan =
-        wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualHp1Scu);
+        wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualMxintScu);
     if (!plan.valid || !wroute::route_supports_integer_block_scale(plan)) {
         return RmdStatus::unsupported_route;
     }
@@ -300,7 +300,7 @@ RmdStatus repeat_weight_tile_gather_for_test(const ggml_gemmini_args_t & args,
                                              uint64_t &                  checksum,
                                              RmdExecutionMetrics &       metrics) {
     const wroute::WeightRoutePlan plan =
-        wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualHp1Scu);
+        wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualMxintScu);
     if (!plan.valid || !wroute::route_supports_integer_block_scale(plan)) {
         return RmdStatus::unsupported_route;
     }
@@ -345,7 +345,7 @@ RmdStatus repeat_scalar_weight_tile_gather_for_test(const ggml_gemmini_args_t & 
                                                     size_t                      iterations,
                                                     uint64_t &                  checksum) {
     const wroute::WeightRoutePlan plan =
-        wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualHp1Scu);
+        wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualMxintScu);
     if (!plan.valid || !wroute::route_supports_integer_block_scale(plan) || plan.weight_bits != 8 ||
         local_k == nullptr || valid_k == 0 || valid_k > kArrayDim || valid_cols == 0 ||
         valid_cols > kArrayDim || col_base > args.J || valid_cols > args.J - col_base) {
@@ -716,7 +716,7 @@ static RmdStatus validate_execution_request(const ggml_gemmini_args_t & args,
 static RmdStatus compact_plan_status(const ggml_gemmini_args_t &     args,
                                      const wroute::WeightRoutePlan & plan) {
     if (!plan.valid) {
-        if (plan.route == wroute::WeightRouteKind::HP1 &&
+        if (plan.route == wroute::WeightRouteKind::MXINT &&
             wreader::validate(args, plan) == wreader::WeightReaderStatus::ScaleOverflow) {
             return RmdStatus::overflow;
         }
@@ -768,7 +768,7 @@ RmdStatus execute_rmd_stripe_impl(const ggml_gemmini_args_t &     args,
         return RmdStatus::unsupported_route;
     const bool h1_scu = false;
     const bool legacy_external = false;
-    const bool scu_final           = !legacy_external && (plan.hp1_carriers || h1_scu);
+    const bool scu_final           = !legacy_external && (plan.mxint_carriers || h1_scu);
     const bool single_compact_call = scu_final || legacy_external;
     if (scu_final && (packet.digit_bits != 4 && packet.digit_bits != 8))
         return RmdStatus::unsupported_route;
@@ -800,10 +800,10 @@ RmdStatus execute_rmd_stripe_impl(const ggml_gemmini_args_t &     args,
         }
     }
     if constexpr (Backend != CompactExecutorBackend::checked_software) {
-        // Validated immutable native H1/HP1 storage and matching widths already
+        // Validated immutable native H1/MXINT storage and matching widths already
         // bound every code. Other layouts still need the pre-dispatch scan.
         if (!plan.native_weight_blocks || (plan.route != wroute::WeightRouteKind::H1 &&
-                                           plan.route != wroute::WeightRouteKind::HP1)) {
+                                           plan.route != wroute::WeightRouteKind::MXINT)) {
             const RmdStatus native_status = weights.validate_native_packet(packet);
             if (native_status != RmdStatus::success) {
                 return native_status;
@@ -894,7 +894,7 @@ RmdStatus execute_rmd_stripe_impl(const ggml_gemmini_args_t &     args,
                             return RmdStatus::unsupported_route;
                         scu_carriers[col] = static_cast<uint32_t>(metadata.integer_block_scale);
                     } else if (scu_final) {
-                        const auto metadata = wreader::read_hp1_carrier_validated(
+                        const auto metadata = wreader::read_mxint_carrier_validated(
                             args, plan, col_base + col, block.block_id);
                         if (!metadata.ok())
                             return RmdStatus::unsupported_route;
@@ -987,10 +987,10 @@ RmdStatus execute_rmd_stripe_impl(const ggml_gemmini_args_t &     args,
                                         return RmdStatus::overflow;
                                     const auto q =
                                         h1_scu
-                                            ? quants::hp1::sat32(partial * scu_carriers[col])
-                                            : quants::hp1::apply_validated(
+                                            ? quants::mxint::sat32(partial * scu_carriers[col])
+                                            : quants::mxint::apply_validated(
                                                   static_cast<int32_t>(partial), scu_carriers[col]);
-                                    acc = base == 0 ? q : quants::hp1::accumulate(acc, q);
+                                    acc = base == 0 ? q : quants::mxint::accumulate(acc, q);
                                 }
                                 stacked_values[row * kArrayDim + col] = acc;
                             }
@@ -1330,7 +1330,7 @@ execute_rmd_stripe_ws_output(const ggml_gemmini_args_t &     args,
     const wroute::WeightRoutePlan plan =
         shared_plan != nullptr
             ? *shared_plan
-            : wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualHp1Scu);
+            : wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualMxintScu);
     const RmdStatus plan_status = compact_plan_status(args, plan);
     if (plan_status != RmdStatus::success) {
         return plan_status;
@@ -1346,8 +1346,8 @@ execute_rmd_stripe_ws_output(const ggml_gemmini_args_t &     args,
     }
 #endif
 
-    if (plan.route == wroute::WeightRouteKind::H1 || plan.route == wroute::WeightRouteKind::HP1) {
-        if (plan.hp1_carriers)
+    if (plan.route == wroute::WeightRouteKind::H1 || plan.route == wroute::WeightRouteKind::MXINT) {
+        if (plan.mxint_carriers)
             return RmdStatus::unsupported_route;
         return execute_rmd_stripe_impl<CompactExecutorBackend::checked_software>(
             args, packet, plan, output, metrics);
@@ -1422,7 +1422,7 @@ static RmdStatus execute_rmd_stripe_reference_output(const ggml_gemmini_args_t &
                                                      Output &                    output,
                                                      RmdExecutionMetrics *       metrics) {
     const wroute::WeightRoutePlan plan =
-        wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualHp1Scu);
+        wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualMxintScu);
     const RmdStatus plan_status = compact_plan_status(args, plan);
     if (plan_status != RmdStatus::success) {
         return plan_status;

@@ -101,7 +101,7 @@ class MatrixTests(unittest.TestCase):
 
     def test_missing_model_fails_without_fallback(self):
         (self.root / "gpt2.Q4_0.gguf").unlink()
-        cases = M.input_cases(self.config, self.root, ["gpt2"], [4], ["0", "HP1"])
+        cases = M.input_cases(self.config, self.root, ["gpt2"], [4], ["0", "MXINT"])
         self.assertEqual([case["status"] for case in cases], ["failed", "pending"])
         self.assertIn("found 0", cases[0]["errors"][0])
 

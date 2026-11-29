@@ -5,11 +5,14 @@
 #include "residual/stripe-residual.hpp"
 
 #include "potal_hw_params.h"
+#if defined(POTAL_W4A4)
+#include "include/potal-int4.h"
+#endif
 #include "trace/hw-window.hpp"
 #include "trace/timeline.hpp"
 
 #include "../../ggml-npu-common/quantization/activation/quantize.hpp"
-#include "../../ggml-npu-common/quantization/common/hp1_scu.hpp"
+#include "../../ggml-npu-common/quantization/common/mxint_scu.hpp"
 
 #include "../../ggml-npu-common/profiling/include/npu/trace-context.hpp"
 
@@ -36,7 +39,7 @@ namespace {
 namespace rmd = ggml::npu::rmd;
 
 constexpr size_t   HW_DIM        = POTAL_HW_DIM; // not NPU_D: <gemmini_params.h> defines that macro
-constexpr uint32_t SCALE_BLOCK_K = quants::weight::hp1::block_k;
+constexpr uint32_t SCALE_BLOCK_K = quants::weight::mxint::block_k;
 
 #ifndef GGML_GEMMINI_EXSIA_DEFAULT_MODE_VALUE
 #    define GGML_GEMMINI_EXSIA_DEFAULT_MODE_VALUE 0
@@ -208,7 +211,7 @@ void stripe_run::timeline(unsigned stage, unsigned event, size_t stripe, size_t 
     }
 }
 
-stripe_run::stripe_run(const pipeline_config & cfg, const npu_matmul_args & args, const hp1_weight & w,
+stripe_run::stripe_run(const pipeline_config & cfg, const npu_matmul_args & args, const prepared_weight & w,
                        const potal_tile_plan & plan) :
     cfg_(cfg),
     w_(w),
@@ -235,14 +238,22 @@ bool stripe_run::begin(std::string & why) {
         return false;
     }
     expected_ = (m_ + stripe_rows_ - 1) / stripe_rows_;
+#if defined(POTAL_W4A4)
+    lda_      = 2 * align_up(potal_int4_row_bytes(k_), POTAL_HW_MAX_BYTES);
+#else
     lda_      = align_up(k_, POTAL_HW_MAX_BYTES);
+#endif
     ldc_      = align_up(n_, HW_DIM);
     try {
         out_.assign(m_ * n_, 0.0f);
         for (size_t i = 0; i < cfg_.job_capacity; ++i) {
             auto s   = std::make_unique<slot>();
             s->index = i;
+#if defined(POTAL_W4A4)
+            s->a     = static_cast<int8_t *>(dma_alloc(stripe_rows_ * (lda_ / 2)));
+#else
             s->a     = static_cast<int8_t *>(dma_alloc(stripe_rows_ * lda_));
+#endif
             s->c     = static_cast<int32_t *>(dma_alloc(stripe_rows_ * ldc_ * sizeof(int32_t)));
             const bool ok = s->a != nullptr && s->c != nullptr;
             slots_.push_back(std::move(s));
@@ -563,7 +574,7 @@ bool stripe_run::submit(const exsia::StripeReadyEvent & e, const npu_matmul_args
             s->prepared.reset(); // nothing was issued: its DMA buffers are free again
             outstanding_--;
             if (!copied) {
-                fail_locked("submit", POTAL_OK, false, "the stripe's activation codes are not readable");
+                fail_locked("submit", POTAL_OK, false, "activation codes do not satisfy the physical staging contract");
             } else if (!prepared.ok) {
                 fail_locked(prepared.stage, prepared.status, false, prepared.detail);
             }
@@ -835,6 +846,28 @@ stripe_run::prep_outcome stripe_run::prepare_paired(slot & s, stripe_work & work
         } else {
             ps = potal_paired_plan_stripe(*paired_main, rows, n_, k_, s.packet ? &decoded : nullptr,
                                            tile, routing, &why);
+#if defined(POTAL_W4A4)
+            if (ps == potal_paired_status::residual_acc_capacity &&
+                cfg_.paired_ktile_scale_reuse && !j8k8_ffn) {
+                // The packet is already validated. Narrow only output columns:
+                // retain the producer's I/anchor and K, and recheck every capacity.
+                const auto hw = potal_paired_hw_geometry();
+                const size_t residual_tiles = decoded.rows.size() / hw.dim +
+                                              (decoded.rows.size() % hw.dim != 0);
+                const size_t max_j = std::min(hw.acc_rows / 2 / hw.dim, hw.work_ids) / residual_tiles;
+                if (max_j != 0 && max_j < paired_main->tile_J) {
+                    const auto frozen = potal_frozen_plan(rows, n_, k_, paired_main->tile_I, max_j,
+                                                         paired_main->tile_K, paired_main->passes_per_block,
+                                                         &selected_main);
+                    if (frozen != POTAL_OK) {
+                        return refuse("paired_plan", frozen, false, "ACC1-limited Main plan rejected");
+                    }
+                    paired_main = &selected_main;
+                    ps = potal_paired_plan_stripe(*paired_main, rows, n_, k_, &decoded,
+                                                 tile, routing, &why);
+                }
+            }
+#endif
         }
         if (ps == potal_paired_status::ok && diagnostic_index) {
             // Smaller Index Windows must not enlarge the normal paired Main K panel.
@@ -1143,7 +1176,7 @@ stripe_run::stripe_result stripe_run::execute(slot & s, const stripe_event & mai
                 compare("MAIN_INT32", s.c, main_ref, rows);
 
                 if (s.packet && !decoded.rows.empty()) {
-                    namespace hp1ref = ggml::npu::quants::hp1;
+                    namespace mxintref = ggml::npu::quants::mxint;
 
                     std::vector<int32_t> residual_ref(
                         decoded.rows.size() * ldc_, 0);
@@ -1173,15 +1206,20 @@ stripe_run::stripe_result stripe_run::execute(slot & s, const stripe_event & mai
                                                 rr * decoded.k_compact +
                                                 compact_base + x];
                                         const int32_t weight =
+#if defined(POTAL_W4A4)
+                                            potal_int4_get(reinterpret_cast<const uint8_t *>(w_.b) +
+                                                original_k * (w_.ldb / 2), col);
+#else
                                             w_.b[original_k * w_.ldb + col];
+#endif
                                         partial += digit * weight;
                                     }
 
                                     const int32_t value =
-                                        hp1ref::apply_validated(partial, carrier);
+                                        mxintref::apply_validated(partial, carrier);
 
                                     acc = first ? value :
-                                        hp1ref::accumulate(acc, value);
+                                        mxintref::accumulate(acc, value);
                                     first = false;
                                 }
                                 compact_base += run.local_k.size();
@@ -1434,9 +1472,9 @@ stripe_run::stripe_result stripe_run::finalize(slot & s, stripe_work & work) {
             role_span merging(cfg_, 43, s.stripe_id, s.index);
             emit(event_of(stripe_event_kind::merge_begin, s));
             // The prepared weight (validated once, immutable) gives the channel
-            // scales: no HP1 metadata pass per stripe.
+            // scales: no MXINT metadata pass per stripe.
             size_t               nonzero = 0;
-            const rmd::RmdStatus merged  = residual::merge_main_residual_hp1(w_, s.row_begin, s.row_end, s.meta, correction,
+            const rmd::RmdStatus merged  = residual::merge_main_residual_mxint(w_, s.row_begin, s.row_end, s.meta, correction,
                                                                        {s.c, ldc_, s.activation_scale},
                                                                        out_.data(), m_, n_, 1, &nonzero);
             if (merged != rmd::RmdStatus::success) {
@@ -1525,7 +1563,7 @@ void stripe_run::abandon() {
     }
 }
 
-pipeline_report run_stripe_pipeline(const ggml_tensor * src1, npu_matmul_args & args, const hp1_weight & w,
+pipeline_report run_stripe_pipeline(const ggml_tensor * src1, npu_matmul_args & args, const prepared_weight & w,
                                     const potal_tile_plan & plan, const pipeline_config & cfg, stripe_owner & owner) {
     pipeline_report r;
     const auto refuse = [&r](const char * stage, std::string detail) {

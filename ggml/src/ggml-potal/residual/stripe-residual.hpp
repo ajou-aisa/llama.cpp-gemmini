@@ -11,9 +11,9 @@
 //   rows  every (original lane id, stripe-local source row) with a nonzero
 //         digit in any run, lane-major then source-row-major; a run without
 //         a digit for that lane/row contributes zeros
-//   A_r   [row][run K]       balanced radix-256 digits (read_packet_digit)
-//   B_r   [run K][n]         prepared HP1 qs of (block * 32 + local K, n)
-//   car_r [run][n]           prepared HP1 carrier of (block, n)
+//   A_r   [row][run K]       logical packet digits (read_packet_digit)
+//   B_r   [run K][n]         prepared MXINT qs of (block * 32 + local K, n)
+//   car_r [run][n]           prepared MXINT carrier of (block, n)
 // B_r and the carriers are gathered from the prepared weight (weight_cache),
 // never from the GGUF blocks again.
 //
@@ -25,22 +25,28 @@
 // No DIM-wide partial mixes two runs, the compact order of each run is kept,
 // and a padded K or an all-zero pass adds SCU(0) = 0 (Sat32(acc + 0) = acc), so
 // every (row, n) accumulates, in run order with Sat32,
-//   q = Sat32(HP1_shift(exact INT8 dot of one <= DIM fragment, run carrier))
+//   q = Sat32(MXINT_shift(exact physical-digit dot of one <= DIM fragment, run carrier))
 // exactly as the compact request would. E.g. compact K 31 is one logical GEMM:
 // passes of 16 and 15 (+1 zero) K, not two host GEMMs.
 //
 // Reconstruction (RMD run-aware reconstruction):
-//   R[source_row][n] = sum over rows of C_r[row][n] * 256^lane    (checked __int128)
+//   R[source_row][n] = sum C_r[row][n] * 2^(packet.digit_bits * lane)
+//                                                  (checked __int128)
 // then the INT64 range check. C_r already went through the SCU and Sat32: the
-// HP1 exponent is never applied again on the CPU.
+// MXINT exponent is never applied again on the CPU.
 //
-// Merge (merge_prepared_hp1): the checked merge of Gemmini rmd-compose.cpp
+// Merge (merge_prepared_mxint): the checked merge of Gemmini rmd-compose.cpp
 // (merge_rmd_correction_checked), cell for cell, with the stripe's own
 // post-fold theta and the prepared weight's channel scales:
 //   out = out + float(double(R) * double(channel_scale) * double(2^theta)),
-// NaN/Inf and missing metadata failing, all or nothing. The weight's HP1
+// NaN/Inf and missing metadata failing, all or nothing. The weight's MXINT
 // metadata is not validated again per stripe: prepare_weight() validated the
 // whole weight once (weight_cache), and the prepared weight is immutable.
+//
+// Logical A8 on physical INT4: stripe.cpp lowers each original fragment into
+// three signed INT4 limb jobs with identity carriers, reconstructs the raw dot,
+// then applies the original SCU and Sat32. These logical C rows retain the
+// packet's original radix and use the same reconstruction and merge below.
 
 #include "matmul/dense.hpp"
 #include "matmul/tiling.hpp"
@@ -56,8 +62,8 @@ namespace ggml::potal::residual {
 
 namespace rmd = ggml::npu::rmd;
 
-// A8 residuals: balanced radix 256 (rmd::balanced_radix_contract(8)).
-constexpr uint8_t digit_bits = 8;
+// Logical radix and lane capacity come from the sealed packet. Physical
+// staging separately validates that its digits fit the selected packing ABI.
 
 struct run {
     uint32_t              block_id = 0;  // original weight block (K / 32)
@@ -65,17 +71,17 @@ struct run {
 };
 
 struct lane_row {
-    uint8_t  lane       = 0; // original radix lane id: contributes 256^lane
+    uint8_t  lane       = 0; // original packet lane: contributes 2^(packet.digit_bits * lane)
     uint32_t source_row = 0; // stripe-local activation row
 };
 
 // DMA-ready operands of one Residual GEMM (K32 padded lowering), each buffer
 // POTAL_HW_MAX_BYTES aligned with its padding zeroed:
-//   a        int8  [m_pad][lda]          A_r
-//   b        int8  [k_execution][ldb]    B_r
+//   a [m_pad][lda elements], b [k_execution][ldb elements]: INT8 byte pitches
+//   equal lda/ldb; packed INT4 uses lda/2 and ldb/2 bytes with even strides.
 //   carriers u32   [runs][cstride]
 //   c        int32 [m_pad][ldc]          written by the Residual GEMM
-// The same lifetime rule as hp1_operands: abandon() after a fatal failure.
+// The same lifetime rule as matmul_operands: abandon() after a fatal failure.
 class request {
   public:
     request() = default;
@@ -115,7 +121,7 @@ class request {
 // The run-aware view of one sealed packet, before any lowering: the runs, the
 // active (lane, source row) rows and their compact digits
 //   digits int8 [rows][k_compact]   run r's compact K at the run's compact offset
-// (validate_packet, A8 radix range, shape against the prepared weight w).
+// (validate_packet, the packet's logical A4/A8 radix range and weight shape).
 // Shared by build_request (K32 padded lowering) and the paired executor
 // (matmul/paired.hpp, indexed weight): both see the same rows, runs and order.
 struct decoded_packet {
@@ -126,8 +132,12 @@ struct decoded_packet {
 };
 
 // RmdStatus::success only with at least one active row; a packet without any
-// nonzero digit is invalid_packet; unsupported_route: not an A8 packet.
-rmd::RmdStatus decode_packet(const rmd::StripePacket & packet, const hp1_weight & w, decoded_packet & out);
+// nonzero digit is invalid_packet; unsupported_route: neither A4 nor A8.
+rmd::RmdStatus decode_packet(const rmd::StripePacket & packet, const prepared_weight & w, decoded_packet & out);
+#if defined(POTAL_W4A4)
+// Activation-only view for attention, including a partial final K32 block.
+rmd::RmdStatus decode_packet(const rmd::StripePacket & packet, decoded_packet & out);
+#endif
 
 #if defined(GGML_GEMMINI_TESTING)
 // Test-only invocation counter; reset only while no decode is active.
@@ -137,16 +147,16 @@ uint64_t decode_packet_calls();
 
 // validate_packet, the run-aware rows/runs, the padded operands gathered from
 // the prepared weight and the residual plan, into `out` (reset first).
-// RmdStatus::success only with a complete request; a packet without any
-// nonzero digit is invalid_packet; unsupported_route: not an A8 packet.
-rmd::RmdStatus build_request(const rmd::StripePacket & packet, const hp1_weight & w, request & out);
+// RmdStatus::success only with a complete, physically representable request.
+// A8 on INT4 is executed by stripe.cpp's raw-fragment lowering instead.
+rmd::RmdStatus build_request(const rmd::StripePacket & packet, const prepared_weight & w, request & out);
 
 // Module-private K32 lowering, without a second packet validation/decode.
 // `decoded` must come from a successful decode_packet of the same sealed,
 // immutable packet and prepared weight w. Consumes runs/rows; compact digits
 // remain alive through A staging. Resets out and retains build_request's
 // allocation, tile-selection and failure behavior.
-rmd::RmdStatus build_request_from_decoded(decoded_packet && decoded, const hp1_weight & w, request & out);
+rmd::RmdStatus build_request_from_decoded(decoded_packet && decoded, const prepared_weight & w, request & out);
 
 // The Residual GEMM's C (req.c) -> the stripe's BlockScaledInt64Correction,
 // row_count x n values (stripe-local rows). Rows must be strictly increasing
@@ -174,7 +184,7 @@ rmd::RmdStatus reconstruct_rows(const rmd::StripePacket & packet, const std::vec
 // (overflow; bit tests, valid under -ffast-math). Transactional: every cell is
 // staged first; out and *nonzero (raw nonzero corrections) are written only
 // on success.
-rmd::RmdStatus merge_prepared_hp1(const hp1_weight & weight, size_t row_begin, size_t row_end,
+rmd::RmdStatus merge_prepared_mxint(const prepared_weight & weight, size_t row_begin, size_t row_end,
                                   const ggml::npu::quants::act::exsia::StripeMetadataSnapshot & metadata,
                                   const rmd::BlockScaledInt64Correction & correction, float * out, size_t out_rows,
                                   size_t row_stride, size_t col_stride, size_t * nonzero);
@@ -185,9 +195,9 @@ struct main_readback {
     double activation_scale;
 };
 
-// Same checked merge, with Main converted in-place in the staged traversal.
-// Main and correction retain separate float rounding before their addition.
-rmd::RmdStatus merge_main_residual_hp1(const hp1_weight & weight, size_t row_begin, size_t row_end,
+// Checked staged merge. Main and correction retain separate float rounding
+// before addition; the INT8 path converts Main in place.
+rmd::RmdStatus merge_main_residual_mxint(const prepared_weight & weight, size_t row_begin, size_t row_end,
     const ggml::npu::quants::act::exsia::StripeMetadataSnapshot & metadata,
     const rmd::BlockScaledInt64Correction & correction, main_readback main,
     float * out, size_t out_rows, size_t row_stride, size_t col_stride, size_t * nonzero);

@@ -1,4 +1,8 @@
 #include "attention.hpp"
+#if defined(GGML_POTAL_PROTOCOL)
+#include "protocol-session.hpp"
+#endif
+#if !defined(POTAL_W4A4)
 
 #include "stripe-api.hpp"
 
@@ -8,9 +12,27 @@
 #include <new>
 #include <stdexcept>
 #include <vector>
+#endif
 
 namespace ggml::potal::attention {
 
+#if defined(POTAL_W4A4)
+result execute_hardware(ggml_tensor * op) {
+    result report;
+    issuer_owner owner;
+    std::string why;
+    potal_status status = POTAL_OK;
+    if (!owner.start([&](const owner_runners & runners) {
+            report = execute(op, runners.paired);
+            return consume_outcome{report.fatal, report.status, report.stage};
+        }, why, status)) {
+        report.status = status;
+        report.stage = "attention_issuer";
+        return report;
+    }
+    owner.join();
+    return report;
+#else
 planned_result run_corrected(const potal_stripe_gemm_desc & desc, const int32_t * bias, size_t columns,
                              const potal_paired_sink * sink) {
     planned_result result;
@@ -87,7 +109,11 @@ planned_result run_corrected(const potal_stripe_gemm_desc & desc, const int32_t 
                 groups.push_back(std::move(current));
             }
         }
+#if defined(GGML_POTAL_PROTOCOL)
+        result.status = production_session_open(sink, &session);
+#else
         result.status = potal_paired_session_open(sink, &session);
+#endif
         if (result.status != POTAL_OK) {
             result.stage = "attention_pv_open";
             return result;
@@ -163,7 +189,11 @@ planned_result run_corrected(const potal_stripe_gemm_desc & desc, const int32_t 
             result.report.fence_s += seconds(start);
             ++result.report.fences;
         }
+#if defined(GGML_POTAL_PROTOCOL)
+        result.status = production_session_close(&session, false);
+#else
         result.status = potal_paired_session_close(session);
+#endif
         session = nullptr;
         if (result.status == POTAL_OK) {
             result.ok = true;
@@ -189,7 +219,11 @@ planned_result run_corrected(const potal_stripe_gemm_desc & desc, const int32_t 
                        remaining.outstanding_acc_updates || remaining.live_scale_slots ||
                        (cleanup != POTAL_OK && remaining.error_stage &&
                         std::strcmp(remaining.error_stage, "fence") == 0);
+#if defined(GGML_POTAL_PROTOCOL)
+        const potal_status close = production_session_close(&session, false);
+#else
         const potal_status close = potal_paired_session_close(session);
+#endif
         if (result.status == POTAL_OK) {
             result.status = cleanup != POTAL_OK ? cleanup : close;
         }
@@ -198,6 +232,7 @@ planned_result run_corrected(const potal_stripe_gemm_desc & desc, const int32_t 
     result.report.stage = result.stage;
     result.report.fatal = result.fatal;
     return result;
+#endif
 }
 
 } // namespace ggml::potal::attention

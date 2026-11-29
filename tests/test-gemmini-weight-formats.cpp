@@ -88,18 +88,19 @@ bool round_trip(enum ggml_type type, float error_limit) {
 enum class Family : uint8_t {
     H0,
     H1,
-    HP1,
+    MXINT,
 };
 
 struct ReaderFixture {
     ggml_gemmini_args_t args{};
     block_q4_h0         q4_h0{};
-    block_q4_hp1        q4_hp1{};
+    block_mxint4        mxint4{};
     block_q8_0          q8_h0{};
-    block_q8_hp1        q8_hp1{};
-    block_q16_h0        q16_h0{};
-    block_q16_h1        q16_h1{};
-    block_q16_hp1       q16_hp1{};
+    block_mxint8        mxint8{};
+    std::array<int8_t, QK8_0> affine_weights{};
+    uint8_t affine_code = 3;
+    uint16_t affine_offset = 4;
+    float affine_scale = 0.25f;
 
     ReaderFixture(uint8_t bits, Family family) {
         args.J                     = 1;
@@ -109,53 +110,46 @@ struct ReaderFixture {
         args.native_blocks_per_row = 1;
 
         std::fill(std::begin(q4_h0.qs), std::end(q4_h0.qs), uint8_t{0x88});
-        std::fill(std::begin(q4_hp1.qs), std::end(q4_hp1.qs), uint8_t{0x88});
+        std::fill(std::begin(mxint4.qs), std::end(mxint4.qs), uint8_t{0x88});
         q4_h0.qs[0]   = 0x80;
-        q4_hp1.qs[0]  = 0x80;
+        mxint4.qs[0]  = 0x80;
         q4_h0.qs[15]  = 0xf1;
-        q4_hp1.qs[15] = 0xf1;
+        mxint4.qs[15] = 0xf1;
 
         q8_h0.qs[0]   = std::numeric_limits<int8_t>::min();
         q8_h0.qs[16]  = 0;
         q8_h0.qs[31]  = std::numeric_limits<int8_t>::max();
-        q8_hp1.qs[0]  = std::numeric_limits<int8_t>::min();
-        q8_hp1.qs[16] = 0;
-        q8_hp1.qs[31] = std::numeric_limits<int8_t>::max();
+        mxint8.qs[0]  = std::numeric_limits<int8_t>::min();
+        mxint8.qs[16] = 0;
+        mxint8.qs[31] = std::numeric_limits<int8_t>::max();
 
-        q16_h0.qs[0]   = std::numeric_limits<int16_t>::min();
-        q16_h0.qs[16]  = 0;
-        q16_h0.qs[31]  = std::numeric_limits<int16_t>::max();
-        q16_h1.qs[0]   = std::numeric_limits<int16_t>::min();
-        q16_h1.qs[16]  = 0;
-        q16_h1.qs[31]  = std::numeric_limits<int16_t>::max();
-        q16_hp1.qs[0]  = std::numeric_limits<int16_t>::min();
-        q16_hp1.qs[16] = 0;
-        q16_hp1.qs[31] = std::numeric_limits<int16_t>::max();
+        std::copy_n(q8_h0.qs, QK8_0, affine_weights.data());
 
         q4_h0.d  = ggml_fp32_to_fp16(0.375f);
         q8_h0.d  = ggml_fp32_to_fp16(0.375f);
-        q16_h0.d = ggml_fp32_to_fp16(0.375f);
 
-        q16_h1.c_b  = 3;
-        q16_h1.R    = 4;
-        q16_h1.s_rf = 0.25f;
+        mxint4.m              = 3;
+        mxint4.channel_scale  = 0.5f;
+        mxint8.m              = 3;
+        mxint8.channel_scale  = 0.5f;
 
-        q4_hp1.m              = 3;
-        q4_hp1.channel_scale  = 0.5f;
-        q8_hp1.m              = 3;
-        q8_hp1.channel_scale  = 0.5f;
-        q16_hp1.m             = 3;
-        q16_hp1.channel_scale = 0.5f;
-
-        if (bits == 4) {
+        if (family == Family::H1) {
+            args.weight_format = Format::q8_0_unpacked_to_h1;
+            args.B = affine_weights.data();
+            args.sB = QK8_0;
+            args.blocks_per_row = 1;
+            args.c_b = &affine_code;
+            args.R = &affine_offset;
+            args.s_rf = &affine_scale;
+        } else if (bits == 4) {
             if (family == Family::H0) {
                 args.weight_format       = Format::q4_h0;
                 args.q4_h0_blocks        = &q4_h0;
                 args.native_weight_bytes = sizeof(q4_h0);
             } else {
-                args.weight_format       = Format::q4_hp1;
-                args.q4_hp1_blocks       = &q4_hp1;
-                args.native_weight_bytes = sizeof(q4_hp1);
+                args.weight_format       = Format::mxint4;
+                args.mxint4_blocks       = &mxint4;
+                args.native_weight_bytes = sizeof(mxint4);
             }
         } else if (bits == 8) {
             if (family == Family::H0) {
@@ -165,25 +159,11 @@ struct ReaderFixture {
                 args.blocks_K            = 1;
                 args.native_weight_bytes = sizeof(q8_h0);
             } else {
-                args.weight_format         = Format::q8_hp1;
-                args.q8_hp1_blocks         = &q8_hp1;
-                args.q8_hp1_block_count    = 1;
-                args.q8_hp1_blocks_per_row = 1;
-                args.native_weight_bytes   = sizeof(q8_hp1);
-            }
-        } else {
-            if (family == Family::H0) {
-                args.weight_format       = Format::q16_h0;
-                args.q16_h0_blocks       = &q16_h0;
-                args.native_weight_bytes = sizeof(q16_h0);
-            } else if (family == Family::H1) {
-                args.weight_format       = Format::q16_h1;
-                args.q16_h1_blocks       = &q16_h1;
-                args.native_weight_bytes = sizeof(q16_h1);
-            } else {
-                args.weight_format       = Format::q16_hp1;
-                args.q16_hp1_blocks      = &q16_hp1;
-                args.native_weight_bytes = sizeof(q16_hp1);
+                args.weight_format         = Format::mxint8;
+                args.mxint8_blocks         = &mxint8;
+                args.mxint8_block_count    = 1;
+                args.mxint8_blocks_per_row = 1;
+                args.native_weight_bytes   = sizeof(mxint8);
             }
         }
     }
@@ -206,37 +186,27 @@ struct HappyCase {
 };
 
 bool test_reader_happy_table() {
-    constexpr std::array<HappyCase, 7> cases = {{
+    constexpr std::array<HappyCase, 5> cases = {{
         {4, Family::H0, Route::H0, ScaleDomain::FloatingBlock, -8, 7, 1, 1.0f, 0.375f},
-        {4, Family::HP1, Route::HP1, ScaleDomain::IntegerBlockTimesColumn, -8, 7, 8, 0.5f, 1.0f},
+        {4, Family::MXINT, Route::MXINT, ScaleDomain::IntegerBlockTimesColumn, -8, 7, 8, 0.5f, 1.0f},
         {8, Family::H0, Route::H0, ScaleDomain::FloatingBlock, -128, 127, 1, 1.0f, 0.375f},
         {8,
-         Family::HP1,
-         Route::HP1,
+         Family::MXINT,
+         Route::MXINT,
          ScaleDomain::IntegerBlockTimesColumn,
          -128,
          127,
          8,
          0.5f,
          1.0f},
-        {16, Family::H0, Route::H0, ScaleDomain::FloatingBlock, -32768, 32767, 1, 1.0f, 0.375f},
-        {16,
+        {8,
          Family::H1,
          Route::H1,
          ScaleDomain::IntegerBlockTimesColumn,
-         -32768,
-         32767,
+         -128,
+         127,
          7,
          0.25f,
-         1.0f},
-        {16,
-         Family::HP1,
-         Route::HP1,
-         ScaleDomain::IntegerBlockTimesColumn,
-         -32768,
-         32767,
-         8,
-         0.5f,
          1.0f},
     }};
 
@@ -331,7 +301,7 @@ bool test_q4_h0_matches_canonical_dequantization() {
 
 bool test_reader_validation_cache() {
     for (uint8_t bits : {uint8_t(4),uint8_t(8)}) {
-        ReaderFixture fixture(bits,Family::HP1);
+        ReaderFixture fixture(bits,Family::MXINT);
         fixture.args.weight_validation = std::make_shared<ggml_gemmini_args_t::WeightValidation>();
         const auto plan = fixture.resolve();
         if (!check(plan.valid && !fixture.args.weight_validation->accepted.empty(),"initial cached metadata validation")) return false;
@@ -342,12 +312,12 @@ bool test_reader_validation_cache() {
                    fixture.args.weight_validation->accepted.size() == entries,"operation slices share checked metadata")) return false;
         slice.native_weight_bytes = 0;
         if (!check(wreader::validate(slice,plan) != ReaderStatus::Success,"cached metadata still checks storage extent")) return false;
-        ReaderFixture other(bits,Family::HP1);
+        ReaderFixture other(bits,Family::MXINT);
         other.args.weight_validation = fixture.args.weight_validation;
-        if (bits == 4) other.q4_hp1.m = -1; else other.q8_hp1.m = -1;
+        if (bits == 4) other.mxint4.m = -1; else other.mxint8.m = -1;
         if (!check(!other.resolve().valid,"different weight pointer cannot reuse validated metadata")) return false;
         fixture.args.weight_validation = std::make_shared<ggml_gemmini_args_t::WeightValidation>();
-        if (bits == 4) fixture.q4_hp1.m = -1; else fixture.q8_hp1.m = -1;
+        if (bits == 4) fixture.mxint4.m = -1; else fixture.mxint8.m = -1;
         if (!check(!fixture.resolve().valid,"new operation revalidates modified weights")) return false;
     }
     return true;
@@ -356,58 +326,58 @@ bool test_reader_validation_cache() {
 bool test_reader_failure_table() {
     bool ok = true;
 
-    ReaderFixture missing_extent(16, Family::H1);
+    ReaderFixture missing_extent(4, Family::MXINT);
     missing_extent.args.native_weight_bytes = 0;
     wroute::WeightRoutePlan plan            = missing_extent.resolve();
     ok = check(!plan.valid && plan.status == RouteStatus::InvalidMetadata,
                "zero native byte extent rejects before reader dispatch") &&
          ok;
 
-    ReaderFixture truncated_q4(4, Family::HP1);
-    truncated_q4.args.native_weight_bytes = sizeof(block_q4_hp1) - 1;
+    ReaderFixture truncated_q4(4, Family::MXINT);
+    truncated_q4.args.native_weight_bytes = sizeof(block_mxint4) - 1;
     plan                                  = truncated_q4.resolve();
     ok = check(!plan.valid && plan.status == RouteStatus::InvalidMetadata,
                "truncated Q4 block is typed invalid metadata") &&
          ok;
 
-    ReaderFixture missing_q16_scale(16, Family::H1);
-    missing_q16_scale.args.native_weight_bytes = offsetof(block_q16_h1, s_rf);
-    plan                                       = missing_q16_scale.resolve();
+    ReaderFixture missing_scale(8, Family::MXINT);
+    missing_scale.args.native_weight_bytes = offsetof(block_mxint8, channel_scale);
+    plan = missing_scale.resolve();
     ok = check(!plan.valid && plan.status == RouteStatus::InvalidMetadata,
-               "Q16 block missing its scale is typed invalid metadata") &&
+               "MXINT block missing its scale is typed invalid metadata") &&
          ok;
 
-    ReaderFixture negative_hp1(8, Family::HP1);
-    negative_hp1.q8_hp1.m = -1;
-    plan                  = negative_hp1.resolve();
+    ReaderFixture negative_mxint(8, Family::MXINT);
+    negative_mxint.mxint8.m = -1;
+    plan                  = negative_mxint.resolve();
     ok                    = check(!plan.valid && plan.status == RouteStatus::InvalidMetadata,
-                                  "negative HP1 exponent is typed invalid metadata") &&
+                                  "negative MXINT exponent is typed invalid metadata") &&
                             ok;
 
-    ReaderFixture overflowing_hp1(16, Family::HP1);
-    overflowing_hp1.q16_hp1.m = 63;
-    plan                      = overflowing_hp1.resolve();
+    ReaderFixture overflowing_mxint(8, Family::MXINT);
+    overflowing_mxint.mxint8.m = 63;
+    plan                      = overflowing_mxint.resolve();
     ok                        = check(!plan.valid && plan.status == RouteStatus::InvalidMetadata,
-                                      "overflowing HP1 exponent is typed invalid metadata") &&
+                                      "overflowing MXINT exponent is typed invalid metadata") &&
                                 ok;
 
-    ReaderFixture bad_padding(16, Family::H1);
-    bad_padding.q16_h1.padding[0] = 1;
+    ReaderFixture bad_padding(8, Family::MXINT);
+    bad_padding.mxint8.padding[0] = 1;
     plan                          = bad_padding.resolve();
     ok = check(!plan.valid && plan.status == RouteStatus::InvalidMetadata,
-               "nonzero H1 padding is typed invalid metadata") &&
+               "nonzero MXINT padding is typed invalid metadata") &&
          ok;
 
-    ReaderFixture missing_blocks(16, Family::H0);
-    missing_blocks.args.q16_h0_blocks = nullptr;
+    ReaderFixture missing_blocks(4, Family::H0);
+    missing_blocks.args.q4_h0_blocks = nullptr;
     plan                              = missing_blocks.resolve();
     ok = check(!plan.valid && plan.status == RouteStatus::InvalidMetadata,
                "missing native blocks are typed invalid metadata") &&
          ok;
 
-    ReaderFixture nan_scale(16, Family::H1);
+    ReaderFixture nan_scale(8, Family::H1);
     uint32_t      nan_bits = 0x7fc00000u;
-    std::memcpy(&nan_scale.q16_h1.s_rf, &nan_bits, sizeof(nan_bits));
+    std::memcpy(&nan_scale.affine_scale, &nan_bits, sizeof(nan_bits));
     plan = nan_scale.resolve();
     ok   = check(!plan.valid && plan.status == RouteStatus::InvalidMetadata,
                  "non-finite H1 column scale is typed invalid metadata") &&
@@ -433,7 +403,7 @@ bool test_reader_failure_table() {
                "overflowing block geometry is typed invalid metadata") &&
          ok;
 
-    for (uint8_t bits : {uint8_t{4}, uint8_t{8}, uint8_t{16}}) {
+    for (uint8_t bits : {uint8_t{4}, uint8_t{8}}) {
         ReaderFixture h0(bits, Family::H0);
         plan = h0.resolve();
         ok   = check(wroute::weight_route_status(plan, wroute::WeightExecutionPath::Compact) ==
@@ -471,36 +441,36 @@ bool test_reader_failure_table() {
     return ok;
 }
 
-bool test_q4_hp1_power_of_two_scale_follows_paper_rule() {
+bool test_mxint4_power_of_two_scale_follows_paper_rule() {
     constexpr int64_t          columns = 32;
     std::array<float, columns> source{};
     for (int64_t i = 0; i < columns; ++i) {
         source[i] = static_cast<float>(i - 16) / 16.0f;
     }
 
-    block_q4_hp1 quantized{};
-    if (!check(quantize_row_q4_hp1_ref(source.data(), &quantized, columns),
-               "Q4_HP1 distributed-row quantization failed")) {
+    block_mxint4 quantized{};
+    if (!check(quantize_row_mxint4_ref(source.data(), &quantized, columns),
+               "MXINT4 distributed-row quantization failed")) {
         return false;
     }
 
     // amax = 1: theta = ilogb(1) - 2 = -2, so the step is 1/4.
     if (!(quantized.channel_scale == 0.25f && quantized.m == 0)) {
         std::fprintf(stderr,
-                     "FAIL: Q4_HP1 block scale is not 2^(ilogb(amax) - 2): scale=%g exponent=%d\n",
+                     "FAIL: MXINT4 block scale is not 2^(ilogb(amax) - 2): scale=%g exponent=%d\n",
                      quantized.channel_scale,
                      static_cast<int>(quantized.m));
         return false;
     }
 
     std::array<float, columns> decoded{};
-    dequantize_row_q4_hp1(&quantized, decoded.data(), columns);
+    dequantize_row_mxint4(&quantized, decoded.data(), columns);
     bool ok = true;
     for (int64_t i = 0; i < columns; ++i) {
         const float expected = std::round(source[i] * 4.0f) / 4.0f;
         if (decoded[i] != expected) {
             std::fprintf(stderr,
-                         "FAIL: Q4_HP1 step-1/4 decode mismatch: index=%lld source=%g decoded=%g "
+                         "FAIL: MXINT4 step-1/4 decode mismatch: index=%lld source=%g decoded=%g "
                          "expected=%g\n",
                          static_cast<long long>(i),
                          source[i],
@@ -512,7 +482,7 @@ bool test_q4_hp1_power_of_two_scale_follows_paper_rule() {
     return ok;
 }
 
-bool test_q4_hp1_row_scale_follows_paper_rule() {
+bool test_mxint4_row_scale_follows_paper_rule() {
     constexpr int64_t          blocks  = 4;
     constexpr int64_t          columns = blocks * QK4_HP;
     std::array<float, columns> source{};
@@ -524,9 +494,9 @@ bool test_q4_hp1_row_scale_follows_paper_rule() {
     source[2 * QK4_HP]     = 1.2f;
     source[2 * QK4_HP + 1] = -0.6f;
 
-    std::array<block_q4_hp1, blocks> quantized{};
-    if (!check(quantize_row_q4_hp1_ref(source.data(), quantized.data(), columns),
-               "Q4_HP1 four-block row quantization failed")) {
+    std::array<block_mxint4, blocks> quantized{};
+    if (!check(quantize_row_mxint4_ref(source.data(), quantized.data(), columns),
+               "MXINT4 four-block row quantization failed")) {
         return false;
     }
 
@@ -545,7 +515,7 @@ bool test_q4_hp1_row_scale_follows_paper_rule() {
         }
         if (!block_ok) {
             std::fprintf(stderr,
-                         "FAIL: Q4_HP1 row block %lld: scale=%g m=%d, expected scale=0.25 m=%d\n",
+                         "FAIL: MXINT4 row block %lld: scale=%g m=%d, expected scale=0.25 m=%d\n",
                          static_cast<long long>(b),
                          quantized[b].channel_scale,
                          static_cast<int>(quantized[b].m),
@@ -555,21 +525,21 @@ bool test_q4_hp1_row_scale_follows_paper_rule() {
     }
 
     std::array<float, columns> decoded{};
-    dequantize_row_q4_hp1(quantized.data(), decoded.data(), columns);
+    dequantize_row_mxint4(quantized.data(), decoded.data(), columns);
     ok = check(decoded[0] == -1.0f && decoded[QK4_HP - 1] == 1.0f,
-               "Q4_HP1 block 0 ends do not decode to -1 and 1") &&
+               "MXINT4 block 0 ends do not decode to -1 and 1") &&
          ok;
-    ok = check(decoded[QK4_HP] == 8.0f, "Q4_HP1 8.0 does not decode to 8.0") && ok;
-    ok = check(decoded[QK4_HP + 1] == -4.0f, "Q4_HP1 -3.0 does not decode to -4.0") && ok;
-    ok = check(decoded[2 * QK4_HP] == 1.25f, "Q4_HP1 1.2 does not decode to 1.25") && ok;
+    ok = check(decoded[QK4_HP] == 8.0f, "MXINT4 8.0 does not decode to 8.0") && ok;
+    ok = check(decoded[QK4_HP + 1] == -4.0f, "MXINT4 -3.0 does not decode to -4.0") && ok;
+    ok = check(decoded[2 * QK4_HP] == 1.25f, "MXINT4 1.2 does not decode to 1.25") && ok;
     ok = check(std::all_of(
                    decoded.begin() + 3 * QK4_HP, decoded.end(), [](float v) { return v == 0.0f; }),
-               "Q4_HP1 all-zero block does not decode to zero") &&
+               "MXINT4 all-zero block does not decode to zero") &&
          ok;
     return ok;
 }
 
-bool test_q4_hp1_equal_ilogb_blocks_share_exponent() {
+bool test_mxint4_equal_ilogb_blocks_share_exponent() {
     constexpr int64_t          columns = 2 * QK4_HP;
     std::array<float, columns> source{};
     for (int64_t j = 0; j < columns; ++j) {
@@ -578,9 +548,9 @@ bool test_q4_hp1_equal_ilogb_blocks_share_exponent() {
     source[2]          = 1.0f;
     source[QK4_HP + 7] = -1.5f;
 
-    std::array<block_q4_hp1, 2> quantized{};
-    if (!check(quantize_row_q4_hp1_ref(source.data(), quantized.data(), columns),
-               "Q4_HP1 two-block row quantization failed")) {
+    std::array<block_mxint4, 2> quantized{};
+    if (!check(quantize_row_mxint4_ref(source.data(), quantized.data(), columns),
+               "MXINT4 two-block row quantization failed")) {
         return false;
     }
 
@@ -590,7 +560,7 @@ bool test_q4_hp1_equal_ilogb_blocks_share_exponent() {
         if (!(quantized[b].channel_scale == 0.25f && quantized[b].m == 0)) {
             std::fprintf(
                 stderr,
-                "FAIL: Q4_HP1 equal-ilogb block %zu: scale=%g m=%d, expected scale=0.25 m=0\n",
+                "FAIL: MXINT4 equal-ilogb block %zu: scale=%g m=%d, expected scale=0.25 m=0\n",
                 b,
                 quantized[b].channel_scale,
                 static_cast<int>(quantized[b].m));
@@ -600,7 +570,7 @@ bool test_q4_hp1_equal_ilogb_blocks_share_exponent() {
     return ok;
 }
 
-bool test_q4_hp1_mantissa_sweep_follows_paper_rule() {
+bool test_mxint4_mantissa_sweep_follows_paper_rule() {
     int cases    = 0;
     int failures = 0;
     for (int k = -12; k <= 12; ++k) {
@@ -615,8 +585,8 @@ bool test_q4_hp1_mantissa_sweep_follows_paper_rule() {
             source[5] = amax;
             source[6] = -amax;
 
-            block_q4_hp1 quantized{};
-            const bool   quantized_ok = quantize_row_q4_hp1_ref(source.data(), &quantized, QK4_HP);
+            block_mxint4 quantized{};
+            const bool   quantized_ok = quantize_row_mxint4_ref(source.data(), &quantized, QK4_HP);
             // The block max is 4 * mant steps: exact below 7.5, saturated to code 7 above.
             const long expected_code = 4.0f * mant < 7.5f ? std::lround(4.0f * mant) : 7;
             const int  code          = (quantized.qs[5] & 0x0F) - 8;
@@ -640,7 +610,7 @@ bool test_q4_hp1_mantissa_sweep_follows_paper_rule() {
     }
     if (failures != 0) {
         std::fprintf(
-            stderr, "FAIL: Q4_HP1 mantissa sweep: %d of %d cases mismatch\n", failures, cases);
+            stderr, "FAIL: MXINT4 mantissa sweep: %d of %d cases mismatch\n", failures, cases);
     }
     return failures == 0;
 }
@@ -650,23 +620,17 @@ bool test_legacy_round_trips() {
     ok      = check(GGML_TYPE_MXINT4 == 45 && GGML_TYPE_MXINT8 == 41,
                     "MXINT public type IDs remain stable") && ok;
     ok      = check(ggml_blck_size(GGML_TYPE_MXINT4) == 32, "MXINT4 block size") && ok;
-    ok      = check(ggml_blck_size(GGML_TYPE_Q16_0) == 32, "Q16_0 block size") && ok;
-    ok      = check(ggml_blck_size(GGML_TYPE_Q16_H1) == 32, "Q16_H1 block size") && ok;
-    ok      = check(ggml_blck_size(GGML_TYPE_Q16_HP1) == 32, "Q16_HP1 block size") && ok;
 
     ok = round_trip(GGML_TYPE_MXINT4, 2.5f) && ok;
     ok = round_trip(GGML_TYPE_MXINT8, 0.13f) && ok;
-    ok = test_q4_hp1_power_of_two_scale_follows_paper_rule() && ok;
-    ok = test_q4_hp1_row_scale_follows_paper_rule() && ok;
-    ok = test_q4_hp1_equal_ilogb_blocks_share_exponent() && ok;
-    ok = test_q4_hp1_mantissa_sweep_follows_paper_rule() && ok;
-    ok = round_trip(GGML_TYPE_Q16_0, 0.01f) && ok;
-    ok = round_trip(GGML_TYPE_Q16_H1, 0.02f) && ok;
-    ok = round_trip(GGML_TYPE_Q16_HP1, 0.02f) && ok;
+    ok = test_mxint4_power_of_two_scale_follows_paper_rule() && ok;
+    ok = test_mxint4_row_scale_follows_paper_rule() && ok;
+    ok = test_mxint4_equal_ilogb_blocks_share_exponent() && ok;
+    ok = test_mxint4_mantissa_sweep_follows_paper_rule() && ok;
     return ok;
 }
 
-bool test_q4_hp1_loader_contract() {
+bool test_mxint4_loader_contract() {
 #if (GGML_GEMMINI_ACTIVATION_BITS == 4 && GGML_GEMMINI_WEIGHT_BITS == 4) || \
     (GGML_GEMMINI_ACTIVATION_BITS == 8 && GGML_GEMMINI_WEIGHT_BITS == 8)
     constexpr ggml_type mxint_type = GGML_GEMMINI_WEIGHT_BITS == 4 ? GGML_TYPE_MXINT4 : GGML_TYPE_MXINT8;
@@ -710,7 +674,7 @@ bool test_q4_hp1_loader_contract() {
     }
 
 #if GGML_GEMMINI_WEIGHT_BITS == 4
-    std::array<block_q4_hp1, 2> encoded{};
+    std::array<block_mxint4, 2> encoded{};
     for (auto & block : encoded) {
         block.channel_scale = 1.0f;
         std::fill(std::begin(block.qs), std::end(block.qs), uint8_t{0x88});
@@ -718,7 +682,7 @@ bool test_q4_hp1_loader_contract() {
         block.qs[1] = 0x87;
     }
 #else
-    std::array<block_q8_hp1, 2> encoded{};
+    std::array<block_mxint8, 2> encoded{};
     for (auto & block : encoded) {
         block.channel_scale = 1.0f;
         block.qs[0] = 1;
@@ -794,7 +758,7 @@ int main(int argc, char ** argv) {
     bool ok = true;
     if (selection == Selection::All || selection == Selection::HappyTable) {
         ok = test_legacy_round_trips() && ok;
-        ok = test_q4_hp1_loader_contract() && ok;
+        ok = test_mxint4_loader_contract() && ok;
         ok = test_reader_happy_table() && ok;
         ok = test_q4_h0_matches_canonical_dequantization() && ok;
     }
@@ -803,7 +767,7 @@ int main(int argc, char ** argv) {
         ok = test_reader_failure_table() && ok;
     }
     if (selection == Selection::MxintGraph) {
-        ok = test_q4_hp1_loader_contract() && ok;
+        ok = test_mxint4_loader_contract() && ok;
     }
     if (ok) {
         const char * message =

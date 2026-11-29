@@ -18,7 +18,7 @@ foreach(_file IN LISTS _production_files)
             "read_weight_code"
             "bool[ \t\r\n]+weight_code[ \t\r\n]*\\("
             "block[ \t\r\n]*->[ \t\r\n]*qs"
-            "q8_hp1_block[ \t\r\n]*\\(")
+            "mxint8_block[ \t\r\n]*\\(")
         string(REGEX MATCH "${_duplicate_pattern}" _duplicate "${_source}")
         if(NOT _duplicate STREQUAL "")
             message(FATAL_ERROR "${_file} retains duplicate Q8-only decoding: ${_duplicate}")

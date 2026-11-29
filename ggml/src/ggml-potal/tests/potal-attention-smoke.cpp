@@ -563,7 +563,7 @@ bool pv_range() {
 }
 
 void bias_saturation() {
-    hp1_operands operands;
+    matmul_operands operands;
     if (!operands.allocate({POTAL_HW_DIM, POTAL_HW_DIM, 32})) { check("bias DMA allocation", false); return; }
     std::unique_ptr<void, decltype(&std::free)> bias(dma_alloc(POTAL_HW_DIM * sizeof(int32_t)), std::free);
     if (!bias) { check("bias allocation", false); return; }

@@ -80,9 +80,9 @@ bool counters_zero(const MatmulTestCounters & counters) {
            counters.hardware_dispatches == 0 && counters.fallback_dispatches == 0;
 }
 
-bool test_hp1_native_weight_admission() {
-    return expect(test_hp1_native_weight_admission_contract(),
-                  "GEMMINI_HP1 admits only the native HP1 weight for the configured width");
+bool test_mxint_native_weight_admission() {
+    return expect(test_mxint_native_weight_admission_contract(),
+                  "GEMMINI_MXINT admits only the native MXINT weight for the configured width");
 }
 
 bool test_removed_sequential_rejects_before_work() {
@@ -751,17 +751,18 @@ bool test_correction_domain_composition() {
     args.I                         = 1;
     args.K                         = ggml::gemmini::rmd::kBlockSize;
 
-    block_q16_h1 h1[2]{};
-    for (block_q16_h1 & block : h1) {
-        block.c_b  = 1;
-        block.s_rf = 0.25f;
-    }
+    std::array<int8_t, 2 * QK8_0> h1_weights{};
+    std::array<uint8_t, 2> h1_codes{1, 1};
+    std::array<uint16_t, 2> h1_offsets{};
+    std::array<float, 2> h1_scales{0.25f, 0.25f};
     args.weight_i8_scale_active = false;
-    args.weight_format          = ggml_gemmini_args_t::weight_format_t::q16_h1;
-    args.q16_h1_blocks          = h1;
-    args.native_block_count     = 2;
-    args.native_blocks_per_row  = 1;
-    args.native_weight_bytes    = sizeof(h1);
+    args.weight_format          = ggml_gemmini_args_t::weight_format_t::q8_0_unpacked_to_h1;
+    args.B                      = h1_weights.data();
+    args.sB                     = QK8_0;
+    args.blocks_per_row         = 1;
+    args.c_b                    = h1_codes.data();
+    args.R                      = h1_offsets.data();
+    args.s_rf                   = h1_scales.data();
 
     std::vector<float>    full_destination = {1.0f, 1.0f};
     const ggml::gemmini::rmd::Correction h1_correction    = ggml::gemmini::rmd::BlockScaledInt64Correction{{8, -8}};
@@ -827,9 +828,7 @@ bool test_correction_domain_composition() {
                            "NaN H0 correction is failure-atomic") &&
          ok;
 
-    args.weight_format       = ggml_gemmini_args_t::weight_format_t::q16_h1;
-    args.q16_h1_blocks       = h1;
-    args.native_weight_bytes = sizeof(h1);
+    args.weight_format = ggml_gemmini_args_t::weight_format_t::q8_0_unpacked_to_h1;
     ok = remains_unchanged(h0_correction,
                            ggml::gemmini::rmd::RmdStatus::unsupported_route,
                            "wrong floating domain for H1 is failure-atomic") &&
@@ -1056,7 +1055,7 @@ bool test_bad_routes() {
     std::vector<float>  output(6, 0.0f);
 
     auto malformed_args          = make_args(activation, weights, output);
-    malformed_args.weight_format = ggml_gemmini_args_t::weight_format_t::q8_hp1;
+    malformed_args.weight_format = ggml_gemmini_args_t::weight_format_t::mxint8;
     const auto    output_before  = output;
     MatmulOptions full_options{};
     full_options.mode                      = MatmulInvocationMode::full;
@@ -1184,7 +1183,7 @@ bool test_nonfinite_output_is_atomic() {
     return ok;
 }
 
-bool test_native_q4_hp1_cpu_dense_output() {
+bool test_native_mxint4_cpu_dense_output() {
 #if GGML_GEMMINI_ACTIVATION_BITS == 4 && GGML_GEMMINI_WEIGHT_BITS == 4
     ggml_gemmini_args_t args{};
     args.I                          = 3;
@@ -1210,8 +1209,8 @@ bool test_native_q4_hp1_cpu_dense_output() {
     auto & meta = args.act_quant.storage().emplace<quants::act::exsia::Meta>();
     meta.theta  = {-1};
 
-    std::array<block_q4_hp1, 2> weights{};
-    for (block_q4_hp1 & weight : weights) {
+    std::array<block_mxint4, 2> weights{};
+    for (block_mxint4 & weight : weights) {
         std::memset(weight.qs, 0x88, sizeof(weight.qs));
         weight.qs[0]  = 0xf0;
         weight.qs[1]  = 0x8a;
@@ -1220,8 +1219,8 @@ bool test_native_q4_hp1_cpu_dense_output() {
     }
     weights[0].channel_scale   = 0.25f;
     weights[1].channel_scale   = 0.5f;
-    args.weight_format         = ggml_gemmini_args_t::weight_format_t::q4_hp1;
-    args.q4_hp1_blocks         = weights.data();
+    args.weight_format         = ggml_gemmini_args_t::weight_format_t::mxint4;
+    args.mxint4_blocks         = weights.data();
     args.native_block_count    = weights.size();
     args.native_blocks_per_row = 1;
     args.native_weight_bytes   = sizeof(weights);
@@ -1254,7 +1253,7 @@ bool test_native_q4_hp1_cpu_dense_output() {
     const MatmulStatus status = matmul(args, options);
     if (!status.ok()) {
         std::fprintf(stderr,
-                     "native Q4_HP1 status=%u message=%s\n",
+                     "native MXINT4 status=%u message=%s\n",
                      static_cast<unsigned>(status.code),
                      status.message);
     }
@@ -1278,7 +1277,7 @@ bool test_native_q4_hp1_cpu_dense_output() {
             holes_preserved = false;
         }
     }
-    return expect(status.ok(), "native Q4_HP1 CPU FULL succeeds") &&
+    return expect(status.ok(), "native MXINT4 CPU FULL succeeds") &&
            expect(output[0] == 0.0f && output[2] == 0.0f && output[7] == 0.0f && output[9] == 0.0f,
                   "zero activation rows remain zero") &&
            expect(output[14] == first_expected && output[16] == second_expected,
@@ -1307,14 +1306,14 @@ bool test_native_q4_repeating_bias() {
     }
     args.act_quant.storage().emplace<quants::act::exsia::Meta>().theta = {0};
 
-    std::array<block_q4_hp1, 2> weights{};
-    for (block_q4_hp1 & weight : weights) {
+    std::array<block_mxint4, 2> weights{};
+    for (block_mxint4 & weight : weights) {
         std::memset(weight.qs, 0x88, sizeof(weight.qs));
         weight.m             = 0;
         weight.channel_scale = 1.0f;
     }
-    args.weight_format         = ggml_gemmini_args_t::weight_format_t::q4_hp1;
-    args.q4_hp1_blocks         = weights.data();
+    args.weight_format         = ggml_gemmini_args_t::weight_format_t::mxint4;
+    args.mxint4_blocks         = weights.data();
     args.native_block_count    = weights.size();
     args.native_blocks_per_row = 1;
     args.native_weight_bytes   = sizeof(weights);
@@ -1406,10 +1405,10 @@ bool test_native_q4_multiblock_final_float_oracle() {
     }
     meta.direct_residuals = {residual_builder.finish()};
 
-    std::array<block_q4_hp1, columns * blocks_per_row> weights{};
+    std::array<block_mxint4, columns * blocks_per_row> weights{};
     for (size_t j = 0; j < columns; ++j) {
         for (size_t block = 0; block < blocks_per_row; ++block) {
-            block_q4_hp1 & weight = weights[j * blocks_per_row + block];
+            block_mxint4 & weight = weights[j * blocks_per_row + block];
             weight.channel_scale  = 0.25f * static_cast<float>(j + 1);
             weight.m              = static_cast<int16_t>(block);
             for (size_t packed = 0; packed < 16; ++packed) {
@@ -1420,8 +1419,8 @@ bool test_native_q4_multiblock_final_float_oracle() {
             }
         }
     }
-    args.weight_format         = ggml_gemmini_args_t::weight_format_t::q4_hp1;
-    args.q4_hp1_blocks         = weights.data();
+    args.weight_format         = ggml_gemmini_args_t::weight_format_t::mxint4;
+    args.mxint4_blocks         = weights.data();
     args.native_block_count    = weights.size();
     args.native_blocks_per_row = blocks_per_row;
     args.native_weight_bytes   = sizeof(weights);
@@ -1464,7 +1463,7 @@ bool test_native_q4_multiblock_final_float_oracle() {
             for (size_t k = 0; k < depth; ++k) {
                 const size_t         block  = k / 32;
                 const size_t         local  = k % 32;
-                const block_q4_hp1 & weight = weights[j * blocks_per_row + block];
+                const block_mxint4 & weight = weights[j * blocks_per_row + block];
                 const uint8_t        packed = weight.qs[local % 16];
                 const int32_t        weight_code =
                     static_cast<int32_t>(local < 16 ? packed & 0x0f : packed >> 4) - 8;
@@ -1496,193 +1495,6 @@ bool test_native_q4_multiblock_final_float_oracle() {
 #else
     return true;
 #endif
-}
-
-bool test_native_q16_hp1_cpu_dense_output() {
-#if GGML_GEMMINI_ACTIVATION_BITS == 16 && GGML_GEMMINI_WEIGHT_BITS == 16
-    ggml_gemmini_args_t args{};
-    args.I                          = 1;
-    args.J                          = 1;
-    args.K                          = 32;
-    args.sA                         = args.K;
-    args.tiled_matmul_type          = static_cast<tiled_matmul_type_t>(2);
-    args.tile_I                     = 1;
-    args.tile_J                     = 1;
-    args.tile_K                     = 1;
-    args.activation_rows_per_stripe = DIM;
-    args.transpose_B                = true;
-    if (!args.A.allocate(args.I, args.K, 16)) {
-        return expect(false, "Q16 activation allocation succeeds");
-    }
-    for (size_t k = 0; k < args.K; ++k) {
-        if (!args.A.set(0, k, 3)) {
-            return expect(false, "Q16 activation initialization succeeds");
-        }
-    }
-    args.act_quant.storage().emplace<quants::act::exsia::Meta>().theta = {-1};
-
-    block_q16_hp1 weight{};
-    std::fill(std::begin(weight.qs), std::end(weight.qs), int16_t{1});
-    weight.m                   = 0;
-    weight.channel_scale       = 2.0f;
-    args.weight_format         = ggml_gemmini_args_t::weight_format_t::q16_hp1;
-    args.q16_hp1_blocks        = &weight;
-    args.native_block_count    = 1;
-    args.native_blocks_per_row = 1;
-    args.blocks_per_row        = 1;
-    args.blocks_K              = 1;
-    args.blocks_J              = 1;
-    args.blocks_I              = 1;
-    args.block_size_k          = 32;
-    args.native_weight_bytes   = sizeof(weight);
-
-    float output          = -7.0f;
-    args.f_out            = &output;
-    args.stride_f_out     = 1;
-    args.col_stride_f_out = 1;
-    MatmulOptions options{};
-    options.mode        = MatmulInvocationMode::full;
-    options.rmd_backend = RmdBackend::cpu_direct;
-    test_reset_matmul_counters();
-    const MatmulStatus       status   = matmul(args, options);
-    const MatmulTestCounters counters = test_matmul_counters();
-    return expect(status.ok(), "native Q16_HP1 INT FULL succeeds") &&
-           expect(counters.native_integer_block_dots == 1 && counters.native_post_dot_scales == 1,
-                  "INT A16/Q16 uses integer block-dot then block-scale execution") &&
-           expect(output == 96.0f, "native Q16_HP1 INT FULL computes scaled dot product");
-#else
-    return true;
-#endif
-}
-
-bool test_q16_pipeline_metadata_and_ownership([[maybe_unused]] bool borrowed) {
-#if GGML_GEMMINI_ACTIVATION_BITS == 16 && GGML_GEMMINI_WEIGHT_BITS == 16
-    constexpr size_t    rows = DIM + 1;
-    ggml_gemmini_args_t args{};
-    args.I                          = rows;
-    args.J                          = 1;
-    args.K                          = 32;
-    args.sA                         = args.K;
-    args.sB                         = args.K;
-    args.tiled_matmul_type          = static_cast<tiled_matmul_type_t>(2);
-    args.tile_I                     = 1;
-    args.tile_J                     = 1;
-    args.tile_K                     = 1;
-    args.activation_rows_per_stripe = DIM;
-    args.activation_row_offset      = DIM + 3;
-    args.transpose_B                = true;
-    args.residual_route             = residual::ResidualRoute::cpu_direct;
-    if (!args.A.allocate(args.I, args.K, 16)) {
-        return expect(false, "Q16 pipeline activation allocation succeeds");
-    }
-    for (size_t row = 0; row < args.I; ++row) {
-        for (size_t k = 0; k < args.K; ++k) {
-            if (!args.A.set(row, k, 3)) {
-                return expect(false, "Q16 pipeline activation initialization succeeds");
-            }
-        }
-    }
-
-    block_q16_hp1 weight{};
-    std::fill(std::begin(weight.qs), std::end(weight.qs), int16_t{1});
-    weight.m                   = 0;
-    weight.channel_scale       = 1.0f;
-    args.weight_format         = ggml_gemmini_args_t::weight_format_t::q16_hp1;
-    args.q16_hp1_blocks        = &weight;
-    args.native_block_count    = 1;
-    args.native_blocks_per_row = 1;
-    args.blocks_per_row        = 1;
-    args.blocks_K              = 1;
-    args.blocks_J              = 1;
-    args.blocks_I              = 1;
-    args.block_size_k          = 32;
-    args.native_weight_bytes   = sizeof(weight);
-
-    constexpr size_t   output_stride = 3;
-    std::vector<float> output((rows - 1) * output_stride + 1, 0.0f);
-    std::vector<float> decoy(output.size(), -91.0f);
-    args.f_out            = output.data();
-    args.stride_f_out     = output_stride;
-    args.col_stride_f_out = 1;
-
-    MatmulOptions options{};
-    options.mode         = MatmulInvocationMode::stripe_pipeline;
-    options.job_capacity = 2;
-    options.rmd_backend  = RmdBackend::cpu_direct;
-    args.act_quant.storage().emplace<quants::act::exsia::Meta>();
-    auto execution =
-        borrowed ? prepare_execution(&args, options)
-                 : prepare_execution(static_cast<const ggml_gemmini_args_t &>(args), options);
-    MatmulStripeCollector collector(2);
-    if (!expect(execution.status().ok() && collector.start(execution),
-                "Q16 pipeline starts before producer theta exists")) {
-        return false;
-    }
-
-    if (!borrowed) {
-        args.act_quant.storage().emplace<quants::act::exsia::Meta>();
-        args.f_out = decoy.data();
-    }
-
-    quants::act::exsia::StripeReadyEvent first{};
-    first.stripe_id           = 0;
-    first.row_begin           = 0;
-    first.row_end             = DIM;
-    first.activation_metadata = quants::act::exsia::StripeMetadataSnapshot{
-        0,
-        config::GGML_GEMMINI_ACTIVATION_RHO,
-        GGML_GEMMINI_EXSIA_SIGMA,
-        0,
-    };
-    quants::act::exsia::StripeReadyEvent second{};
-    second.stripe_id           = 1;
-    second.slot                = 1;
-    second.row_begin           = DIM;
-    second.row_end             = rows;
-    second.activation_metadata = quants::act::exsia::StripeMetadataSnapshot{
-        0,
-        config::GGML_GEMMINI_ACTIVATION_RHO,
-        GGML_GEMMINI_EXSIA_SIGMA,
-        1,
-    };
-    residual::DirectStripeBuilder residual_builder;
-    residual_builder.reset(1, DIM, 1, args.K, args.J);
-    if (!residual_builder.add_residual(0, 0, 1)) {
-        return expect(false, "Q16 pipeline residual fixture initializes");
-    }
-    second.direct_residual = residual_builder.finish();
-    const auto * sink      = collector.sink();
-    const bool   accepted =
-        sink->on_ready(sink->user_data, first) && sink->on_ready(sink->user_data, second);
-    const MatmulStatus collected = collector.finish();
-    const MatmulStatus completed = finish_execution(execution);
-
-    bool output_matches = true;
-    for (size_t index = 0; index < output.size(); ++index) {
-        const float expected = index % output_stride != 0          ? 0.0f
-                               : index / output_stride == rows - 1 ? 194.0f
-                                                                   : 96.0f;
-        output_matches       = output_matches && output[index] == expected;
-    }
-    return expect(accepted && collected.ok() && completed.ok(),
-                  "Q16 owned/borrowed pipeline completes from staged metadata") &&
-           expect(output.front() == 96.0f && output.back() == 194.0f,
-                  "Q16 pipeline merges each stripe with its staged activation metadata") &&
-           expect(output_matches,
-                  "Q16 staged merge preserves global rows and strided output holes") &&
-           expect(
-               std::all_of(decoy.begin(), decoy.end(), [](float value) { return value == -91.0f; }),
-               "owned producer mutation and stable borrowing preserve Q16 output destination") &&
-           expect(!borrowed || args.f_out == output.data(),
-                  "Q16 borrowed output pointer is restored after commit");
-#else
-    return true;
-#endif
-}
-
-bool test_q16_pipeline_owns_args_snapshot() {
-    return test_q16_pipeline_metadata_and_ownership(false) &&
-           test_q16_pipeline_metadata_and_ownership(true);
 }
 
 } // namespace
@@ -1990,8 +1802,8 @@ int main(int argc, char ** argv) {
     if (argc == 2 && std::string(argv[1]) == "--case=attention-mask") return test_attention_mask() ? 0 : 1;
     if (argc == 2 && std::string(argv[1]) == "--case=attention") return test_attention() ? 0 : 1;
     if (argc == 3 && std::string(argv[1]) == "--attention-fixture") return attention_fixture(argv[2]) ? 0 : 1;
-    if (argc == 2 && std::string(argv[1]) == "--case=hp1-native-admission") {
-        return test_hp1_native_weight_admission() ? 0 : 1;
+    if (argc == 2 && std::string(argv[1]) == "--case=mxint-native-admission") {
+        return test_mxint_native_weight_admission() ? 0 : 1;
     }
     if (argc == 2 && std::string(argv[1]) == "--invalid-geometry-probe") {
         const bool ok       = test_invalid_geometry_rejects_before_allocation();
@@ -2024,10 +1836,10 @@ int main(int argc, char ** argv) {
         return ok ? 0 : 1;
     }
     if (argc == 2 && std::string(argv[1]) == "--case=native-q4-cpu") {
-        const bool ok = test_native_q4_hp1_cpu_dense_output() && test_native_q4_repeating_bias() &&
+        const bool ok = test_native_mxint4_cpu_dense_output() && test_native_q4_repeating_bias() &&
                         test_native_q4_multiblock_final_float_oracle();
         if (ok) {
-            std::puts("PASS: native Q4_HP1 INT dense output");
+            std::puts("PASS: native MXINT4 INT dense output");
         }
         return ok ? 0 : 1;
     }
@@ -2035,20 +1847,6 @@ int main(int argc, char ** argv) {
         const bool ok = test_native_q4_multiblock_final_float_oracle();
         if (ok) {
             std::puts("PASS: native Q4 multiblock final-float oracle");
-        }
-        return ok ? 0 : 1;
-    }
-    if (argc == 2 && std::string(argv[1]) == "--case=native-q16-cpu") {
-        const bool ok = test_native_q16_hp1_cpu_dense_output();
-        if (ok) {
-            std::puts("PASS: native Q16_HP1 INT dense output");
-        }
-        return ok ? 0 : 1;
-    }
-    if (argc == 2 && std::string(argv[1]) == "--case=q16-pipeline-args-ownership") {
-        const bool ok = test_q16_pipeline_owns_args_snapshot();
-        if (ok) {
-            std::puts("PASS: Q16 staged pipeline preserves owned and borrowed descriptors");
         }
         return ok ? 0 : 1;
     }
@@ -2074,15 +1872,9 @@ int main(int argc, char ** argv) {
         }
         return ok ? 0 : 1;
     }
-#if GGML_GEMMINI_ACTIVATION_BITS == 16 && GGML_GEMMINI_WEIGHT_BITS == 16
-    if (!test_hp1_native_weight_admission() || !test_native_q16_hp1_cpu_dense_output() ||
-        !test_q16_pipeline_owns_args_snapshot()) {
-        return 1;
-    }
-#else
-    if (!test_hp1_native_weight_admission() || !test_removed_sequential_rejects_before_work() ||
+    if (!test_mxint_native_weight_admission() || !test_removed_sequential_rejects_before_work() ||
         !test_invalid_geometry_rejects_before_allocation() || !test_output_parity() ||
-        !test_single_row_pipeline() || !test_native_q4_hp1_cpu_dense_output() ||
+        !test_single_row_pipeline() || !test_native_mxint4_cpu_dense_output() ||
         !test_native_q4_repeating_bias() || !test_native_q4_multiblock_final_float_oracle() ||
         !test_counter_hooks_connected() || !test_cpu_direct_lifecycle_parity() ||
         !test_cpu_cycle_lifecycle() || !test_rmd_disabled_pipeline_skips_correction() ||
@@ -2092,7 +1884,6 @@ int main(int argc, char ** argv) {
         !test_bad_routes() || !test_cancel_and_failure()) {
         return 1;
     }
-#endif
     std::puts("PASS: public mode contract/parity; malformed/unsupported/cancel/failure coverage");
     return 0;
 }

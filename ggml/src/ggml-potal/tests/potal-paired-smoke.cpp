@@ -1,4 +1,4 @@
-// FireSim hardware test of the paired route (GGML_POTAL_PAIRED_AUTO, H3-2B): F32 x Q8_HP1
+// FireSim hardware test of the paired route (GGML_POTAL_PAIRED_AUTO, H3-2B): F32 x MXINT8
 // MUL_MAT graphs computed by the POTAL backend in STRIPE_PIPELINE with compensation ON,
 // each stripe's Main and Residual GEMMs issued as one paired execution
 // (potal_paired_matmul_auto on the hart-0 issuer: paired LOOP_WS, INDEX_CONFIG /
@@ -65,7 +65,7 @@
 #include <vector>
 
 using namespace ggml::potal;
-namespace hp1 = ggml::potal::quants::weight::hp1;
+namespace mxint = ggml::potal::quants::weight::mxint;
 
 namespace {
 
@@ -79,8 +79,8 @@ ggml_backend_potal_stats stats_of(ggml_backend_t potal) {
     return st;
 }
 
-ggml_tensor * hp1_weight_tensor(ggml_context * ctx, int64_t K, int64_t N, std::mt19937 & rng) {
-    ggml_tensor *                   w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_HP1, K, N);
+ggml_tensor * mxint_weight_tensor(ggml_context * ctx, int64_t K, int64_t N, std::mt19937 & rng) {
+    ggml_tensor *                   w = ggml_new_tensor_2d(ctx, GGML_TYPE_MXINT8, K, N);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::vector<float>              f(N * K);
     for (int64_t n = 0; n < N; ++n) {
@@ -89,7 +89,7 @@ ggml_tensor * hp1_weight_tensor(ggml_context * ctx, int64_t K, int64_t N, std::m
             f[n * K + k]      = nd(rng) * 0.02f * mag[(k / 32 + n) % 4];
         }
     }
-    ggml_quantize_chunk(GGML_TYPE_Q8_HP1, f.data(), w->data, 0, N, K, nullptr);
+    ggml_quantize_chunk(GGML_TYPE_MXINT8, f.data(), w->data, 0, N, K, nullptr);
     return w;
 }
 
@@ -120,17 +120,17 @@ struct golden_result {
 
 golden_result golden(const ggml_tensor * w, const ggml_tensor * x, ggml_tensor * expected) {
     golden_result       g;
-    const hp1_shape     s = { x->ne[1], w->ne[1], w->ne[0] };
+    const matmul_shape     s = { x->ne[1], w->ne[1], w->ne[0] };
     potal_tile_plan     plan;
-    hp1_operands        o;
+    matmul_operands        o;
     npu_matmul_args args;
-    hp1::stats          ws;
+    mxint::stats          ws;
     std::vector<float>  want;
-    g.ok = potal_tile_select((size_t) s.m, (size_t) s.n, (size_t) s.k, hp1::block_k / POTAL_HW_DIM, &plan) ==
+    g.ok = potal_tile_select((size_t) s.m, (size_t) s.n, (size_t) s.k, mxint::block_k / POTAL_HW_DIM, &plan) ==
                POTAL_OK &&
            o.allocate(s) &&
            init_args(w, expected, s, "", "golden", ggml::npu::residual::ResidualRoute::ws_packet, plan, args) &&
-           unpack_weights(args, o, &ws) == hp1::status::ok && quantize_activations(x, args, o) &&
+           unpack_weights(args, o, &ws) == mxint::status::ok && quantize_activations(x, args, o) &&
            potal_test::pipeline_golden(args, o, want, &g.counts);
     if (g.ok) {
         std::memcpy(expected->data, want.data(), want.size() * sizeof(float));
@@ -230,7 +230,7 @@ route_run run_route(ggml_backend_t potal, const char * name, route_kind kind, gg
     const uint64_t writes    = a.scale_writes - b.scale_writes;
     const uint64_t releases  = a.scale_releases - b.scale_releases;
     const bool     matched   = gold.ok && status == GGML_STATUS_SUCCESS && same(y, expected, name, route_name(kind));
-    bool ok = matched && a.hp1_failed == b.hp1_failed && a.stripe_pipeline_failed == b.stripe_pipeline_failed &&
+    bool ok = matched && a.mxint_failed == b.mxint_failed && a.stripe_pipeline_failed == b.stripe_pipeline_failed &&
               stripes == gold.stripes && writes == releases && merges == gold.counts.packets;
     if (paired) {
         ok = ok && pstripes + fallback == stripes && main_gemm == fallback && res_gemm <= fallback &&
@@ -281,7 +281,7 @@ void run_case(ggml_backend_t potal, const char * name, int64_t M, int64_t N, int
               int64_t step, std::mt19937 & rng) {
     ggml_init_params ip = { (size_t) (4 * (N * K + 2 * M * N + M * K) + 64 * 1024 * 1024), nullptr, false };
     ggml_context_ptr ctx(ggml_init(ip));
-    ggml_tensor *    w        = hp1_weight_tensor(ctx.get(), K, N, rng);
+    ggml_tensor *    w        = mxint_weight_tensor(ctx.get(), K, N, rng);
     ggml_tensor *    x        = activations(ctx.get(), K, M, rng, outlier, blocks, step);
     ggml_tensor *    y        = ggml_mul_mat(ctx.get(), w, x);
     ggml_tensor *    expected = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, N, M);
@@ -401,7 +401,7 @@ void bench_one(ggml_backend_t potal, const bench_case & c, int repeat, bool comp
     std::mt19937 rng(20261023); // one fixed tensor pair for every route and repeat
     ggml_init_params ip = { (size_t) (4 * (c.n * c.k + 2 * c.m * c.n + c.m * c.k) + 64 * 1024 * 1024), nullptr, false };
     ggml_context_ptr ctx(ggml_init(ip));
-    ggml_tensor * w = hp1_weight_tensor(ctx.get(), c.k, c.n, rng);
+    ggml_tensor * w = mxint_weight_tensor(ctx.get(), c.k, c.n, rng);
     ggml_tensor * x = activations(ctx.get(), c.k, c.m, rng, c.outlier, c.blocks, c.step);
     ggml_tensor * expected = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, c.n, c.m);
     if (compare_stream) {
@@ -425,7 +425,7 @@ void bench_one(ggml_backend_t potal, const bench_case & c, int repeat, bool comp
     // Model weights need a tensor without arena data before backend allocation.
     ggml_init_params wip = { 2 * ggml_tensor_overhead(), nullptr, true };
     ggml_context_ptr weights_ctx(ggml_init(wip));
-    ggml_tensor * cached_w = ggml_new_tensor_2d(weights_ctx.get(), GGML_TYPE_Q8_HP1, c.k, c.n);
+    ggml_tensor * cached_w = ggml_new_tensor_2d(weights_ctx.get(), GGML_TYPE_MXINT8, c.k, c.n);
     ggml_backend_buffer_type_t buft = ggml_backend_cpu_buffer_type();
     ggml_backend_buffer_ptr weight_buffer(ggml_backend_buft_alloc_buffer(
         buft, ggml_backend_buft_get_alloc_size(buft, cached_w)));
@@ -516,7 +516,7 @@ void bench_one(ggml_backend_t potal, const bench_case & c, int repeat, bool comp
 void warm_up(ggml_backend_t potal, std::mt19937 & rng) {
     ggml_init_params ip = { (size_t) 16 * 1024 * 1024, nullptr, false };
     ggml_context_ptr ctx(ggml_init(ip));
-    ggml_tensor *    w = hp1_weight_tensor(ctx.get(), 64, 32, rng);
+    ggml_tensor *    w = mxint_weight_tensor(ctx.get(), 64, 32, rng);
     ggml_tensor *    x = activations(ctx.get(), 64, 16, rng, 60.0f, 1, 4);
     ggml_tensor *    y = ggml_mul_mat(ctx.get(), w, x);
     ggml_cgraph *    g = ggml_new_graph(ctx.get());
@@ -928,12 +928,12 @@ int main(int argc, char ** argv) {
 
     if (std::getenv("POTAL_PAIRED_PROBE") != nullptr) {
         const bool ok = failures == 0 &&
-                        warm.hp1_failed == 0 &&
+                        warm.mxint_failed == 0 &&
                         warm.stripe_pipeline_failed == 0;
         std::fprintf(stderr,
-                     "[POTAL_PROBE] %s hp1_failed=%llu pipeline_failed=%llu\n",
+                     "[POTAL_PROBE] %s mxint_failed=%llu pipeline_failed=%llu\n",
                      ok ? "PASS" : "FAIL",
-                     (unsigned long long) warm.hp1_failed,
+                     (unsigned long long) warm.mxint_failed,
                      (unsigned long long) warm.stripe_pipeline_failed);
         return ok ? 0 : 1;
     }
@@ -972,11 +972,11 @@ int main(int argc, char ** argv) {
         std::printf("POTAL_PAIRED_ROUTE_FAIL no stripe ran paired with an Indexed Residual GEMM\n");
         failures++;
     }
-    if (warm.hp1_failed != 0 || warm.stripe_pipeline_failed != 0) {
-        std::printf("POTAL_PAIRED_WARMUP_FAIL failed_nodes=%llu\n", (unsigned long long) warm.hp1_failed);
+    if (warm.mxint_failed != 0 || warm.stripe_pipeline_failed != 0) {
+        std::printf("POTAL_PAIRED_WARMUP_FAIL failed_nodes=%llu\n", (unsigned long long) warm.mxint_failed);
         failures++;
     }
-    if (failures != 0 || st.stripe_pipeline_failed != 0 || st.hp1_failed != 0) {
+    if (failures != 0 || st.stripe_pipeline_failed != 0 || st.mxint_failed != 0) {
         std::printf("POTAL_PAIRED_SMOKE FAIL (%d)\n", failures);
         return 1;
     }

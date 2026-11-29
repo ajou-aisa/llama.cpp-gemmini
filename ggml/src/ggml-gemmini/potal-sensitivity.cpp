@@ -15,7 +15,7 @@
 #include <stdexcept>
 #include <vector>
 #if defined(GGML_GEMMINI_CUDA_CPU_EXACT)
-#include "../ggml-npu-common/evaluation/cuda-exact/ggml-cuda-hp1-scu.h"
+#include "../ggml-npu-common/evaluation/cuda-exact/ggml-cuda-mxint-scu.h"
 #include "../ggml-npu-common/evaluation/cuda-exact/ggml-cuda-potal-attention.h"
 #endif
 
@@ -145,7 +145,7 @@ int reported_anchor() { return settings().policy.empty() ? settings().fallback :
 Snapshot snapshot() {
     Snapshot result;
 #if defined(GGML_GEMMINI_CUDA_CPU_EXACT)
-    const auto dense = ggml_cuda_hp1_scu_stats();
+    const auto dense = ggml_cuda_mxint_scu_stats();
     const auto attention = ggml_cuda_potal_attention_get_stats();
     result.main = dense.main_fragments+attention.main_fragments;
     result.residual = dense.residual_fragments+attention.residual_fragments;

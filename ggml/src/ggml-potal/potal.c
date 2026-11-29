@@ -3,14 +3,24 @@
 #include "potal.h"
 
 #include "potal_hw_params.h"
+#include "trace/issuer-profile.h"
 
 #include <string.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <time.h>
+#if defined(POTAL_W4A4)
+#include <stdatomic.h>
+#endif
 
 #if defined(__riscv)
 #include "potal_rocc.h"
+static inline void issuer_cpu_fence(uint32_t completion) {
+    (void)completion;
+    POTAL_ISSUER_FENCE_BEGIN(completion);
+    potal_cpu_fence_rw();
+    POTAL_ISSUER_FENCE_END(completion);
+}
 #endif
 
 /*
@@ -22,7 +32,15 @@
 #pragma GCC diagnostic ignored "-Wunused-variable"
 #pragma GCC diagnostic ignored "-Wunused-const-variable"
 #endif
+/* The generated SDK may repeat this public constant with a different token
+ * spelling. Validate its value, then restore the API's unsigned definition. */
+#undef POTAL_SCALE_ENTRIES
 #include "original-potal-params.h"
+#ifdef POTAL_SCALE_ENTRIES
+_Static_assert(POTAL_SCALE_ENTRIES == 256u, "RTL Scale capacity differs from API");
+#undef POTAL_SCALE_ENTRIES
+#endif
+#define POTAL_SCALE_ENTRIES 256u
 #if defined(__GNUC__)
 #pragma GCC diagnostic pop
 #endif
@@ -34,8 +52,13 @@ _Static_assert(BANK_NUM == POTAL_HW_BANK_NUM, "BANK_NUM differs from adapter");
 _Static_assert(BANK_ROWS == POTAL_HW_BANK_ROWS, "BANK_ROWS differs from adapter");
 _Static_assert(ACC_ROWS == POTAL_HW_ACC_ROWS, "ACC_ROWS differs from adapter");
 _Static_assert(MAX_BYTES == POTAL_HW_MAX_BYTES, "MAX_BYTES differs from adapter");
-_Static_assert(sizeof(elem_t) == 1 && (elem_t)-1 < 0, "PoTal API requires signed 8-bit elem_t (A8W8)");
+_Static_assert(sizeof(elem_t) == 1 && (elem_t)-1 < 0, "PoTal logical scalars require signed byte storage");
 _Static_assert(sizeof(acc_t) == 4 && (acc_t)-1 < 0, "PoTal API requires signed 32-bit acc_t");
+#if defined(POTAL_W4A4)
+_Static_assert(POTAL_INPUT_BITS == 4 && POTAL_ACC_BITS == 32 &&
+               POTAL_PACKING_ABI == 1 && POTAL_SP_ROW_BYTES == 16 && DIM == 32,
+               "PoTal W4A4 requires packed INT4 DIM32 ABI 1");
+#endif
 
 /* ---- RTL field layout ---------------------------------------------------- */
 
@@ -60,6 +83,56 @@ _Static_assert(sizeof(acc_t) == 4 && (acc_t)-1 < 0, "PoTal API requires signed 3
 #define LOOP_WS_INDEXED_SHIFT        63
 #define LOOP_WS_A_OFFSET_SHIFT       3
 #define LOOP_WS_A_OFFSET_MAX         0x1FFFFFFFu /* 29 bits */
+#if defined(POTAL_W4A4)
+
+/* Every access to this uint64_t block is relaxed atomic; require inline,
+ * lock-free operations on both the host and RV64 (no library locks/syscalls). */
+_Static_assert(ATOMIC_LONG_LOCK_FREE == 2 && ATOMIC_LLONG_LOCK_FREE == 2,
+               "issue counters must be lock-free");
+static struct potal_issue_counters issue_counters;
+static _Thread_local uint32_t issue_class;
+
+void potal_issue_counters_read(struct potal_issue_counters *out) {
+#define ISSUE_READ(name) out->name = __atomic_load_n(&issue_counters.name, __ATOMIC_RELAXED);
+    POTAL_ISSUE_COUNTER_FIELDS(ISSUE_READ)
+#undef ISSUE_READ
+}
+
+uint32_t potal_issue_counters_class(uint32_t value) {
+    const uint32_t previous = issue_class;
+    issue_class = value;
+    return previous;
+}
+
+#define ISSUE_ADD(name, value) __atomic_fetch_add(&issue_counters.name, (value), __ATOMIC_RELAXED)
+
+void potal_issue_counters_digit_job(uint32_t value) {
+    if (value == POTAL_ISSUE_ATTN_QK) ISSUE_ADD(w4_attn_qk_digit_jobs, 1);
+    if (value == POTAL_ISSUE_ATTN_PV) ISSUE_ADD(w4_attn_pv_digit_jobs, 1);
+}
+
+/* Called exactly once after successful LOOP_WS dispatch. The encoded bounds
+ * are authoritative and include padding; attention never enters linear totals. */
+static void count_issue(const potal_gemm_ws_program *p) {
+    const uint64_t tiles = p->bounds.rs2;
+    const uint64_t macs = (tiles & 0xffff) * ((tiles >> 16) & 0xffff) *
+        ((tiles >> 32) & 0xffff) * POTAL_HW_DIM * POTAL_HW_DIM * POTAL_HW_DIM;
+    const int residual = (p->loop_ws.rs1 >> LOOP_WS_RESIDUAL_SHIFT) & 1;
+    if (issue_class == POTAL_ISSUE_ATTN_QK) {
+        ISSUE_ADD(w4_attn_qk_gemm_issues, 1);
+        ISSUE_ADD(w4_attn_qk_residual_gemm_issues, residual);
+    } else if (issue_class == POTAL_ISSUE_ATTN_PV) {
+        ISSUE_ADD(w4_attn_pv_gemm_issues, 1);
+        ISSUE_ADD(w4_attn_pv_residual_gemm_issues, residual);
+    } else if (residual || issue_class == POTAL_ISSUE_LINEAR_RESIDUAL) {
+        ISSUE_ADD(w4_residual_gemm_issues, 1);
+        ISSUE_ADD(w4_residual_macs_padded, macs);
+    } else {
+        ISSUE_ADD(w4_main_gemm_issues, 1);
+        ISSUE_ADD(w4_main_macs_padded, macs);
+    }
+}
+#endif
 
 /* INDEX_CONFIG rs1 = {jTiles[63:32], bBase[31:0]}, rs2 = {activeRows[63:32], sourceKRows[31:0]}. */
 #define INDEX_HIGH_SHIFT 32
@@ -157,6 +230,16 @@ static uint64_t matrix_extent(uint64_t rows, uint64_t cols, uint64_t ld, uint64_
     return ((rows - 1) * ld + cols) * elem_size;
 }
 
+#if defined(POTAL_W4A4)
+/* A/B strides are even logical element counts, unlike byte-named pools. */
+static uint64_t packed_extent(uint64_t rows, uint64_t cols, uint64_t ld) {
+    const uint64_t row_bytes = cols / 2 + cols % 2;
+    if (!rows || !cols || ld < cols || (ld & 1) ||
+        rows - 1 > (UINT64_MAX - row_bytes) / (ld / 2)) return 0;
+    return (rows - 1) * (ld / 2) + row_bytes;
+}
+
+#endif
 static int ranges_overlap(uintptr_t a, uint64_t a_len, uintptr_t b, uint64_t b_len) {
     return (uint64_t)a < (uint64_t)b + b_len && (uint64_t)b < (uint64_t)a + a_len;
 }
@@ -189,11 +272,22 @@ potal_status potal_gemm_ws_check(const potal_gemm_ws *g) {
         return POTAL_ERR_INVALID_ARGUMENT;
     }
 
+#if defined(POTAL_W4A4)
+    const uint64_t a_bytes = packed_extent(g->m, g->k, g->lda);
+    const uint64_t b_bytes = packed_extent(g->k, g->n, g->ldb);
+#else
     const uint64_t a_bytes = matrix_extent(g->m, g->k, g->lda, sizeof(int8_t));
     const uint64_t b_bytes = matrix_extent(g->k, g->n, g->ldb, sizeof(int8_t));
+#endif
     const uint64_t c_bytes = matrix_extent(g->m, g->n, g->ldc, sizeof(int32_t));
     if (!pointer_ok(g->a, a_bytes) || !pointer_ok(g->b, b_bytes) || !pointer_ok(g->c, c_bytes) ||
+#if defined(POTAL_W4A4)
+        (uintptr_t)g->c % (POTAL_HW_DIM * sizeof(int32_t)) != 0 ||
+#endif
         /* CONFIG_ST carries the C row stride in bytes in rs2[31:0]. */
+#if defined(POTAL_W4A4)
+        g->lda / 2 > UINT32_MAX || g->ldb / 2 > UINT32_MAX ||
+#endif
         g->ldc > UINT32_MAX / sizeof(int32_t) ||
         ranges_overlap((uintptr_t)g->c, c_bytes, (uintptr_t)g->a, a_bytes) ||
         ranges_overlap((uintptr_t)g->c, c_bytes, (uintptr_t)g->b, b_bytes)) {
@@ -256,8 +350,13 @@ static uint64_t config_ld_rs1(uint64_t state_id) {
  */
 static void encode_program(const potal_loop_ws *l, potal_gemm_ws_program *p) {
     /* 1. Gemmini execution config: mvin strides in bytes, WS, INT32 mvout. */
+#if defined(POTAL_W4A4)
+    p->config_ld_a = cmd(config_ld_rs1(0), l->lda / 2);
+    p->config_ld_b = cmd(config_ld_rs1(1), l->ldb / 2);
+#else
     p->config_ld_a = cmd(config_ld_rs1(0), l->lda * sizeof(int8_t));
     p->config_ld_b = cmd(config_ld_rs1(1), l->ldb * sizeof(int8_t));
+#endif
     p->config_ex   = cmd(((uint64_t)1 << CONFIG_EX_A_STRIDE_SHIFT) | CONFIG_EX_WS | CONFIG_EX,
                          (uint64_t)1 << CONFIG_EX_C_STRIDE_SHIFT);
     p->config_st   = cmd(CONFIG_ST, l->ldc * sizeof(int32_t));
@@ -335,13 +434,23 @@ potal_status potal_loop_ws_check(const potal_loop_ws *l) {
     const uint64_t k = (uint64_t)l->k_tiles * dim - l->pad_k;
     if (l->lda < k || l->ldb < n || (l->c != NULL && l->ldc < n) ||
         /* CONFIG_ST carries the C row stride in bytes in rs2[31:0]. */
+#if defined(POTAL_W4A4)
+        l->lda / 2 > UINT32_MAX || l->ldb / 2 > UINT32_MAX ||
+#endif
         l->ldc > UINT32_MAX / sizeof(int32_t)) {
         return POTAL_ERR_INVALID_ARGUMENT;
     }
+#if defined(POTAL_W4A4)
+    const uint64_t a_bytes = packed_extent(m, k, l->lda);
+    const uint64_t b_bytes = packed_extent(k, n, l->ldb);
+    if (!tile_pointer_ok(l->a, a_bytes, dim / 2) ||
+        !tile_pointer_ok(l->b, b_bytes, dim / 2)) {
+#else
     const uint64_t a_bytes = matrix_extent(m, k, l->lda, sizeof(int8_t));
     const uint64_t b_bytes = matrix_extent(k, n, l->ldb, sizeof(int8_t));
     if (!tile_pointer_ok(l->a, a_bytes, dim * sizeof(int8_t)) ||
         !tile_pointer_ok(l->b, b_bytes, dim * sizeof(int8_t))) {
+#endif
         return POTAL_ERR_INVALID_ARGUMENT;
     }
     if (l->c != NULL) {
@@ -472,11 +581,20 @@ potal_status potal_paired_loop_ws_check(const potal_paired_loop_ws *pl) {
     const uint64_t m = (uint64_t)l->i_tiles * dim - l->pad_i;
     const uint64_t n = (uint64_t)l->j_tiles * dim - l->pad_j;
     const uint64_t k = (uint64_t)l->k_tiles * dim - l->pad_k;
+#if defined(POTAL_W4A4)
+    if (l->lda < k || l->lda / 2 > UINT32_MAX || l->ldb / 2 > UINT32_MAX) {
+#else
     if (l->lda < k) {
+#endif
         return POTAL_ERR_INVALID_ARGUMENT;
     }
+#if defined(POTAL_W4A4)
+    const uint64_t a_bytes = packed_extent(m, k, l->lda);
+    if (!tile_pointer_ok(l->a, a_bytes, dim / 2)) {
+#else
     const uint64_t a_bytes = matrix_extent(m, k, l->lda, sizeof(int8_t));
     if (!tile_pointer_ok(l->a, a_bytes, dim * sizeof(int8_t))) {
+#endif
         return POTAL_ERR_INVALID_ARGUMENT;
     }
     /* The path decides B: the original panel from DRAM (Main) or the resident one (Residual). */
@@ -484,8 +602,13 @@ potal_status potal_paired_loop_ws_check(const potal_paired_loop_ws *pl) {
         if (pl->resident_b != 0 || pl->indexed != 0 || pl->a_offset_tiles != 0 || l->ldb < n) {
             return POTAL_ERR_INVALID_ARGUMENT;
         }
+#if defined(POTAL_W4A4)
+        const uint64_t b_bytes = packed_extent(k, n, l->ldb);
+        if (!tile_pointer_ok(l->b, b_bytes, dim / 2) ||
+#else
         const uint64_t b_bytes = matrix_extent(k, n, l->ldb, sizeof(int8_t));
         if (!tile_pointer_ok(l->b, b_bytes, dim * sizeof(int8_t)) ||
+#endif
             ranges_overlap((uintptr_t)l->a, a_bytes, (uintptr_t)l->b, b_bytes)) {
             return POTAL_ERR_INVALID_ARGUMENT;
         }
@@ -815,6 +938,15 @@ potal_status potal_resident_ws_readback_encode(const potal_resident_ws_readback 
     return POTAL_OK;
 }
 
+#if defined(POTAL_W4A4)
+/* LOOP_WS admission: only these statuses prove the RTL rejected the loop (no DMA or compute).
+ * Any other failure leaves acceptance unknown, so the loop must stay owned until a drain. */
+static int loop_ws_rejected(potal_status status) {
+    return status == POTAL_HW_INVALID_ADDRESS || status == POTAL_HW_INVALID_ENCODING ||
+           status == POTAL_HW_BAD_COMMAND;
+}
+
+#endif
 #if defined(__riscv)
 
 /* Set by a GEMM issue, cleared by a successful POTAL_FENCE. */
@@ -822,6 +954,21 @@ static int gemm_in_flight;
 
 static potal_status hw_status(uint64_t rd) {
     return rd <= POTAL_HW_BAD_COMMAND ? (potal_status)rd : POTAL_ERR_BAD_RESPONSE;
+#if defined(POTAL_W4A4)
+}
+
+/* Single issuer, fixed image for this process. A failed identity never falls
+ * back to W8. This query is independent of the software streaming option. */
+static potal_status w4_identity(void) {
+    static int checked;
+    static potal_status status;
+    if (!checked) {
+        status = potal_rocc_counter(POTAL_STREAM_TAG, 0) == POTAL_STREAM_CAPABILITY
+            ? POTAL_OK : POTAL_ERR_UNSUPPORTED;
+        checked = 1;
+    }
+    return status;
+#endif
 }
 
 potal_status potal_scale_write(uint32_t slot, uint32_t generation, uint32_t column,
@@ -861,6 +1008,10 @@ potal_status potal_tlb_flush(void) {
     if (gemm_in_flight || paired_owner) {
         return POTAL_ERR_BUSY;
     }
+#if defined(POTAL_W4A4)
+    const potal_status identity = w4_identity();
+    if (identity != POTAL_OK) return identity;
+#endif
     potal_rocc_flush(0, 0);
     return POTAL_OK;
 }
@@ -871,6 +1022,10 @@ static potal_status issue_program(const potal_gemm_ws_program *program) {
     if (gemm_in_flight || paired_owner) {
         return POTAL_ERR_BUSY;
     }
+#if defined(POTAL_W4A4)
+    const potal_status identity = w4_identity();
+    if (identity != POTAL_OK) return identity;
+#endif
     /* Make prior CPU stores to A/B visible before the DMA reads them. */
     potal_cpu_fence_rw();
     potal_rocc_config(p.config_ld_a.rs1, p.config_ld_a.rs2);
@@ -882,7 +1037,16 @@ static potal_status issue_program(const potal_gemm_ws_program *program) {
     potal_rocc_loop_ws_addrs_dc(p.addrs_dc.rs1, p.addrs_dc.rs2);
     potal_rocc_loop_ws_strides_ab(p.strides_ab.rs1, p.strides_ab.rs2);
     potal_rocc_loop_ws_strides_dc(p.strides_dc.rs1, p.strides_dc.rs2);
+#if defined(POTAL_W4A4)
+    const potal_status status = hw_status(potal_rocc_loop_ws(p.loop_ws.rs1, p.loop_ws.rs2));
+    if (status != POTAL_OK) {
+        if (!loop_ws_rejected(status)) gemm_in_flight = 1; /* acceptance unknown: Fence first */
+        return status;
+    }
+    count_issue(&p);
+#else
     potal_rocc_loop_ws(p.loop_ws.rs1, p.loop_ws.rs2);
+#endif
     gemm_in_flight = 1;
     return POTAL_OK;
 }
@@ -1176,9 +1340,13 @@ static potal_status paired_raw_untraced(potal_paired_session *s, uint32_t funct,
         case POTAL_FUNCT_LOOP_WS_CONFIG_ADDRS_DC:   potal_rocc_loop_ws_addrs_dc(rs1, rs2); return POTAL_OK;
         case POTAL_FUNCT_LOOP_WS_CONFIG_STRIDES_AB: potal_rocc_loop_ws_strides_ab(rs1, rs2); return POTAL_OK;
         case POTAL_FUNCT_LOOP_WS_CONFIG_STRIDES_DC: potal_rocc_loop_ws_strides_dc(rs1, rs2); return POTAL_OK;
+#if defined(POTAL_W4A4)
+        case POTAL_FUNCT_LOOP_WS:                   return hw_status(potal_rocc_loop_ws(rs1, rs2));
+#else
         case POTAL_FUNCT_LOOP_WS:
             if (xd) return hw_status(potal_rocc_resident_loop_ws(rs1, rs2));
             potal_rocc_loop_ws(rs1, rs2); return POTAL_OK;
+#endif
         case POTAL_FUNCT_RESIDENT_VIEW:             return hw_status(potal_rocc_resident_view(rs1, rs2));
         case POTAL_FUNCT_LDB_ONLY:                  return hw_status(potal_rocc_ldb_only(rs1, rs2));
         case POTAL_FUNCT_STREAM:                    return hw_status(potal_rocc_stream(rs1, rs2));
@@ -1240,12 +1408,19 @@ static potal_status paired_raw(
     uint64_t rs2,
     int xd
 ) {
+    POTAL_ISSUER_RAW_BEGIN(funct);
+    potal_status status;
 #if defined(__riscv) || defined(POTAL_TEST_RAW_TRACE)
     if (s->trace_enabled) {
-        return paired_raw_traced(s, funct, rs1, rs2, xd);
+        status = paired_raw_traced(s, funct, rs1, rs2, xd);
+    } else {
+        status = paired_raw_untraced(s, funct, rs1, rs2, xd);
     }
+#else
+    status = paired_raw_untraced(s, funct, rs1, rs2, xd);
 #endif
-    return paired_raw_untraced(s, funct, rs1, rs2, xd);
+    POTAL_ISSUER_RAW_END(funct, status);
+    return status;
 }
 
 #define PAIRED_RAW(session, funct, rs1, rs2, xd, stage)                                  \
@@ -1295,6 +1470,12 @@ potal_status potal_paired_session_open(const potal_paired_sink *sink, potal_pair
 #if defined(__riscv)
     if (gemm_in_flight) {
         return POTAL_ERR_BUSY; /* regular work outstanding: potal_fence() first */
+#if defined(POTAL_W4A4)
+    }
+    if (sink == NULL) {
+        const potal_status identity = w4_identity();
+        if (identity != POTAL_OK) return identity;
+#endif
     }
 #endif
     potal_paired_session *s = calloc(1, sizeof(*s));
@@ -1543,6 +1724,7 @@ static potal_status paired_index_write_core(potal_paired_session *s, const potal
 
 potal_status potal_paired_scale_write(potal_paired_session *s, uint32_t slot, uint32_t generation,
                                       uint32_t column, uint32_t carrier) {
+    POTAL_ISSUER_SCOPE(POTAL_ISSUER_SCALE_WRITE);
     if (s && s->resident) return POTAL_ERR_BUSY;
     if (s && s->h2) {
         const potal_status ready = paired_ready(s);
@@ -1554,6 +1736,7 @@ potal_status potal_paired_scale_write(potal_paired_session *s, uint32_t slot, ui
 
 potal_status potal_paired_scale_release(potal_paired_session *s, uint32_t slot, uint32_t generation,
                                         uint32_t column) {
+    POTAL_ISSUER_SCOPE(POTAL_ISSUER_SCALE_RELEASE);
     if (s && s->resident) return resident_ws_release(s, slot, generation, column);
     return paired_scale_release_core(s, slot, generation, column);
 }
@@ -1579,21 +1762,27 @@ static uint64_t scale_column_mask(uint32_t columns) {
 }
 
 static inline potal_status scale_column_issue(potal_paired_session *s, uint32_t funct, uint64_t rs1, uint64_t rs2) {
+    POTAL_ISSUER_RAW_BEGIN(funct);
     s->commands++;
+    potal_status status;
     if (s->sink.cmd != NULL) {
         const potal_paired_cmd_record rec = { funct, 1u, rs1, rs2 };
-        return s->sink.cmd(s->sink.ctx, &rec);
-    }
+        status = s->sink.cmd(s->sink.ctx, &rec);
+    } else {
 #if defined(__riscv)
-    return hw_status(funct == POTAL_FUNCT_SCALE_WRITE ? potal_rocc_scale_write(rs1, rs2)
-                                                      : potal_rocc_scale_release(rs1, rs2));
+        status = hw_status(funct == POTAL_FUNCT_SCALE_WRITE ? potal_rocc_scale_write(rs1, rs2)
+                                                          : potal_rocc_scale_release(rs1, rs2));
 #else
-    return POTAL_ERR_NO_HARDWARE;
+        status = POTAL_ERR_NO_HARDWARE;
 #endif
+    }
+    POTAL_ISSUER_RAW_END(funct, status);
+    return status;
 }
 
 potal_status potal_paired_scale_write_columns(potal_paired_session *s, const potal_paired_scale_columns *w,
                                               const uint32_t *const *block_carriers, uint64_t *columns_done) {
+    POTAL_ISSUER_SCOPE(POTAL_ISSUER_SCALE_WINDOW);
     if (w == NULL || block_carriers == NULL || columns_done == NULL) {
         return POTAL_ERR_INVALID_ARGUMENT;
     }
@@ -1658,6 +1847,7 @@ potal_status potal_paired_scale_write_columns(potal_paired_session *s, const pot
 
 potal_status potal_paired_scale_release_columns(potal_paired_session *s, const potal_paired_scale_columns *w,
                                                 uint32_t first_column, uint64_t *columns_done) {
+    POTAL_ISSUER_SCOPE(POTAL_ISSUER_RELEASE_WINDOW);
     if (w == NULL || columns_done == NULL) {
         return POTAL_ERR_INVALID_ARGUMENT;
     }
@@ -1746,11 +1936,13 @@ static potal_status paired_index_admit(potal_paired_session *s, const potal_inde
 }
 
 potal_status potal_paired_index_config(potal_paired_session *s, const potal_index_config *cfg) {
+    POTAL_ISSUER_SCOPE(POTAL_ISSUER_INDEX_CONFIG);
     const potal_status status = paired_index_admit(s, cfg);
     return status == POTAL_OK ? paired_index_config_core(s, cfg) : status;
 }
 
 potal_status potal_paired_index_write(potal_paired_session *s, const potal_index_write *w) {
+    POTAL_ISSUER_SCOPE(POTAL_ISSUER_INDEX_WRITE);
     if (s && s->resident) return POTAL_ERR_BUSY;
     if (s && s->h2) {
         const potal_status ready = paired_ready(s);
@@ -1758,6 +1950,44 @@ potal_status potal_paired_index_write(potal_paired_session *s, const potal_index
         if (s->h2->status.pending_b || s->h2->status.control_pending) return POTAL_ERR_BUSY;
     }
     return paired_index_write_core(s, w);
+}
+
+potal_status potal_paired_index_window_issue(potal_paired_session *s, const potal_index_config *cfg,
+    const uint32_t *resident_k, size_t count, uint64_t *written) {
+    POTAL_ISSUER_SCOPE(POTAL_ISSUER_INDEX_WINDOW);
+    if (written == NULL) return POTAL_ERR_INVALID_ARGUMENT;
+    *written = 0;
+    if (cfg == NULL || resident_k == NULL || count != cfg->active_rows)
+        return POTAL_ERR_INVALID_ARGUMENT;
+    potal_status status = potal_paired_index_config(s, cfg);
+    if (status != POTAL_OK) return status;
+    if (s->resident || s->h2 || s->stream || s->observation_active || s->trace_enabled) {
+        for (size_t i = 0; i < count; ++i) {
+            const potal_index_write entry = { (uint32_t)i, resident_k[i] };
+            status = potal_paired_index_write(s, &entry);
+            if (status != POTAL_OK) return status;
+            ++*written;
+        }
+        return POTAL_OK;
+    }
+    /*
+     * CONFIG already checked the immutable header, ownership, transport and
+     * transaction. Ordinary sessions have no managed callback admission state.
+     * Keep per-entry range checks and progress publication in scalar order;
+     * a refused entry or raw failure leaves exactly the successful prefix.
+     */
+    const uint32_t source_k_rows = s->index_cfg.source_k_rows;
+    for (uint32_t slot = 0; slot < count; ++slot) {
+        if (resident_k[slot] >= source_k_rows) return POTAL_ERR_INVALID_ARGUMENT;
+        PAIRED_RAW(s, POTAL_FUNCT_INDEX_WRITE, slot, resident_k[slot], 1, "index_write");
+        ++s->index_written;
+        ++*written;
+    }
+    paired_pair_state *pr = &s->pair[s->index_pair];
+    pr->index_valid = 1;
+    pr->index = s->index_cfg;
+    s->index_open = 0;
+    return POTAL_OK;
 }
 
 /* Global, like paired_owner: calls are serialized by the sole process issuer. */
@@ -1914,7 +2144,7 @@ potal_status potal_index_queue_install(potal_paired_session *s, const potal_inde
 static potal_status paired_issue_program_view(potal_paired_session *s, const potal_gemm_ws_program *p,
     const potal_rocc_cmd *view, const char *stage) {
 #if defined(__riscv)
-    potal_cpu_fence_rw(); /* prior CPU stores to A/B visible before the DMA reads them */
+    issuer_cpu_fence(0); /* prior CPU stores to A/B visible before the DMA reads them */
 #endif
     PAIRED_RAW(s, POTAL_FUNCT_CONFIG, p->config_ld_a.rs1, p->config_ld_a.rs2, 0, stage);
     PAIRED_RAW(s, POTAL_FUNCT_CONFIG, p->config_ld_b.rs1, p->config_ld_b.rs2, 0, stage);
@@ -1926,7 +2156,12 @@ static potal_status paired_issue_program_view(potal_paired_session *s, const pot
     PAIRED_RAW(s, POTAL_FUNCT_LOOP_WS_CONFIG_STRIDES_AB, p->strides_ab.rs1, p->strides_ab.rs2, 0, stage);
     PAIRED_RAW(s, POTAL_FUNCT_LOOP_WS_CONFIG_STRIDES_DC, p->strides_dc.rs1, p->strides_dc.rs2, 0, stage);
     if (view) PAIRED_RAW(s, POTAL_FUNCT_RESIDENT_VIEW, view->rs1, view->rs2, 1, stage);
+#if defined(POTAL_W4A4)
+    PAIRED_RAW(s, POTAL_FUNCT_LOOP_WS, p->loop_ws.rs1, p->loop_ws.rs2, 1, stage);
+    count_issue(p);
+#else
     PAIRED_RAW(s, POTAL_FUNCT_LOOP_WS, p->loop_ws.rs1, p->loop_ws.rs2, view != NULL, stage);
+#endif
     return POTAL_OK;
 }
 
@@ -1936,6 +2171,7 @@ static potal_status paired_issue_program(potal_paired_session *s, const potal_ge
 }
 
 potal_status potal_paired_loop_ws_issue(potal_paired_session *s, const potal_paired_loop_ws *pl) {
+    POTAL_ISSUER_SCOPE(POTAL_ISSUER_LOOP);
     if (s && (s->resident || s->h2 || s->stream)) return POTAL_ERR_BUSY;
     const potal_status ready = paired_ready(s);
     if (ready != POTAL_OK) {
@@ -1972,6 +2208,12 @@ potal_status potal_paired_loop_ws_issue(potal_paired_session *s, const potal_pai
     }
     const potal_status issued = paired_issue_program(s, &p, pl->path == POTAL_PAIRED_MAIN ? "main_loop_ws" : "residual_loop_ws");
     if (issued != POTAL_OK) {
+#if defined(POTAL_W4A4)
+        if (!loop_ws_rejected(issued)) { /* acceptance unknown: keep it counted until a drain */
+            pr->outstanding++;
+            s->outstanding_loops++;
+        }
+#endif
         return issued;
     }
     if (pl->path == POTAL_PAIRED_MAIN) {
@@ -1988,6 +2230,7 @@ potal_status potal_paired_loop_ws_issue(potal_paired_session *s, const potal_pai
 }
 
 potal_status potal_paired_acc_readback_issue(potal_paired_session *s, const potal_acc_readback *r) {
+    POTAL_ISSUER_SCOPE(POTAL_ISSUER_READBACK);
     if (s && s->resident) return POTAL_ERR_BUSY;
     const potal_status ready = paired_ready(s);
     if (ready != POTAL_OK) {
@@ -2064,7 +2307,7 @@ potal_status potal_paired_acc_bias_issue(potal_paired_session *s, const potal_ac
         return POTAL_ERR_NO_HARDWARE;
     }
 #if defined(__riscv)
-    potal_cpu_fence_rw();
+    issuer_cpu_fence(0);
 #endif
     PAIRED_RAW(s, POTAL_FUNCT_CONFIG, config_ld.rs1, config_ld.rs2, 0, "acc_bias");
     for (uint32_t i = 0; i < count; ++i) {
@@ -2093,7 +2336,7 @@ potal_status potal_paired_session_cleanup(potal_paired_session *s) {
     if (s->outstanding_loops != 0 || s->outstanding_readbacks != 0 || s->outstanding_acc_updates != 0) {
         const potal_status status = paired_raw(s, POTAL_FUNCT_FENCE, 0, 0, 1);
 #if defined(__riscv)
-        potal_cpu_fence_rw();
+        issuer_cpu_fence(1);
 #endif
         if (status != POTAL_OK) {
             return paired_fail(s, status, "fence");
@@ -2121,6 +2364,7 @@ potal_status potal_paired_session_cleanup(potal_paired_session *s) {
 }
 
 potal_status potal_paired_fence(potal_paired_session *s) {
+    POTAL_ISSUER_SCOPE(POTAL_ISSUER_DRAIN);
     if (s == NULL) {
         return POTAL_ERR_INVALID_ARGUMENT;
     }
@@ -2135,7 +2379,7 @@ potal_status potal_paired_fence(potal_paired_session *s) {
     }
     const potal_status status = paired_raw(s, POTAL_FUNCT_FENCE, 0, 0, 1);
 #if defined(__riscv)
-    potal_cpu_fence_rw(); /* later CPU reads of readback buffers after the drained DMA stores */
+    issuer_cpu_fence(1); /* later CPU reads of readback buffers after the drained DMA stores */
 #endif
     if (status != POTAL_OK) {
         return paired_fail(s, status, "fence"); /* outstanding work stays outstanding */
@@ -2179,7 +2423,7 @@ static int h2_pending(const potal_paired_session *s) {
 static void h2_completed(potal_paired_session *s) {
     h2_state *h = s->h2;
 #if defined(__riscv)
-    potal_cpu_fence_rw();
+    issuer_cpu_fence(1);
 #endif
     /* Keep every CPU visibility fence, even when only host stores repeat.
      * Failure/cleanup cannot reuse a healthy publication certificate. */
@@ -2219,8 +2463,14 @@ potal_status potal_paired_h2_begin(potal_paired_session *s, const potal_h2_weigh
     if (POTAL_HW_DIM != 32 || POTAL_HW_BANK_NUM != 4) return POTAL_ERR_UNSUPPORTED;
     if (!w || !w->base || !w->k || !w->n || w->ldb < w->n || !w->bytes)
         return POTAL_ERR_INVALID_ARGUMENT;
+#if defined(POTAL_W4A4)
+    const uint64_t extent = packed_extent(w->k, w->n, w->ldb);
+    if (!tile_pointer_ok(w->base, extent, POTAL_HW_MAX_BYTES) || extent > w->bytes ||
+        w->ldb / 2 > UINT32_MAX ||
+#else
     const uint64_t extent = matrix_extent(w->k, w->n, w->ldb, sizeof(int8_t));
     if (!tile_pointer_ok(w->base, extent, POTAL_HW_DIM) || extent > w->bytes ||
+#endif
         w->bytes > UINTPTR_MAX - (uintptr_t)w->base)
         return POTAL_ERR_INVALID_ARGUMENT;
     if (s->outstanding_loops || s->outstanding_readbacks || s->outstanding_acc_updates ||
@@ -2241,7 +2491,7 @@ potal_status potal_paired_h2_begin(potal_paired_session *s, const potal_h2_weigh
     /* Publish the entire immutable borrowed B allocation while idle.
      * Rocket stalls a CPU fence on RoCC busy; repeating it at prefetch
      * would serialize the load behind the current Execute work. */
-    potal_cpu_fence_rw();
+    issuer_cpu_fence(0);
 #endif
     h->owner = ++h2_owner_sequence;
     h->status.active = 1;
@@ -2274,12 +2524,21 @@ static potal_status h2_panel_check(const potal_h2_weight *weight, const potal_h2
         (uint64_t)d->main_i_tiles * d->j_tiles * POTAL_HW_DIM > POTAL_HW_ACC_ROWS / 2)
         return POTAL_ERR_CAPACITY;
     /* The full original extent was checked at begin: these products cannot wrap. */
+#if defined(POTAL_W4A4)
+    const uint64_t offset = d->k_begin * (weight->ldb / 2) + d->j_begin / 2;
+    const uint64_t extent = packed_extent(rows, cols, weight->ldb);
+#else
     const uint64_t offset = d->k_begin * weight->ldb + d->j_begin;
     const uint64_t extent = matrix_extent(rows, cols, weight->ldb, sizeof(int8_t));
+#endif
     if (offset >= weight->bytes || !extent || extent > weight->bytes - offset)
         return POTAL_ERR_INVALID_ARGUMENT;
     const uintptr_t address = (uintptr_t)weight->base + (uintptr_t)offset;
+#if defined(POTAL_W4A4)
+    if (!tile_pointer_ok((const void *)address, extent, POTAL_HW_DIM / 2))
+#else
     if (!tile_pointer_ok((const void *)address, extent, POTAL_HW_DIM))
+#endif
         return POTAL_ERR_INVALID_ARGUMENT;
     const uint64_t base = pair_weight_begin(d->pair) + POTAL_HW_BANK_ROWS -
         rows * d->j_tiles;
@@ -2417,10 +2676,19 @@ potal_status potal_paired_stream_loop_issue(potal_paired_session *s, potal_h2_re
         l->j_tiles != d->j_tiles || l->pad_j != d->pad_j)
         return POTAL_ERR_INVALID_ARGUMENT;
     const potal_stream_source *a = ordinal ? &h->config.residual : &h->config.main;
+#if defined(POTAL_W4A4)
+    const uint64_t extent = packed_extent((uint64_t)l->i_tiles * POTAL_HW_DIM - l->pad_i,
+        (uint64_t)l->k_tiles * POTAL_HW_DIM - l->pad_k, l->lda);
+#else
     const uint64_t extent = matrix_extent((uint64_t)l->i_tiles * POTAL_HW_DIM - l->pad_i,
         (uint64_t)l->k_tiles * POTAL_HW_DIM - l->pad_k, l->lda, 1);
+#endif
     const uintptr_t address = (uintptr_t)l->a, base = (uintptr_t)a->base;
+#if defined(POTAL_W4A4)
+    if (l->lda / 2 != a->stride || address < base || address - base >= a->bytes ||
+#else
     if (l->lda != a->stride || address < base || address - base >= a->bytes ||
+#endif
         extent > a->bytes - (address - base)) return POTAL_ERR_INVALID_ARGUMENT;
     if (s->outstanding_readbacks || s->outstanding_acc_updates || s->index_open)
         return POTAL_ERR_BUSY;
@@ -2481,6 +2749,9 @@ potal_status potal_paired_stream_loop_issue(potal_paired_session *s, potal_h2_re
         POTAL_FUNCT_LOOP_WS_CONFIG_STRIDES_DC, POTAL_FUNCT_LOOP_WS};
     for (uint32_t i = 0; i < 6; ++i)
         PAIRED_RAW(s, functs[i], words[i].rs1, words[i].rs2, i == 5, "stream_loop");
+#if defined(POTAL_W4A4)
+    count_issue(&program);
+#endif
     h->control_pending = 0;
     p->status.submitted++;
     p->status.sealed = p->status.submitted == d->readers;
@@ -2533,12 +2804,20 @@ static potal_status h2_issue_prefetch(potal_paired_session *s, h2_panel_state *p
     h->status.pending_b = 1;
     p->status.loading = 1;
     /* B was published at begin and cannot be modified until safe close. */
+#if defined(POTAL_W4A4)
+    PAIRED_RAW(s, POTAL_FUNCT_CONFIG, config_ld_rs1(0), h->weight.ldb / 2, 0, "h2_prefetch");
+#else
     PAIRED_RAW(s, POTAL_FUNCT_CONFIG, config_ld_rs1(0), h->weight.ldb, 0, "h2_prefetch");
+#endif
     for (uint32_t k = 0; k < d->k_tiles; ++k) {
         for (uint32_t j = 0; j < d->j_tiles; ++j) {
             const uint64_t cols = POTAL_HW_DIM - (j + 1 == d->j_tiles ? d->pad_j : 0);
             const uint64_t address = (uint64_t)(uintptr_t)p->source +
+#if defined(POTAL_W4A4)
+                ((uint64_t)k * POTAL_HW_DIM * h->weight.ldb + (uint64_t)j * POTAL_HW_DIM) / 2;
+#else
                 (uint64_t)k * POTAL_HW_DIM * h->weight.ldb + (uint64_t)j * POTAL_HW_DIM;
+#endif
             const uint64_t row = p->b_sp_base + ((uint64_t)k * d->j_tiles + j) * POTAL_HW_DIM;
             h->status.attempted_b_mvins++;
             PAIRED_RAW(s, POTAL_FUNCT_MVIN, address,
@@ -2865,8 +3144,13 @@ potal_status potal_paired_stream_begin(potal_paired_session *s, const potal_stre
         c->weight.ldb < c->weight.n || (s->sink.cmd && !c->counter))
         return POTAL_ERR_INVALID_ARGUMENT;
     const potal_h2_weight *w = &c->weight;
+#if defined(POTAL_W4A4)
+    const uint64_t extent = packed_extent(w->k, w->n, w->ldb);
+    if (!tile_pointer_ok(w->base, extent, POTAL_HW_MAX_BYTES) || extent > w->bytes ||
+#else
     const uint64_t extent = matrix_extent(w->k, w->n, w->ldb, 1);
     if (!tile_pointer_ok(w->base, extent, POTAL_HW_DIM) || extent > w->bytes ||
+#endif
         w->bytes > UINTPTR_MAX - (uintptr_t)w->base) return POTAL_ERR_INVALID_ARGUMENT;
     const potal_stream_source *sources[] = {&c->main, &c->residual};
     for (uint32_t i = 0; i < 2; ++i) {
@@ -2878,7 +3162,11 @@ potal_status potal_paired_stream_begin(potal_paired_session *s, const potal_stre
             ranges_overlap((uintptr_t)a->base, a->bytes, (uintptr_t)w->base, w->bytes))
             return POTAL_ERR_INVALID_ARGUMENT;
     }
+#if defined(POTAL_W4A4)
+    if (w->ldb / 2 > UINT32_MAX) return POTAL_ERR_INVALID_ARGUMENT;
+#else
     if (w->ldb > UINT32_MAX) return POTAL_ERR_INVALID_ARGUMENT;
+#endif
     if (s->outstanding_loops || s->outstanding_readbacks || s->outstanding_acc_updates ||
         s->index_open || h2_live_scales(s)) return POTAL_ERR_BUSY;
     for (uint32_t pair = 0; pair < POTAL_PAIRS; ++pair)
@@ -2909,7 +3197,7 @@ potal_status potal_paired_stream_begin(potal_paired_session *s, const potal_stre
         return POTAL_ERR_UNSUPPORTED;
     }
 #if defined(__riscv)
-    potal_cpu_fence_rw(); /* publish ALL immutable input allocations, exactly once */
+    issuer_cpu_fence(0); /* publish ALL immutable input allocations, exactly once */
 #endif
     h->control_pending = 1;
     PAIRED_RAW(s, POTAL_FUNCT_STREAM, c->early_b_only ? 6 : c->continuous ? 2 : 1, 0, 1, "stream_begin");
@@ -2917,9 +3205,17 @@ potal_status potal_paired_stream_begin(potal_paired_session *s, const potal_stre
         ((uint64_t)1 << CONFIG_EX_A_STRIDE_SHIFT) | CONFIG_EX_WS | CONFIG_EX,
         (uint64_t)1 << CONFIG_EX_C_STRIDE_SHIFT, 0, "stream_ex");
     PAIRED_RAW(s, POTAL_FUNCT_CONFIG, config_ld_rs1(0), c->main.stride, 0, "stream_main_ld");
+#if defined(POTAL_W4A4)
+    PAIRED_RAW(s, POTAL_FUNCT_CONFIG, config_ld_rs1(1), w->ldb / 2, 0, "stream_weight_ld");
+#else
     PAIRED_RAW(s, POTAL_FUNCT_CONFIG, config_ld_rs1(1), w->ldb, 0, "stream_weight_ld");
+#endif
     PAIRED_RAW(s, POTAL_FUNCT_CONFIG, config_ld_rs1(2),
+#if defined(POTAL_W4A4)
+        c->residual.stride ? c->residual.stride : POTAL_HW_DIM / 2, 0, "stream_residual_ld");
+#else
         c->residual.stride ? c->residual.stride : POTAL_HW_DIM, 0, "stream_residual_ld");
+#endif
     h->control_pending = 0;
     paired_owner = 2;
     return POTAL_OK;
@@ -3294,7 +3590,7 @@ static potal_status resident_ws_failed(potal_paired_session *s, potal_status sta
 static void resident_ws_completed(potal_paired_session *s) {
     resident_ws_state *r = s->resident;
 #if defined(__riscv)
-    potal_cpu_fence_rw();
+    issuer_cpu_fence(1);
 #endif
     int publish = !s->failed && r->issue_complete;
     if (r->kind == RESIDENT_WS_LOAD) {
@@ -3442,6 +3738,24 @@ potal_status potal_paired_resident_open(const potal_resident_ws_options *options
     r->in_call = 0;
     *out = s;
     return POTAL_OK;
+}
+
+/* Trusted transport binding only: the callback must not mutate private outputs
+ * or retain them beyond this session's checked lifetime. No commands are issued. */
+potal_status potal_paired_resident_bind_dma(potal_paired_session *s,
+    potal_resident_ws_dma_bind_fn bind, void *context) {
+    if (!s || !s->resident || !bind) return POTAL_ERR_INVALID_ARGUMENT;
+    resident_ws_state *r=s->resident;
+    if (r->in_call || r->status.pending || r->status.control_pending) return POTAL_ERR_BUSY;
+    if (s->failed) return s->error;
+    if (r->status.state!=POTAL_RESIDENT_WS_NEW && r->status.state!=POTAL_RESIDENT_WS_READY)
+        return POTAL_ERR_BUSY;
+    r->in_call=1;
+    potal_status status=POTAL_OK;
+    for (uint32_t i=0; i<6 && status==POTAL_OK; ++i)
+        status=bind(context,i,r->pool[i],POTAL_RESIDENT_WS_POOL_BYTES,i>=4);
+    r->in_call=0;
+    return status;
 }
 
 potal_status potal_paired_resident_prepare(potal_paired_session *s) {
@@ -3622,7 +3936,7 @@ potal_status potal_paired_resident_load_issue(potal_paired_session *s,
     r->issue_complete = 0;
     r->in_call = 1;
 #if defined(__riscv)
-    potal_cpu_fence_rw();
+    issuer_cpu_fence(0);
 #endif
     status = paired_raw(s, POTAL_FUNCT_CONFIG, config_ld_rs1(0), d.source_stride, 0);
     const uint32_t nk = resident_ws_tiles(d.k_rows), nj = resident_ws_tiles(d.j_columns);

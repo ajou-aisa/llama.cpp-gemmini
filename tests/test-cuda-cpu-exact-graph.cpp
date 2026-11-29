@@ -58,23 +58,23 @@ struct head_observer {
 static std::vector<uint8_t> weights(ggml_type type, size_t k, size_t n) {
     std::vector<uint8_t> bytes(ggml_row_size(type,k)*n);
     if (type == GGML_TYPE_MXINT4) {
-        std::vector<block_q4_hp1> blocks(k*n/32);
+        std::vector<block_mxint4> blocks(k*n/32);
         for (size_t i=0; i<blocks.size(); ++i) {
             blocks[i].m=int16_t(i%3);
             blocks[i].channel_scale=float(i/(k/32)+1)/97.0f;
 #if defined(GGML_GEMMINI_CUDA_CPU_EXACT)
-            if (ggml_hp1_scu_enabled()) blocks[i].channel_scale=std::ldexp(1.0f, int(i/(k/32)%5)-6);
+            if (ggml_mxint_scu_enabled()) blocks[i].channel_scale=std::ldexp(1.0f, int(i/(k/32)%5)-6);
 #endif
             for (size_t j=0; j<16; ++j) { blocks[i].qs[j]=uint8_t((i*53+j*19)&255); }
         }
         std::memcpy(bytes.data(),blocks.data(),bytes.size());
     } else if (type == GGML_TYPE_MXINT8) {
-        std::vector<block_q8_hp1> blocks(k*n/32);
+        std::vector<block_mxint8> blocks(k*n/32);
         for (size_t i=0; i<blocks.size(); ++i) {
             blocks[i].m=int16_t(i%3);
             blocks[i].channel_scale=float(i/(k/32)+1)/97.0f;
 #if defined(GGML_GEMMINI_CUDA_CPU_EXACT)
-            if (ggml_hp1_scu_enabled()) blocks[i].channel_scale=std::ldexp(1.0f, int(i/(k/32)%5)-6);
+            if (ggml_mxint_scu_enabled()) blocks[i].channel_scale=std::ldexp(1.0f, int(i/(k/32)%5)-6);
 #endif
             for (size_t j=0; j<32; ++j) { blocks[i].qs[j]=int8_t(int((i*53+j*19)%256)-128); }
         }
@@ -231,7 +231,7 @@ static void fixture(ggml_type type, size_t rows, bool negative=false, head_case 
     ggml_backend_free(cpu);
 }
 
-static void hp1_missing_gpu_proof(ggml_type type) {
+static void mxint_missing_gpu_proof(ggml_type type) {
     ggml_context * ctx=ggml_init({1<<16,nullptr,true});
     require(ctx != nullptr,"Negative proof context initialization failed");
     ggml_tensor * w=ggml_new_tensor_2d(ctx,type,32,4);
@@ -242,11 +242,11 @@ static void hp1_missing_gpu_proof(ggml_type type) {
     perplexity_cuda_cpu_exact_guard guard;
     require(setenv(gemmini_gpu::enable_env,"1",1)==0,"Environment update failed");
     guard.install(params);
-    require(params.cb_eval(dense,true,params.cb_eval_user_data) && !guard.failed,"Valid HP1 type rejected before execution");
+    require(params.cb_eval(dense,true,params.cb_eval_user_data) && !guard.failed,"Valid MXINT type rejected before execution");
     require(!params.cb_eval(dense,false,params.cb_eval_user_data) && guard.failed && !guard.finish(true,1),
-            "HP1 proof accepted missing GPU execution");
+            "MXINT proof accepted missing GPU execution");
     ggml_free(ctx);
-    std::printf("PASS HP1 proof callback rejects missing GPU execution\n");
+    std::printf("PASS MXINT proof callback rejects missing GPU execution\n");
 }
 
 static void attention_fixture(size_t k, size_t rows, size_t columns, int scenario) {
@@ -376,8 +376,8 @@ static void rtn_attention_fixture(size_t k, size_t rows, size_t columns, const c
 #endif
 
 #if defined(GGML_GEMMINI_CUDA_CPU_EXACT)
-static void hp1_weight_buffer_lifetime(ggml_type type) {
-    if (!TEST_CPU_EXACT_HP1) return;
+static void mxint_weight_buffer_lifetime(ggml_type type) {
+    if (!TEST_CPU_EXACT_MXINT) return;
     const size_t k=64,n=2049,rows=9;
     auto packed=weights(type,k,n);
     std::vector<uint8_t> storage(packed.size()+64);
@@ -393,8 +393,8 @@ static void hp1_weight_buffer_lifetime(ggml_type type) {
     for (int generation=0;generation<2;++generation) {
         if (generation) {
             // Same host address, new model weights, retained backend.
-            if (type==GGML_TYPE_MXINT4) static_cast<block_q4_hp1 *>(address)[0].qs[0]^=7;
-            else static_cast<block_q8_hp1 *>(address)[0].qs[0]^=7;
+            if (type==GGML_TYPE_MXINT4) static_cast<block_mxint4 *>(address)[0].qs[0]^=7;
+            else static_cast<block_mxint8 *>(address)[0].qs[0]^=7;
         } else std::memcpy(address,packed.data(),packed.size());
         auto * buffer=ggml::gemmini::gemmini_buffer_from_host_ptr(address,packed.size());
         ggml_backend_buffer_set_usage(buffer,GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -410,7 +410,7 @@ static void hp1_weight_buffer_lifetime(ggml_type type) {
         ggml_backend_buffer_free(buffer); w->buffer=nullptr;
     }
     ggml_backend_free(backend); ggml_free(ctx);
-    std::puts("PASS HP1 CUDA 2048-column tile/tail and WEIGHTS buffer free/address reuse with retained backend");
+    std::puts("PASS MXINT CUDA 2048-column tile/tail and WEIGHTS buffer free/address reuse with retained backend");
 }
 #endif
 
@@ -434,20 +434,20 @@ int main() {
 #endif
         std::vector<ggml_type> types;
         if (TEST_CPU_EXACT_FLOAT) { types={GGML_TYPE_Q4_0,GGML_TYPE_Q8_0}; }
-        else if (TEST_CPU_EXACT_HP1) { types={GGML_GEMMINI_ACTIVATION_BITS == 4 ? GGML_TYPE_MXINT4 : GGML_TYPE_MXINT8}; }
+        else if (TEST_CPU_EXACT_MXINT) { types={GGML_GEMMINI_ACTIVATION_BITS == 4 ? GGML_TYPE_MXINT4 : GGML_TYPE_MXINT8}; }
         else { types={GGML_GEMMINI_ACTIVATION_BITS == 4 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0}; }
         for (ggml_type type : types) { fixture(type,1); fixture(type,5); }
 #if defined(GGML_GEMMINI_CUDA_CPU_EXACT)
-        hp1_weight_buffer_lifetime(types.front());
+        mxint_weight_buffer_lifetime(types.front());
 #endif
-        if (!TEST_CPU_EXACT_HP1) {
+        if (!TEST_CPU_EXACT_MXINT) {
             fixture(TEST_CPU_EXACT_FLOAT ? (GGML_GEMMINI_ACTIVATION_BITS == 4 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0) : types.front(),1,true);
-        } else { hp1_missing_gpu_proof(types.front()); }
+        } else { mxint_missing_gpu_proof(types.front()); }
         const ggml_type body_type=TEST_CPU_EXACT_FLOAT ?
             (GGML_GEMMINI_ACTIVATION_BITS == 4 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0) : types.front();
         fixture(body_type,1,false,head_case::q6_output);
         fixture(body_type,5,false,head_case::q6_tied);
-        if (!TEST_CPU_EXACT_HP1) { fixture(body_type,1,true,head_case::q6_output); }
+        if (!TEST_CPU_EXACT_MXINT) { fixture(body_type,1,true,head_case::q6_output); }
         fixture(body_type,1,false,head_case::q6_optout);
         fixture(body_type,1,false,head_case::q6_wrong_weight);
         fixture(body_type,1,false,head_case::q6_wrong_result);

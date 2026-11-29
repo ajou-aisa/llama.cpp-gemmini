@@ -56,7 +56,7 @@ bool failure(const bench_case & c, size_t stripe, const char * stage) {
 }
 
 // Keep distributions separate, including their cached normal sample, exactly
-// as hp1_weight_tensor() and activations() in the smoke benchmark.
+// as mxint_weight_tensor() and activations() in the smoke benchmark.
 void fill_tensors(const bench_case & c, ggml_tensor * w, ggml_tensor * x) {
     std::mt19937 rng(20261023);
     std::normal_distribution<float> weight_normal(0.0f, 1.0f);
@@ -67,7 +67,7 @@ void fill_tensors(const bench_case & c, ggml_tensor * w, ggml_tensor * x) {
             f[n * c.k + k] = weight_normal(rng) * 0.02f * mag[(k / 32 + n) % 4];
         }
     }
-    ggml_quantize_chunk(GGML_TYPE_Q8_HP1, f.data(), w->data, 0, c.n, c.k, nullptr);
+    ggml_quantize_chunk(GGML_TYPE_MXINT8, f.data(), w->data, 0, c.n, c.k, nullptr);
     std::normal_distribution<float> act_normal(0.0f, 1.0f);
     auto * a = static_cast<float *>(x->data);
     for (size_t m = 0; m < c.m; ++m) {
@@ -344,19 +344,19 @@ bool run_case(const bench_case & c) {
     if (!ctx) {
         return failure(c, 0, "context");
     }
-    auto * w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_HP1, c.k, c.n);
+    auto * w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_MXINT8, c.k, c.n);
     auto * x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, c.k, c.m);
     fill_tensors(c, w, x);
     auto * y = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, c.n, c.m);
-    const hp1_shape shape = { (int64_t) c.m, (int64_t) c.n, (int64_t) c.k };
+    const matmul_shape shape = { (int64_t) c.m, (int64_t) c.n, (int64_t) c.k };
     potal_tile_plan serial;
     npu_matmul_args args;
-    hp1_operands operands;
-    quants::weight::hp1::stats weight_stats;
+    matmul_operands operands;
+    quants::weight::mxint::stats weight_stats;
     if (potal_tile_select(c.m, c.n, c.k, 32 / D, &serial) != POTAL_OK ||
         !operands.allocate(shape) ||
         !init_args(w, y, shape, "", "golden", ggml::npu::residual::ResidualRoute::ws_packet, serial, args) ||
-        unpack_weights(args, operands, &weight_stats) != quants::weight::hp1::status::ok ||
+        unpack_weights(args, operands, &weight_stats) != quants::weight::mxint::status::ok ||
         !quantize_activations(x, args, operands)) {
         return failure(c, 0, "prepare");
     }

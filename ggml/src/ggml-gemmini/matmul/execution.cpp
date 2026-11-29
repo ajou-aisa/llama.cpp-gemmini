@@ -153,16 +153,14 @@ MatmulStatus validate_exsia_residual_route(const ggml_gemmini_args_t &   args,
                            "H2/HP2 ExSIA residual formats are unsupported",
                            MatMulCapability::unsupported);
     }
-    const bool h0 = format == Format::q4_h0 || format == Format::q8_h0 || format == Format::q16_h0;
+    const bool h0 = format == Format::q4_h0 || format == Format::q8_h0;
     if (h0 && options.rmd_backend == RmdBackend::npu_compact) {
         return make_status(MatmulStatusCode::unsupported_route,
                            "H0 ExSIA requires CPU-direct residual execution",
                            MatMulCapability::unsupported);
     }
     const std::uint8_t weight_bits =
-        format == Format::q4_h0 || format == Format::q4_hp1                                 ? 4
-        : format == Format::q16_h0 || format == Format::q16_h1 || format == Format::q16_hp1 ? 16
-                                                                                            : 8;
+        format == Format::q4_h0 || format == Format::mxint4 ? 4 : 8;
     if (args.A.valid() && args.A.bits != weight_bits) {
         return make_status(MatmulStatusCode::unsupported_route,
                            "ExSIA requires matched activation and weight widths",

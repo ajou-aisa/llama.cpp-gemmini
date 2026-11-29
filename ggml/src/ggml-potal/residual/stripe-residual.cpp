@@ -1,6 +1,9 @@
 #include "stripe-residual.hpp"
 
 #include "potal_hw_params.h"
+#if defined(POTAL_W4A4)
+#include "include/potal-int4.h"
+#endif
 
 #include "../../ggml-npu-common/residual/rmd/rmd-builder.hpp"
 #include "trace/timeline.hpp"
@@ -27,9 +30,9 @@ namespace {
 namespace exsia = ggml::npu::quants::act::exsia;
 
 constexpr size_t HW_DIM = POTAL_HW_DIM; // not DIM: <gemmini_params.h> defines that macro
-constexpr size_t RUN_K  = quants::weight::hp1::block_k; // execution K of one run: one HP1 scale block
+constexpr size_t RUN_K  = quants::weight::mxint::block_k; // execution K of one run: one MXINT scale block
 
-static_assert(rmd::kBlockSize == RUN_K, "a residual run is one original weight block = one HP1 scale block");
+static_assert(rmd::kBlockSize == RUN_K, "a residual run is one original weight block = one MXINT scale block");
 static_assert(RUN_K % HW_DIM == 0, "a run is a whole number of DIM-wide passes");
 
 #if defined(GGML_GEMMINI_TESTING)
@@ -257,18 +260,39 @@ void request::reset() {
 bool request::allocate(size_t m_rows, size_t n_cols, size_t k_exec, size_t runs_count, size_t weight_ldb,
                        size_t weight_cstride) {
     const size_t m_pad = align_up(m_rows, HW_DIM);
+#if defined(POTAL_W4A4)
+    lda                = 2 * align_up(potal_int4_row_bytes(k_exec), POTAL_HW_MAX_BYTES);
+#else
     lda                = align_up(k_exec, POTAL_HW_MAX_BYTES);
+#endif
     ldb                = weight_ldb;
     cstride            = weight_cstride;
     ldc                = align_up(n_cols, HW_DIM);
+#if defined(POTAL_W4A4)
+    a        = static_cast<int8_t *>(blocks[0] = dma_alloc(m_pad * (lda / 2)));
+    b        = static_cast<int8_t *>(blocks[1] = dma_alloc(k_exec * (ldb / 2)));
+#else
     a        = static_cast<int8_t *>(blocks[0] = dma_alloc(m_pad * lda));
     b        = static_cast<int8_t *>(blocks[1] = dma_alloc(k_exec * ldb));
+#endif
     carriers = static_cast<uint32_t *>(blocks[2] = dma_alloc(runs_count * cstride * sizeof(uint32_t)));
     c        = static_cast<int32_t *>(blocks[3] = dma_alloc(m_pad * ldc * sizeof(int32_t)));
     return a && b && carriers && c;
 }
 
-rmd::RmdStatus decode_packet(const rmd::StripePacket & packet, const hp1_weight & w, decoded_packet & out) try {
+#if defined(POTAL_W4A4)
+rmd::RmdStatus decode_packet(const rmd::StripePacket & packet, const prepared_weight & w, decoded_packet & out) {
+    if (packet.logical_j != w.n || packet.logical_k != w.k || w.b == nullptr || w.carriers == nullptr) {
+        out = {};
+        return rmd::RmdStatus::invalid_arguments;
+    }
+    return decode_packet(packet, out);
+}
+
+rmd::RmdStatus decode_packet(const rmd::StripePacket & packet, decoded_packet & out) try {
+#else
+rmd::RmdStatus decode_packet(const rmd::StripePacket & packet, const prepared_weight & w, decoded_packet & out) try {
+#endif
 #if defined(GGML_GEMMINI_TESTING)
     decode_calls.fetch_add(1, std::memory_order_relaxed);
 #endif
@@ -283,12 +307,14 @@ rmd::RmdStatus decode_packet(const rmd::StripePacket & packet, const hp1_weight 
     }
     ::potal::timeline::scoped_span rows_span(::potal::timeline::active(), ::potal::timeline::stage::decode_rows, 0, 0,
                                              (uint32_t) packet.stripe_id, ::potal::timeline::no_id);
-    if (packet.digit_bits != digit_bits) {
-        return rmd::RmdStatus::unsupported_route; // PoTal is A8W8
+    if (packet.digit_bits != 4 && packet.digit_bits != 8) {
+        return rmd::RmdStatus::unsupported_route;
     }
+#if !defined(POTAL_W4A4)
     if (packet.logical_j != w.n || packet.logical_k != w.k || w.b == nullptr || w.carriers == nullptr) {
         return rmd::RmdStatus::invalid_arguments;
     }
+#endif
     const rmd::BalancedRadixContract radix = rmd::balanced_radix_contract(packet.digit_bits);
 
     // Runs: the packet's blocks (validated: block id ascending), their compact K.
@@ -296,7 +322,11 @@ rmd::RmdStatus decode_packet(const rmd::StripePacket & packet, const hp1_weight 
     std::vector<size_t> offset; // compact offset of each run
     out.runs.reserve(runs);
     for (const rmd::BlockDescriptor & block : packet.blocks) {
+#if defined(POTAL_W4A4)
+        if ((size_t) block.block_id > (packet.logical_k - 1) / RUN_K ||
+#else
         if ((size_t) block.block_id > (w.k - RUN_K) / RUN_K ||
+#endif
             block.k_index_offset + (size_t) block.compact_k_count > packet.k_indices.size()) {
             return rmd::RmdStatus::invalid_packet;
         }
@@ -362,7 +392,7 @@ rmd::RmdStatus decode_packet(const rmd::StripePacket & packet, const hp1_weight 
     return rmd::RmdStatus::overflow;
 }
 
-rmd::RmdStatus build_request(const rmd::StripePacket & packet, const hp1_weight & w, request & out) {
+rmd::RmdStatus build_request(const rmd::StripePacket & packet, const prepared_weight & w, request & out) {
     out.reset();
     decoded_packet       decoded;
     const rmd::RmdStatus status = decode_packet(packet, w, decoded);
@@ -372,7 +402,7 @@ rmd::RmdStatus build_request(const rmd::StripePacket & packet, const hp1_weight 
     return build_request_from_decoded(std::move(decoded), w, out);
 }
 
-rmd::RmdStatus build_request_from_decoded(decoded_packet && decoded, const hp1_weight & w, request & out) try {
+rmd::RmdStatus build_request_from_decoded(decoded_packet && decoded, const prepared_weight & w, request & out) try {
     out.reset();
     const size_t runs = decoded.runs.size();
     out.runs          = std::move(decoded.runs);
@@ -386,11 +416,25 @@ rmd::RmdStatus build_request_from_decoded(decoded_packet && decoded, const hp1_w
         return rmd::RmdStatus::allocation_failure;
     }
     // K32 padded lowering: run r's compact digits first, then zero K.
+#if defined(POTAL_W4A4)
+    std::vector<int8_t> logical(out.k_execution, 0);
+#endif
     for (size_t i = 0; i < out.m; ++i) {
         const int8_t * src = decoded.digits.data() + i * out.k_compact;
         for (size_t r = 0; r < runs; ++r) {
+#if defined(POTAL_W4A4)
+            std::memcpy(logical.data() + r * RUN_K, src, out.runs[r].local_k.size());
+#else
             std::memcpy(out.a + i * out.lda + r * RUN_K, src, out.runs[r].local_k.size());
+#endif
             src += out.runs[r].local_k.size();
+#if defined(POTAL_W4A4)
+        }
+        if (potal_int4_pack_rows(reinterpret_cast<uint8_t *>(out.a) + i * (out.lda / 2),
+                                out.lda / 2, out.lda / 2, logical.data(), out.k_execution,
+                                1, out.k_execution) != POTAL_OK) {
+            return rmd::RmdStatus::invalid_arguments;
+#endif
         }
     }
     // Gather from the prepared weight: run r's compact K first, then zero K.
@@ -398,7 +442,12 @@ rmd::RmdStatus build_request_from_decoded(decoded_packet && decoded, const hp1_w
         const run & cur = out.runs[r];
         for (size_t kk = 0; kk < cur.local_k.size(); ++kk) {
             const size_t k_src = (size_t) cur.block_id * RUN_K + cur.local_k[kk];
+#if defined(POTAL_W4A4)
+            std::memcpy(out.b + (r * RUN_K + kk) * (out.ldb / 2),
+                        w.b + k_src * (w.ldb / 2), potal_int4_row_bytes(w.n));
+#else
             std::memcpy(out.b + (r * RUN_K + kk) * out.ldb, w.b + k_src * w.ldb, w.n);
+#endif
         }
         std::memcpy(out.carriers + r * out.cstride, w.carriers + (size_t) cur.block_id * w.cstride,
                     w.n * sizeof(uint32_t));
@@ -428,7 +477,7 @@ rmd::RmdStatus reconstruct_rows(const rmd::StripePacket & packet, const std::vec
                                 rmd::BlockScaledInt64Correction & out) try {
     const rmd::BalancedRadixContract radix = rmd::balanced_radix_contract(packet.digit_bits);
     size_t                           value_count = 0;
-    if (radix.radix == 0 || c_rows == nullptr || n != packet.logical_j ||
+    if (radix.radix == 0 || c_rows == nullptr || ldc < n || n != packet.logical_j ||
         __builtin_mul_overflow(packet.row_count, n, &value_count)) {
         return rmd::RmdStatus::invalid_arguments;
     }
@@ -472,7 +521,7 @@ rmd::RmdStatus reconstruct_rows(const rmd::StripePacket & packet, const std::vec
 }
 
 template<bool FromMain>
-static rmd::RmdStatus merge_hp1(const hp1_weight & weight, size_t row_begin, size_t row_end,
+static rmd::RmdStatus merge_mxint(const prepared_weight & weight, size_t row_begin, size_t row_end,
                                   const exsia::StripeMetadataSnapshot & metadata,
                                   const rmd::BlockScaledInt64Correction & correction, float * out, size_t out_rows,
                                   size_t row_stride, size_t col_stride, size_t * nonzero,
@@ -564,17 +613,17 @@ static rmd::RmdStatus merge_hp1(const hp1_weight & weight, size_t row_begin, siz
     return rmd::RmdStatus::allocation_failure;
 }
 
-rmd::RmdStatus merge_prepared_hp1(const hp1_weight & weight, size_t row_begin, size_t row_end,
+rmd::RmdStatus merge_prepared_mxint(const prepared_weight & weight, size_t row_begin, size_t row_end,
     const exsia::StripeMetadataSnapshot & metadata, const rmd::BlockScaledInt64Correction & correction,
     float * out, size_t out_rows, size_t row_stride, size_t col_stride, size_t * nonzero) {
-    return merge_hp1<false>(weight, row_begin, row_end, metadata, correction, out, out_rows,
+    return merge_mxint<false>(weight, row_begin, row_end, metadata, correction, out, out_rows,
                             row_stride, col_stride, nonzero, {});
 }
 
-rmd::RmdStatus merge_main_residual_hp1(const hp1_weight & weight, size_t row_begin, size_t row_end,
+rmd::RmdStatus merge_main_residual_mxint(const prepared_weight & weight, size_t row_begin, size_t row_end,
     const exsia::StripeMetadataSnapshot & metadata, const rmd::BlockScaledInt64Correction & correction,
     main_readback main, float * out, size_t out_rows, size_t row_stride, size_t col_stride, size_t * nonzero) {
-    return merge_hp1<true>(weight, row_begin, row_end, metadata, correction, out, out_rows,
+    return merge_mxint<true>(weight, row_begin, row_end, metadata, correction, out, out_rows,
                            row_stride, col_stride, nonzero, main);
 }
 

@@ -294,7 +294,7 @@ std::shared_ptr<Session> Session::start(const Config &config) {
     impl->emit(impl->residual, "RUN", text_field("metric_revision", "residual-producer-shapes-v2") +
         text_field("weighting_status", "CONFIRMED_BY_USER") +
         text_field("weighting_revision", "integer-count-mac-capacity-v1"));
-    impl->emit(impl->scale, "RUN", text_field("metric_revision", "hp1-scu-offset-v1") +
+    impl->emit(impl->scale, "RUN", text_field("metric_revision", "mxint-scu-offset-v1") +
         text_field("scale_domain", "hp1_block_pot_to_channel_anchor") +
         text_field("update_definition", "partial_sums_requiring_nonzero_scu_shift") +
         (config.scale_aggregate ? text_field("collection_mode", "aggregate") : std::string()));

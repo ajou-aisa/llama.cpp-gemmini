@@ -3,7 +3,7 @@
 // GGML op validation and dispatch of the POTAL backend.
 //
 //   MUL_MAT I8 x I8 -> F32, M = N = 16, K = 16|32   validated single GEMM (matmul/pack.hpp)
-//   MUL_MAT F32 x Q8_HP1 -> F32, any 2-D shape      tiled PoTal GEMM (matmul/dense.hpp)
+//   MUL_MAT F32 x MXINT8 -> F32, any 2-D shape      tiled PoTal GEMM (matmul/dense.hpp)
 //   Tagged QK/PV F16/F32 -> F32, heads/batches      attention WS (matmul/attention.hpp)
 //   NONE/RESHAPE/VIEW/PERMUTE/TRANSPOSE             metadata only
 //
@@ -22,7 +22,7 @@ namespace ggml::potal {
 struct backend_state {
     ggml_backend_potal_stats stats = {};
     std::string              model_arch; // device init params, used for layer names
-    weight_cache             weights;    // prepared Q8_HP1 weights, freed with the backend
+    weight_cache             weights;    // prepared MXINT8 weights, freed with the backend
 };
 
 // supports_op contract for any op.

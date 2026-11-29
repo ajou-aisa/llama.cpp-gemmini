@@ -21,7 +21,7 @@ done
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 profile="top${anchor}-a${bits}-rmdon"
 exact=ON attention=ON rmd=ON quant=EXSIA mode=STRIPE_PIPELINE
-targets=(llama-perplexity test-cuda-cpu-exact-graph test-cuda-hp1-scu test-cuda-rtn test-cuda-potal-attention)
+targets=(llama-perplexity test-cuda-cpu-exact-graph test-cuda-mxint-scu test-cuda-rtn test-cuda-potal-attention)
 if [[ $rtn == ON ]]; then
     profile=rtn
     exact=OFF attention=OFF rmd=OFF quant=BLOCK mode=FULL
@@ -36,13 +36,13 @@ mkdir -p "$build_dir"
 build_dir=$(cd -- "$build_dir" && pwd)
 exec 9>"$build_dir/.build.lock"
 flock -n 9 || { printf 'Build already active: %s\n' "$build_dir" >&2; exit 1; }
-extra=()
-if [[ -n ${GEMMINI_SW_PATH:-} ]]; then extra+=("-DGEMMINI_SW_PATH=$GEMMINI_SW_PATH"); fi
 printf 'Configuring %s; logs: %s\n' "$profile" "$build_dir"
-cmake -S "$root" -B "$build_dir" -G Ninja \
+cmake --preset gemmini-int8-d16-reference -S "$root" -B "$build_dir" -G Ninja \
+    -DNPU_D=32 -DNPU_SPAD_BANK_ROWS=2048 -DNPU_ACC_ROWS=512 \
+    "-DNPU_ACTIVATION_QUANT_BITS=$bits" "-DNPU_WEIGHT_QUANT_BITS=$bits" \
     -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
     "-DCMAKE_CUDA_COMPILER=${CUDACXX:-/usr/local/cuda/bin/nvcc}" \
-    "-DCMAKE_CUDA_ARCHITECTURES=${CUDAARCHS:-native}" "${extra[@]}" \
+    "-DCMAKE_CUDA_ARCHITECTURES=${CUDAARCHS:-native}" \
     -DGGML_NATIVE=ON -DGGML_GEMMINI=ON "-DGGML_GEMMINI_CUDA_CPU_EXACT=$exact" \
     "-DGGML_GEMMINI_CUDA_RTN=$rtn" "-DGGML_GEMMINI_CUDA_RTN_ATTENTION=$attention" \
     -DGGML_CUDA=OFF -DGGML_METAL=OFF -DGGML_BACKEND_DL=OFF -DGGML_BLAS=OFF -DGGML_LLAMAFILE=OFF \
@@ -66,7 +66,7 @@ printf 'Building %s\n' "$profile"
 cmake --build "$build_dir" --target "${targets[@]}" -j "$jobs" > "$build_dir/build.log" 2>&1
 printf 'Checking CUDA numerical contracts\n'
 OMP_NUM_THREADS=4 ctest --test-dir "$build_dir" --output-on-failure \
-    -R '^test-cuda-(cpu-exact-graph|hp1-scu(-graph)?|rtn|potal-attention)$' > "$build_dir/verification.log" 2>&1
+    -R '^test-cuda-(cpu-exact-graph|mxint-scu(-graph)?|rtn|potal-attention)$' > "$build_dir/verification.log" 2>&1
 if [[ $quant_attention == ON ]]; then
     OMP_NUM_THREADS=4 ctest --test-dir "$build_dir" --output-on-failure \
         -R '^test-gemmini-attention(-mask)?$' > "$build_dir/attention-verification.log" 2>&1

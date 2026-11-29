@@ -41,8 +41,6 @@ enum class potal_paired_stream_mode : uint8_t;
 
 namespace ggml::potal::options {
 
-static_assert(GGML_GEMMINI_ACTIVATION_BITS == 8 && GGML_GEMMINI_WEIGHT_BITS == 8, "PoTal hardware is A8W8");
-
 using ggml::npu::config::ActivationQuantAlgo;
 constexpr ActivationQuantAlgo activation_quant = ggml::npu::config::CURRENT_ACTIVATION_QUANT;
 
@@ -61,8 +59,13 @@ constexpr const char * activation_quant_name() {
 constexpr bool         compensation      = GGML_GEMMINI_ENABLE_RMD != 0;
 constexpr const char * compensation_name = compensation ? "ON" : "OFF";
 
-// Weight format consumed natively: GGML_TYPE_Q8_HP1 (qs, m -> SCU carrier, channel_scale).
-constexpr const char * weight_type        = "Q8_HP1";
+#if defined(POTAL_W4A4)
+// Weight format consumed natively: GGML_TYPE_MXINT4 (qs, m -> SCU carrier, channel_scale).
+constexpr const char * weight_type        = "MXINT4";
+#else
+// Weight format consumed natively: GGML_TYPE_MXINT8 (qs, m -> SCU carrier, channel_scale).
+constexpr const char * weight_type        = "MXINT8";
+#endif
 constexpr const char * weight_granularity = "block"; // one carrier per (32-wide K block, output column)
 
 // Scale slots the tiled path may use (tiling.hpp).
@@ -115,10 +118,14 @@ potal_paired_stream_mode paired_stream_requested(bool * invalid);
 constexpr const char * unsupported_combination(MatmulInvocationMode mode, RmdBackend backend,
                                                size_t job_capacity) {
     if (mode == MatmulInvocationMode::full) {
+#if defined(POTAL_W4A4)
+        return "W4A4 supports STRIPE_PIPELINE with WS residual only; FULL/cpu_direct is unsupported";
+#else
         return compensation && backend != RmdBackend::cpu_direct
                    ? "FULL with compensation=ON executes rmd_backend=CPU (cpu_direct) only; the PoTal WS residual "
                      "executor runs in STRIPE_PIPELINE"
                    : nullptr;
+#endif
     }
     if (activation_quant != ActivationQuantAlgo::EXSIA) {
         return "STRIPE_PIPELINE needs GGML_GEMMINI_ACTIVATION_QUANT=EXSIA (ExSIA stripe-ready events)";

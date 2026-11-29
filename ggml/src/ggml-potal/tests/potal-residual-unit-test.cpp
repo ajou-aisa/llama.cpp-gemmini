@@ -19,7 +19,7 @@
 //      (refused without a command), duplicate/unordered/out-of-range rows,
 //      INT64 overflow (and the INT64_MIN edge that fits), non-finite merge and
 //      missing theta (output unchanged); a stripe without residual seals no packet
-//   M  the prepared merge (merge_prepared_hp1) == the Gemmini checked merge it
+//   M  the prepared merge (merge_prepared_mxint) == the Gemmini checked merge it
 //      replaced (support/gemmini-merge.hpp), status, nonzero count and every
 //      output bit: corrections of every A/B/D case (saturating SCU included),
 //      signs, zeros, INT64 extremes, theta < 0 / 0 / > 0 and its limits, tiny
@@ -86,7 +86,7 @@ struct entry {
     int32_t value;
 };
 
-// A Q8_HP1 weight N x K built block by block (codes, exponent m, channel
+// A MXINT8 weight N x K built block by block (codes, exponent m, channel
 // scale), the node's arguments over it and its prepared operands.
 struct fixture {
     size_t               M, N, K;
@@ -98,7 +98,7 @@ struct fixture {
     std::vector<int16_t> exps;   // [K / 32][N]; INT16_MIN = zero carrier
     std::vector<float>   scales; // [N]
     npu_matmul_args  args;
-    hp1_weight           weight;
+    prepared_weight           weight;
     bool                 ok = false;
 
     fixture(size_t M_, size_t N_, size_t K_, uint32_t seed, const std::function<int16_t(size_t, size_t)> & exponent,
@@ -107,7 +107,7 @@ struct fixture {
         M(M_), N(N_), K(K_) {
         ggml_init_params ip = { (M * K + N * K) * 8 + 4 * 1024 * 1024, nullptr, false };
         ctx.reset(ggml_init(ip));
-        w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_HP1, (int64_t) K, (int64_t) N);
+        w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_MXINT8, (int64_t) K, (int64_t) N);
         x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, (int64_t) K, (int64_t) M);
         y = ggml_mul_mat(ctx.get(), w, x);
         std::mt19937 rng(seed);
@@ -117,10 +117,10 @@ struct fixture {
         for (size_t n = 0; n < N; ++n) {
             scales[n] = channel_scale ? channel_scale(n) : 0.003f * (float) (1 + n % 7);
         }
-        auto * blocks = static_cast<block_q8_hp1 *>(w->data);
+        auto * blocks = static_cast<block_mxint8 *>(w->data);
         for (size_t n = 0; n < N; ++n) {
             for (size_t blk = 0; blk < K / 32; ++blk) {
-                block_q8_hp1 & b = blocks[n * (K / 32) + blk];
+                block_mxint8 & b = blocks[n * (K / 32) + blk];
                 std::memset(&b, 0, sizeof(b));
                 for (size_t i = 0; i < 32; ++i) {
                     const size_t k = blk * 32 + i;
@@ -132,12 +132,12 @@ struct fixture {
                 b.channel_scale   = scales[n];
             }
         }
-        hp1_shape       s = { (int64_t) M, (int64_t) N, (int64_t) K };
+        matmul_shape       s = { (int64_t) M, (int64_t) N, (int64_t) K };
         potal_tile_plan plan;
         ok = potal_tile_select(M, N, K, 32 / D, &plan) == POTAL_OK &&
              init_args(w, y, s, "gpt2", "residual-unit", ggml::npu::residual::ResidualRoute::ws_packet, plan,
                        args) &&
-             weight.allocate((int64_t) N, (int64_t) K) && prepare_weight(args, weight) == quants::weight::hp1::status::ok;
+             weight.allocate((int64_t) N, (int64_t) K) && prepare_weight(args, weight) == quants::weight::mxint::status::ok;
     }
 
     int32_t  code_at(size_t k, size_t n) const { return codes[k * N + n]; }
@@ -208,7 +208,7 @@ bool golden_of(const fixture & f, const grmd::StripePacket & p, std::vector<pota
         [&f](size_t blk, size_t n) { return f.carrier_at(blk, n); }, g);
 }
 
-// One merge through the prepared HP1 path and through the Gemmini checked
+// One merge through the prepared MXINT path and through the Gemmini checked
 // merge it replaced, each on its own copy of `base` (rows of f.M with
 // row_stride, columns with col_stride): status, nonzero count, every bit.
 struct merge_outcome {
@@ -242,7 +242,7 @@ merge_outcome merge_both(const fixture & f, size_t row_begin, size_t row_end, in
     m.gemmini_out    = base;
     exsia_ns::StripeMetadataSnapshot snap;
     snap.theta = theta;
-    m.prepared = residual::merge_prepared_hp1(f.weight, row_begin, row_end, snap, correction, m.prepared_out.data(),
+    m.prepared = residual::merge_prepared_mxint(f.weight, row_begin, row_end, snap, correction, m.prepared_out.data(),
                                               f.M, rs, col_stride, &m.prepared_nonzero);
     npu_matmul_args args;
     potal_test::init_merge_args(f.args, m.gemmini_out.data(), rs, args);
@@ -673,8 +673,8 @@ void test_failures() {
     {
         grmd::StripePacketHandle a4 = make_packet(0, 0, 16, f.K, f.N, run_of(0, 1, first_k(3), 3), 4);
         residual::request        req;
-        check("E A4 packet refused (PoTal is A8W8)",
-              a4 != nullptr && residual::build_request(*a4, f.weight, req) == grmd::RmdStatus::unsupported_route);
+        check("E logical A4 packet executes on physical INT8",
+              a4 != nullptr && residual::build_request(*a4, f.weight, req) == grmd::RmdStatus::success);
     }
     {
         grmd::StripePacketHandle other = make_packet(0, 0, 16, f.K, f.N + 16, run_of(0, 1, first_k(3), 3));
@@ -948,7 +948,7 @@ void test_merge() {
         size_t                           nz  = SIZE_MAX;
         exsia_ns::StripeMetadataSnapshot snap;
         snap.theta              = -4;
-        const grmd::RmdStatus st = residual::merge_prepared_hp1(f.weight, 0, 16, snap, corr, out.data(), f.M, f.N, 1,
+        const grmd::RmdStatus st = residual::merge_prepared_mxint(f.weight, 0, 16, snap, corr, out.data(), f.M, f.N, 1,
                                                                 &nz);
         f.weight.scale[5] = saved;
         nonfinite = nonfinite && st == grmd::RmdStatus::unsupported_route && nz == SIZE_MAX &&
@@ -974,7 +974,7 @@ void test_merge() {
     for (size_t round = 0; round < 8; ++round) {
         for (size_t row = 0; row + 16 <= f.M; row += 16) {
             size_t nz = 0;
-            all_ok    = all_ok && residual::merge_prepared_hp1(f.weight, row, row + 16, snap, corr, out.data(), f.M,
+            all_ok    = all_ok && residual::merge_prepared_mxint(f.weight, row, row + 16, snap, corr, out.data(), f.M,
                                                                f.N, 1, &nz) == grmd::RmdStatus::success;
             merges++;
         }
@@ -991,9 +991,10 @@ void test_merge() {
           all_ok && prepared_validations == 0 && prepared_reads == 0 && reference.same() && gemmini_validations >= 1);
 }
 
+#ifndef POTAL_W4A4
 void test_main_merge() {
     constexpr size_t cols = 7, rows = 3, ldc = 11, stride = 19;
-    hp1_weight weight;
+    prepared_weight weight;
     if (!weight.allocate(cols, 32)) {
         check("fused merge weight allocation", false);
         return;
@@ -1023,9 +1024,9 @@ void test_main_merge() {
                             reference.data() + (r + 1) * stride, 2);
         }
         size_t want_count = SIZE_MAX, got_count = SIZE_MAX;
-        const auto want = residual::merge_prepared_hp1(weight, 1, rows + 1, meta, corr,
+        const auto want = residual::merge_prepared_mxint(weight, 1, rows + 1, meta, corr,
             reference.data(), 5, stride, 2, &want_count);
-        const auto got = residual::merge_main_residual_hp1(weight, 1, rows + 1, meta, corr,
+        const auto got = residual::merge_main_residual_mxint(weight, 1, rows + 1, meta, corr,
             {main.data(), ldc, scale}, fused.data(), 5, stride, 2, &got_count);
         equal = equal && want == got && want_count == got_count &&
             std::memcmp(fused.data(), got == grmd::RmdStatus::success ? reference.data() : untouched.data(),
@@ -1042,16 +1043,17 @@ void test_main_merge() {
     const std::vector<float> untouched(5 * stride, 123.25f);
     auto out = untouched;
     size_t count = SIZE_MAX;
-    const auto late = residual::merge_main_residual_hp1(weight, 1, rows + 1, meta, corr,
+    const auto late = residual::merge_main_residual_mxint(weight, 1, rows + 1, meta, corr,
         {main.data(), ldc, std::ldexp(1.0f, 100)}, out.data(), 5, stride, 2, &count);
     check("fused merge late overflow leaves output and count untouched",
           late == grmd::RmdStatus::overflow && out == untouched && count == SIZE_MAX);
-    const auto bad_stride = residual::merge_main_residual_hp1(weight, 1, rows + 1, meta, corr,
+    const auto bad_stride = residual::merge_main_residual_mxint(weight, 1, rows + 1, meta, corr,
         {main.data(), cols - 1, 1.0}, out.data(), 5, stride, 2, &count);
     check("fused merge rejects short Main stride before reading",
           bad_stride == grmd::RmdStatus::invalid_arguments && out == untouched && count == SIZE_MAX);
 }
 
+#endif
 } // namespace
 
 int main() {
@@ -1062,7 +1064,9 @@ int main() {
     test_cancellation();
     test_failures();
     test_merge();
+#ifndef POTAL_W4A4
     test_main_merge();
+#endif
     if (failures != 0) {
         std::printf("POTAL_RESIDUAL_UNIT_TEST FAIL (%d)\n", failures);
         return 1;

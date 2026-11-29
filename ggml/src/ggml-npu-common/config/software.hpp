@@ -131,8 +131,6 @@ static_assert(GGML_GEMMINI_ACTIVATION_BITS == 4 || GGML_GEMMINI_ACTIVATION_BITS 
 static_assert(GGML_GEMMINI_WEIGHT_BITS == 4 || GGML_GEMMINI_WEIGHT_BITS == 8 ||
                   GGML_GEMMINI_WEIGHT_BITS == 16,
               "GGML_GEMMINI_WEIGHT_BITS must be 4, 8, or 16");
-static_assert(GGML_GEMMINI_ACTIVATION_BITS == GGML_GEMMINI_WEIGHT_BITS,
-              "Gemmini requires matched activation and weight widths");
 static_assert(GGML_GEMMINI_ACTIVATION_STORAGE_BYTES == (GGML_GEMMINI_ACTIVATION_BITS == 16 ? 2 : 1),
               "Gemmini activation storage bytes must match the logical width");
 static_assert(GGML_GEMMINI_WEIGHT_STORAGE_BYTES == (GGML_GEMMINI_WEIGHT_BITS == 16 ? 2 : 1),

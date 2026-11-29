@@ -36,6 +36,41 @@ extern "C" {
 #define POTAL_WORK_IDS_PER_LOOP  64u         /* PoTalProtocol.WorkIdsPerLoop */
 #define POTAL_CARRIER_MAX_SHIFT  32767u      /* shift carriers 0..32767 (0 = x1) */
 #define POTAL_CARRIER_ZERO       0x80000000u /* x0; distinct from shift 0 */
+#if defined(POTAL_W4A4)
+
+/* Process-lifetime successful LOOP_WS issues, not completions or useful MACs.
+ * Software sinks count identically for tests. Read after issuer synchronization:
+ * each field is relaxed atomic, but the whole snapshot is not transactional.
+ * No reset: subtract snapshots at inference/step boundaries. */
+#define POTAL_ISSUE_COUNTER_FIELDS(X) \
+    X(w4_main_gemm_issues) X(w4_residual_gemm_issues) \
+    X(w4_main_macs_padded) X(w4_residual_macs_padded) \
+    X(w4_attn_qk_gemm_issues) X(w4_attn_pv_gemm_issues) \
+    X(w4_attn_qk_digit_jobs) X(w4_attn_pv_digit_jobs) \
+    X(w4_attn_qk_residual_gemm_issues) X(w4_attn_pv_residual_gemm_issues)
+
+struct potal_issue_counters {
+#define POTAL_ISSUE_FIELD(name) uint64_t name;
+    POTAL_ISSUE_COUNTER_FIELDS(POTAL_ISSUE_FIELD)
+#undef POTAL_ISSUE_FIELD
+};
+/* The runner reads the backend's block, including in shared-library builds. */
+#if defined(__GNUC__)
+__attribute__((visibility("default")))
+#endif
+void potal_issue_counters_read(struct potal_issue_counters *out);
+
+enum potal_issue_class {
+    POTAL_ISSUE_LINEAR = 0, POTAL_ISSUE_ATTN_QK = 1, POTAL_ISSUE_ATTN_PV = 2,
+    POTAL_ISSUE_LINEAR_RESIDUAL = 3
+};
+/* Accounting only, scoped on the synchronous issuer thread. Attention supplies
+ * its existing operation role; Serial uses the existing descriptor work_kind.
+ * No request/plan/command field is repurposed.
+ * Returns the previous class, which the caller must restore, including on error. */
+uint32_t potal_issue_counters_class(uint32_t issue_class);
+void potal_issue_counters_digit_job(uint32_t issue_class);
+#endif
 
 typedef enum potal_status {
     /* Hardware response codes, identical to PoTalScaleCommandStatus. */
@@ -93,10 +128,11 @@ potal_status potal_scale_key_encode(uint32_t slot, uint32_t generation,
  * potal_gemm_ws_scale_slot(p / passes_per_block, n_tile) and accumulated with
  * Sat32 semantics. All matrices are row-major; strides are in elements.
  *
- *   A: int8,  m rows, row stride lda >= k
- *   B: int8,  k rows, row stride ldb >= n
+ *   A: signed INT8 or packed INT4, m rows, logical stride lda >= k
+ *   B: signed INT8 or packed INT4, k rows, logical stride ldb >= n
  *   C: int32, m rows, row stride ldc >= n (overwritten, first contribution)
  *
+ * INT8 row pitch is ld bytes; INT4 requires even ld and uses ld/2 bytes.
  * Base pointers must be POTAL_HW_MAX_BYTES aligned (the validated DMA layout).
  * Buffers must stay valid, mapped and untouched by the CPU from
  * potal_gemm_ws_issue() until potal_fence() returns POTAL_OK.
@@ -157,8 +193,8 @@ potal_status potal_gemm_ws_encode(const potal_gemm_ws *gemm, potal_gemm_ws_progr
  * LoopMatmul fields potal_gemm_ws pins: tile counts, last-tile padding,
  * accumulation into the ACC and an optional C store.
  *
- *   A: int8,  (i_tiles*DIM - pad_i) rows x (k_tiles*DIM - pad_k) cols, lda
- *   B: int8,  (k_tiles*DIM - pad_k) rows x (j_tiles*DIM - pad_j) cols, ldb
+ *   A: INT8/packed INT4,  (i_tiles*DIM - pad_i) rows x (k_tiles*DIM - pad_k) cols, lda
+ *   B: INT8/packed INT4,  (k_tiles*DIM - pad_k) rows x (j_tiles*DIM - pad_j) cols, ldb
  *   C: int32, (i_tiles*DIM - pad_i) rows x (j_tiles*DIM - pad_j) cols, ldc,
  *      or NULL: no C store and the ACC half is kept for the next K chunk
  *
@@ -171,7 +207,9 @@ potal_status potal_gemm_ws_encode(const potal_gemm_ws *gemm, potal_gemm_ws_progr
  * NOT VALIDATED ON HARDWARE beyond the potal_gemm_ws scope: multiple I/J
  * tiles, padding, accumulation across invocations and C == NULL are encoded
  * from the RTL (LoopMatmul/PoTalWriteback) but have not passed a FireSim test.
- * A/B tile origins must be DIM-byte aligned and C POTAL_HW_DIM*4-byte aligned.
+ * INT8 A/B row pitch is ld bytes and tile origins are DIM-byte aligned.
+ * INT4 requires even logical ld, uses ld/2 bytes per row and DIM/2-byte
+ * tile alignment. C is POTAL_HW_DIM*4-byte aligned in both configurations.
  */
 typedef struct potal_loop_ws {
     const int8_t *a;
@@ -290,8 +328,8 @@ typedef struct potal_stripe_gemm_desc {
     uint32_t        n;              /* columns of B and C */
     uint32_t        k;              /* reduction extent of the A/B handed over */
 
-    const int8_t   *a;              /* [m][lda], already at the stripe's first row */
-    const int8_t   *b;              /* [k][ldb] */
+    const int8_t   *a;              /* [m][lda elements], at stripe's first row; packed for INT4 */
+    const int8_t   *b;              /* [k][ldb elements]; INT4 row pitch is ldb/2 bytes */
     int32_t        *c;              /* [m][ldc], overwritten */
     size_t          lda;            /* element strides */
     size_t          ldb;
@@ -686,6 +724,23 @@ potal_status potal_paired_scale_release_columns(potal_paired_session *session, c
                                                 uint32_t first_column, uint64_t *columns_done);
 potal_status potal_paired_index_config(potal_paired_session *session, const potal_index_config *cfg);
 potal_status potal_paired_index_write(potal_paired_session *session, const potal_index_write *w);
+/*
+ * Checked scalar INDEX_CONFIG followed by INDEX_WRITEs to slots 0..count-1.
+ * cfg, resident_k and written must be non-NULL; count must equal active_rows.
+ * These shape errors issue nothing. Inputs remain immutable and do not alias
+ * written for the duration of the call. When written is non-NULL, *written is
+ * zeroed on entry and counts only successful writes (CONFIG is not counted).
+ *
+ * Entries are checked in order, immediately before dispatch: an invalid entry
+ * or failed command stops at the same successful prefix as the scalar calls.
+ * A validation error leaves the transaction open for corrected scalar writes;
+ * a raw error retains the scalar sticky failure, stage and cleanup obligations.
+ * Progress is published after each successful write; index_valid is published
+ * only after the final successful write. No Fence, Release or Queue command is
+ * added. Managed modes retain scalar admission and callback behavior.
+ */
+potal_status potal_paired_index_window_issue(potal_paired_session *session, const potal_index_config *cfg,
+    const uint32_t *resident_k, size_t count, uint64_t *written);
 potal_status potal_paired_loop_ws_issue(potal_paired_session *session, const potal_paired_loop_ws *loop);
 potal_status potal_paired_acc_readback_issue(potal_paired_session *session, const potal_acc_readback *r);
 /* Requires drained prior work. Later LOOP_WS, readback, flush and close require its fence. */
@@ -750,7 +805,7 @@ potal_status potal_paired_session_cleanup(potal_paired_session *session);
 typedef struct potal_h2_weight {
     const int8_t *base;
     uint64_t k, n;                 /* original prepared matrix extents */
-    size_t ldb, bytes;             /* real row stride and accessible allocation */
+    size_t ldb, bytes;             /* logical row stride (even for INT4), allocation in bytes */
 } potal_h2_weight;
 
 typedef struct potal_h2_panel {
@@ -806,7 +861,11 @@ potal_status potal_paired_h2_close(potal_paired_session **session);
  * A software sink must supply counter with the same borrowed sink.ctx.
  * No timing or hardware claim follows from software-sink values. */
 #define POTAL_PREFETCH_OBSERVATION_TAG UINT64_C(0x504f425300000000)
+#if defined(POTAL_W4A4)
+#define POTAL_PREFETCH_OBSERVATION_CAPABILITY UINT64_C(0x504f425302200407)
+#else
 #define POTAL_PREFETCH_OBSERVATION_CAPABILITY UINT64_C(0x504f425301200007)
+#endif
 typedef potal_status (*potal_observation_counter_fn)(void *ctx,
     const potal_paired_cmd_record *record, uint64_t *value);
 
@@ -849,9 +908,17 @@ typedef struct potal_stream_config {
 } potal_stream_config;
 
 #define POTAL_STREAM_TAG UINT64_C(0x4853384800000000)
+#if defined(POTAL_W4A4)
+#define POTAL_STREAM_CAPABILITY UINT64_C(0x4853384802200403)
+#else
 #define POTAL_STREAM_CAPABILITY UINT64_C(0x4853384801200803)
+#endif
 #define POTAL_STREAM_EARLY_TAG UINT64_C(0x4853384801000000)
+#if defined(POTAL_W4A4)
+#define POTAL_STREAM_EARLY_CAPABILITY UINT64_C(0x4853384802200407)
+#else
 #define POTAL_STREAM_EARLY_CAPABILITY UINT64_C(0x4853384801200807)
+#endif
 
 typedef struct potal_stream_panel_status {
     potal_h2_ref ref;
@@ -896,7 +963,11 @@ potal_status potal_paired_stream_counters_end(potal_paired_session *,
  * Main on the other pair, and a later checked global drain before consumers.
  * Its status response acknowledges admission only. No CPU fence is omitted. */
 #define POTAL_LDB_ONLY_TAG UINT64_C(0x504f4c4400000000)
+#if defined(POTAL_W4A4)
+#define POTAL_LDB_ONLY_CAPABILITY UINT64_C(0x504f4c4402200401)
+#else
 #define POTAL_LDB_ONLY_CAPABILITY UINT64_C(0x504f4c4401200001)
+#endif
 #define POTAL_LDB_ONLY_TRACE_RESET (POTAL_LDB_ONLY_TAG | UINT64_C(0x100))
 #define POTAL_LDB_ONLY_TRACE_READ (POTAL_LDB_ONLY_TAG | UINT64_C(0x200))
 #define POTAL_LDB_ONLY_TRACE_FIELDS 28
@@ -1091,6 +1162,14 @@ potal_status potal_resident_ws_readback_encode(const potal_resident_ws_readback 
 
 potal_status potal_paired_resident_open(const potal_resident_ws_options *options,
     potal_paired_session **out);
+/* Explicit transport registration of all six owned DMA pools. The trusted
+ * callback binds synthetic spans; private outputs remain non-readable until
+ * their checked receipt completes. It must never serialize these local pointers.
+ * Partial registration on callback failure is the caller's registry cleanup. */
+typedef potal_status (*potal_resident_ws_dma_bind_fn)(void *context, uint32_t pool,
+    void *local_backing, size_t bytes, uint32_t output);
+potal_status potal_paired_resident_bind_dma(potal_paired_session *session,
+    potal_resident_ws_dma_bind_fn bind, void *context);
 potal_status potal_paired_resident_prepare(potal_paired_session *session);
 potal_status potal_paired_resident_buffer_view(potal_paired_session *session,
     potal_resident_ws_buffer which, void **data, size_t *bytes);

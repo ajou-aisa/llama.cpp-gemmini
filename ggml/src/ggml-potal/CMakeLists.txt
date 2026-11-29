@@ -15,7 +15,50 @@ option(POTAL_ENABLE_OPENMP "Add the OpenMP worker mode to potal-multicore-smoke 
 
 potal_configure_hw_params("${CMAKE_BINARY_DIR}/generated")
 
+if (GGML_POTAL_W4A4)
+    # Packed INT4 has a distinct physical ABI; retain its existing constraints.
+    file(READ "${POTAL_HW_PARAMS}" _potal_w4_header)
+    string(REPLACE "\n" "\n\n" _potal_w4_header "\n${_potal_w4_header}\n")
+    string(REPLACE ";" "<SEMICOLON>" _potal_w4_header "${_potal_w4_header}")
+    foreach(_pair IN ITEMS "DIM=32" "BANK_NUM=4" "BANK_ROWS=2048" "ACC_ROWS=512"
+            "MAX_BYTES=64" "MAX_BLOCK_LEN=4" "MAX_BLOCK_LEN_ACC=1"
+            "POTAL_SCALE_SLOT_BITS=8" "POTAL_INDEX_ENTRIES=64"
+            "POTAL_INPUT_BITS=4" "POTAL_ACC_BITS=32" "POTAL_PACKING_ABI=1" "POTAL_SP_ROW_BYTES=16")
+        string(REPLACE "=" ";" _parts "${_pair}")
+        list(GET _parts 0 _name)
+        list(GET _parts 1 _expected)
+        _potal_hw_int("${_potal_w4_header}" "${_name}" _actual)
+        if (NOT _actual EQUAL _expected)
+            message(FATAL_ERROR "PoTal W4A4 requires ${_name}=${_expected}, got ${_actual}")
+        endif()
+    endforeach()
+    _potal_hw_typedef("${_potal_w4_header}" full_t int64_t)
+    get_filename_component(_potal_w4_basename "${POTAL_HW_PARAMS}" NAME)
+    if (NOT _potal_w4_basename STREQUAL "gemmini_potal_w4a4_d32_params.h")
+        message(FATAL_ERROR "PoTal W4A4 requires gemmini_potal_w4a4_d32_params.h")
+    endif()
+    file(READ "${POTAL_HW_GENERATED_DIR}/potal_build_manifest.txt" _potal_w4_manifest)
+    string(REPLACE "precision=A8W8 elem_t=int8_t acc_t=int32_t"
+        "precision=W4A4 elem_t=int8_t(logical) acc_t=int32_t packing_abi=1 sp_row_bytes=16"
+        _potal_w4_manifest "${_potal_w4_manifest}")
+    file(WRITE "${POTAL_HW_GENERATED_DIR}/potal_build_manifest.txt" "${_potal_w4_manifest}")
+endif()
+
 add_library(potal-api STATIC potal.c)
+option(POTAL_ISSUER_DIAGNOSTICS "Compile sampled issuer CPU/raw/fence counters (no hardware changes)" OFF)
+    if (POTAL_ISSUER_DIAGNOSTICS AND NOT CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        message(FATAL_ERROR "POTAL_ISSUER_DIAGNOSTICS needs GNU or Clang cleanup attributes")
+    endif()
+    target_sources(potal-api PRIVATE trace/issuer-profile.c)
+    if (POTAL_ISSUER_DIAGNOSTICS)
+        target_compile_definitions(potal-api PUBLIC POTAL_ISSUER_DIAGNOSTICS=1)
+    endif()
+if (GGML_POTAL_W4A4)
+    target_compile_definitions(potal-api PUBLIC POTAL_W4A4=1)
+endif()
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_compile_definitions(potal-api PRIVATE _POSIX_C_SOURCE=200809L)
+endif()
 target_include_directories(potal-api PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}/include
     ${POTAL_HW_GENERATED_DIR})
@@ -34,6 +77,25 @@ endif()
 # Planned-GEMM API of potal.h (potal_stripe_session, potal_tiled_matmul_stripe)
 # on the Gemmini-compatible tiler: C++ inside, no ggml/Gemmini dependency. The
 # one owner of matmul/tiling.cpp: the GGML backend and its tests link it.
+if (NPU_PROTOCOL)
+    add_library(potal-protocol STATIC
+        potal-protocol.c protocol-address.c protocol-receiver.c protocol-session.c)
+    target_link_libraries(potal-protocol PUBLIC potal-api npu-protocol)
+    if (CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(potal-protocol PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+    set_target_properties(potal-protocol PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF POSITION_INDEPENDENT_CODE ON)
+    add_executable(potal-protocol-test matmul/protocol-session.cpp tests/potal-protocol-test.cpp
+        tests/potal-protocol-numerical.cpp tests/potal-protocol-resident.cpp tests/potal-protocol-controls.cpp)
+    target_link_libraries(potal-protocol-test PRIVATE potal-protocol)
+    target_include_directories(potal-protocol-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_compile_features(potal-protocol-test PRIVATE cxx_std_17)
+    target_compile_definitions(potal-protocol-test PRIVATE GGML_POTAL_PROTOCOL=1)
+    if (NOT CMAKE_CROSSCOMPILING)
+        add_test(NAME potal-protocol-test COMMAND potal-protocol-test)
+    endif()
+endif()
+
 add_library(potal-tiled-api STATIC
     matmul/tiling.cpp
     matmul/tiling.hpp
@@ -63,6 +125,24 @@ target_compile_features(potal-scale-window-test PRIVATE cxx_std_17)
 if (NOT CMAKE_CROSSCOMPILING)
     add_test(NAME potal-scale-window-test COMMAND potal-scale-window-test)
 endif()
+    add_executable(potal-index-window-test tests/potal-index-window-test.c)
+    target_link_libraries(potal-index-window-test PRIVATE potal-api)
+    set_target_properties(potal-index-window-test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+    add_executable(potal-index-window-bench tests/potal-index-window-bench.c)
+    target_link_libraries(potal-index-window-bench PRIVATE potal-api)
+    set_target_properties(potal-index-window-bench PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+    if (NOT CMAKE_CROSSCOMPILING)
+        add_test(NAME potal-index-window-test COMMAND potal-index-window-test)
+    endif()
+    if (POTAL_ISSUER_DIAGNOSTICS)
+        add_executable(potal-issuer-profile-test tests/potal-issuer-profile-test.c)
+        target_link_libraries(potal-issuer-profile-test PRIVATE potal-api)
+        set_target_properties(potal-issuer-profile-test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+        if (NOT CMAKE_CROSSCOMPILING)
+            add_test(NAME potal-issuer-profile-test COMMAND potal-issuer-profile-test)
+            add_test(NAME potal-issuer-profile-disabled-test COMMAND potal-issuer-profile-test --disabled)
+        endif()
+    endif()
 add_executable(potal-attention-api-test tests/potal-attention-api-test.c)
 target_link_libraries(potal-attention-api-test PRIVATE potal-api)
 set_target_properties(potal-attention-api-test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
@@ -183,12 +263,8 @@ endif()
 # (cmake/ggml-gemmini-options.cmake) and the unmodified Gemmini sources below:
 # GGML_GEMMINI_ACTIVATION_QUANT = EXSIA|TENSOR|TOKEN|BLOCK|STRIPE,
 # GGML_GEMMINI_ENABLE_RMD = ON|OFF. Only combinations PoTal cannot execute are refused.
-if (NOT GGML_GEMMINI_ACTIVATION_BITS STREQUAL "8" OR NOT GGML_GEMMINI_WEIGHT_BITS STREQUAL "8")
-    message(FATAL_ERROR "GGML_POTAL is A8W8: GGML_GEMMINI_ACTIVATION_BITS=8 and GGML_GEMMINI_WEIGHT_BITS=8 required "
-                        "(got ${GGML_GEMMINI_ACTIVATION_BITS}/${GGML_GEMMINI_WEIGHT_BITS})")
-endif()
 if (NOT GGML_GEMMINI_BLOCK_SIZE STREQUAL "32")
-    message(FATAL_ERROR "GGML_POTAL: GGML_GEMMINI_BLOCK_SIZE must be 32, the Q8_HP1 scale block (got ${GGML_GEMMINI_BLOCK_SIZE})")
+    message(FATAL_ERROR "GGML_POTAL: GGML_GEMMINI_BLOCK_SIZE must be 32 (got ${GGML_GEMMINI_BLOCK_SIZE})")
 endif()
 # Execution modes (matmul/options.hpp): FULL runs every activation algorithm
 # and, under RMD, the CPU (cpu_direct) residual; STRIPE_PIPELINE runs EXSIA
@@ -217,6 +293,16 @@ endif()
 # overrides it per process (matmul/options.hpp). Takes effect only in
 # STRIPE_PIPELINE with compensation=ON; OFF keeps the serial Main then Residual GEMMs.
 option(GGML_POTAL_PAIRED_AUTO "STRIPE_PIPELINE: run each stripe's Main and Residual GEMMs as one paired execution" OFF)
+if (GGML_POTAL_W4A4 AND
+    (NOT _POTAL_ACTIVATION_QUANT STREQUAL "EXSIA" OR
+     NOT GGML_GEMMINI_EXSIA_SIGMA STREQUAL "2" OR
+     NOT GGML_GEMMINI_EXSIA_STRIPE_ANCHOR STREQUAL "3" OR
+     NOT GGML_GEMMINI_ENABLE_RMD OR
+     NOT GGML_GEMMINI_DEFAULT_MATMUL_MODE STREQUAL "STRIPE_PIPELINE" OR
+     NOT GGML_GEMMINI_DEFAULT_RMD_BACKEND STREQUAL "WS" OR
+     NOT GGML_POTAL_PAIRED_AUTO))
+    message(FATAL_ERROR "PoTal W4A4 requires EXSIA sigma2 Top-3, RMD ON, STRIPE_PIPELINE, WS residual, PAIRED_AUTO ON")
+endif()
 option(POTAL_PLANNING_DIAGNOSTICS "Compile Planning timers and ordinary new/delete call accounting" OFF)
 if (POTAL_PLANNING_DIAGNOSTICS AND
     (NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR NOT CMAKE_SYSTEM_NAME STREQUAL "Linux"))
@@ -269,8 +355,8 @@ set(POTAL_BACKEND_SOURCES
     matmul/stripe.hpp
     matmul/weight_cache.cpp
     matmul/weight_cache.hpp
-    quants/weight/hp1/hp1.cpp
-    quants/weight/hp1/hp1.hpp
+    quants/weight/mxint/mxint.cpp
+    quants/weight/mxint/mxint.hpp
     residual/stripe-residual.cpp
     residual/stripe-residual.hpp
     trace/hw-window.cpp
@@ -322,10 +408,20 @@ set(POTAL_PRIVATE_INCLUDES
 if (GGML_GEMMINI_ENABLE_OPENMP)
     find_package(OpenMP REQUIRED COMPONENTS CXX)
 endif()
+if (NPU_PROTOCOL)
+    list(APPEND POTAL_BACKEND_SOURCES matmul/protocol-session.cpp)
+endif()
 function(potal_add_backend_settings target)
     target_include_directories(${target} PRIVATE ${POTAL_PRIVATE_INCLUDES})
     target_compile_definitions(${target} PRIVATE ${POTAL_LOG_DEFINITIONS})
     target_compile_features(${target} PRIVATE cxx_std_17)
+    if (NPU_PROTOCOL)
+        target_compile_definitions(${target} PRIVATE GGML_POTAL_PROTOCOL=1)
+        target_link_libraries(${target} PRIVATE potal-protocol)
+    endif()
+    if (GGML_POTAL_W4A4)
+        target_compile_options(${target} PRIVATE -fno-fast-math -ffp-contract=off)
+    endif()
     target_link_libraries(${target} PRIVATE potal-tiled-api potal-api ggml-npu-profiling Threads::Threads)
     if (POTAL_PLANNING_DIAGNOSTICS)
         target_link_libraries(${target} PRIVATE potal-planning-profile)
@@ -339,6 +435,16 @@ endfunction()
 
 ggml_add_backend_library(ggml-potal ggml-potal.cpp ${POTAL_BACKEND_SOURCES})
 potal_add_backend_settings(ggml-potal)
+if (NPU_PROTOCOL)
+    add_executable(potal-protocol-ggml-test tests/potal-protocol-ggml-test.cpp)
+    target_include_directories(potal-protocol-ggml-test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_compile_features(potal-protocol-ggml-test PRIVATE cxx_std_17)
+    target_compile_definitions(potal-protocol-ggml-test PRIVATE GGML_POTAL_PROTOCOL=1)
+    target_link_libraries(potal-protocol-ggml-test PRIVATE ggml-potal ggml-base potal-protocol)
+    if (NOT CMAKE_CROSSCOMPILING)
+        add_test(NAME potal-protocol-ggml-test COMMAND potal-protocol-ggml-test)
+    endif()
+endif()
 set_source_files_properties(matmul/attention.cpp matmul/attention-hw.cpp
     PROPERTIES COMPILE_OPTIONS "-fno-fast-math")
 
@@ -348,10 +454,12 @@ target_include_directories(potal-attention-test PRIVATE ${CMAKE_CURRENT_SOURCE_D
 target_link_libraries(potal-attention-test PRIVATE ggml)
 if (NOT CMAKE_CROSSCOMPILING)
     add_test(NAME potal-attention-test COMMAND potal-attention-test)
-    add_test(NAME potal-qk-residual-test COMMAND potal-attention-test qk-policy)
-    set_tests_properties(potal-qk-residual-test PROPERTIES ENVIRONMENT "POTAL_QK_POLICY=residual")
-    add_test(NAME potal-qk-transfer-test COMMAND potal-attention-test qk-policy)
-    set_tests_properties(potal-qk-transfer-test PROPERTIES ENVIRONMENT "POTAL_QK_POLICY=residual-transfer")
+    if (NOT GGML_POTAL_W4A4)
+        add_test(NAME potal-qk-residual-test COMMAND potal-attention-test qk-policy)
+        set_tests_properties(potal-qk-residual-test PROPERTIES ENVIRONMENT "POTAL_QK_POLICY=residual")
+        add_test(NAME potal-qk-transfer-test COMMAND potal-attention-test qk-policy)
+        set_tests_properties(potal-qk-transfer-test PROPERTIES ENVIRONMENT "POTAL_QK_POLICY=residual-transfer")
+    endif()
 endif()
 
 add_executable(potal-weight-preload-test tests/potal-weight-preload-test.cpp ${POTAL_BACKEND_SOURCES})
@@ -361,6 +469,20 @@ if (NOT CMAKE_CROSSCOMPILING)
     add_test(NAME potal-weight-preload-test COMMAND potal-weight-preload-test)
     set_tests_properties(potal-weight-preload-test PROPERTIES
         ENVIRONMENT "GGML_POTAL_HART_ROLES=OFF;GGML_POTAL_STRICT_ISSUER=OFF")
+endif()
+
+if (GGML_POTAL_W4A4)
+    add_executable(potal-weight-pack-test tests/potal-weight-pack-test.cpp ${POTAL_BACKEND_SOURCES})
+    potal_add_backend_settings(potal-weight-pack-test)
+    target_compile_definitions(potal-weight-pack-test PRIVATE GGML_GEMMINI_TESTING)
+    target_link_libraries(potal-weight-pack-test PRIVATE ggml)
+    add_executable(potal-plan-deps-test tests/potal-plan-deps-test.cpp ${POTAL_BACKEND_SOURCES})
+    potal_add_backend_settings(potal-plan-deps-test)
+    target_link_libraries(potal-plan-deps-test PRIVATE ggml)
+    if (NOT CMAKE_CROSSCOMPILING)
+        add_test(NAME potal-weight-pack-test COMMAND potal-weight-pack-test)
+        add_test(NAME potal-plan-deps-test COMMAND potal-plan-deps-test)
+    endif()
 endif()
 
 if (POTAL_E4B2_TESTS AND CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv")
@@ -438,10 +560,10 @@ endif()
 
 # Hardware-free checks (host and target): tile selection against the gemmini.h
 # tiled_matmul_auto policy, tiled execution on an RTL-semantics emulator
-# against the independent integer golden, HP1 validation/unpacking, the
+# against the independent integer golden, MXINT validation/unpacking, the
 # activation dispatcher of the configured GGML_GEMMINI_ACTIVATION_QUANT, the
 # Tensor/Token/Stripe/ExSIA/Block + block routes, the compensation switch,
-# F32 reconstruction and the F32 x Q8_HP1 GGML contract.
+# F32 reconstruction and the F32 x MXINT8 GGML contract.
 add_executable(potal-tiling-unit-test tests/potal-tiling-unit-test.cpp ${POTAL_BACKEND_SOURCES})
 potal_add_backend_settings(potal-tiling-unit-test)
 target_link_libraries(potal-tiling-unit-test PRIVATE ggml)
@@ -556,7 +678,7 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
         "-Wl,--wrap=_ZNSt6chrono3_V212steady_clock3nowEv")
 endif()
 
-# Benchmark (host and target, not a test): Q8_HP1 weight preparation cost per
+# Benchmark (host and target, not a test): MXINT8 weight preparation cost per
 # stage and with the backend's weight cache, synthetic or from a GGUF (--gguf).
 # GGML_GEMMINI_TESTING enables the Gemmini reader's call counters in this target only.
 add_executable(potal-weight-prep-bench tests/potal-weight-prep-bench.cpp ${POTAL_BACKEND_SOURCES})
@@ -565,7 +687,7 @@ target_compile_definitions(potal-weight-prep-bench PRIVATE GGML_GEMMINI_TESTING)
 target_link_libraries(potal-weight-prep-bench PRIVATE ggml)
 
 # Benchmark (host and target, not a test): one stripe's residual merge, the
-# prepared HP1 merge against the Gemmini checked merge it replaced, on a real
+# prepared MXINT merge against the Gemmini checked merge it replaced, on a real
 # correction (EXSIA, RMD ON); merge time, reader validations per merge
 # (GGML_GEMMINI_TESTING counters, this target only) and bitwise agreement.
 add_executable(potal-residual-merge-bench tests/potal-residual-merge-bench.cpp ${POTAL_BACKEND_SOURCES})
@@ -587,12 +709,12 @@ if (CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv")
     target_include_directories(potal-ggml-smoke PRIVATE ${POTAL_HW_GENERATED_DIR})
     target_link_libraries(potal-ggml-smoke PRIVATE ggml)
 
-    # FireSim: F32 x Q8_HP1 MUL_MAT graphs through the routed, tiled PoTal path,
+    # FireSim: F32 x MXINT8 MUL_MAT graphs through the routed, tiled PoTal path,
     # checked element-exactly against the CPU integer golden, plus generation
     # wrap and DMA buffer reallocation. Golden helpers come from the backend sources.
-    add_executable(potal-hp1-smoke tests/potal-hp1-smoke.cpp ${POTAL_BACKEND_SOURCES})
-    potal_add_backend_settings(potal-hp1-smoke)
-    target_link_libraries(potal-hp1-smoke PRIVATE ggml)
+    add_executable(potal-mxint-smoke tests/potal-mxint-smoke.cpp ${POTAL_BACKEND_SOURCES})
+    potal_add_backend_settings(potal-mxint-smoke)
+    target_link_libraries(potal-mxint-smoke PRIVATE ggml)
 
     # FireSim: STRIPE_PIPELINE MUL_MAT graphs (ExSIA, Main and Residual GEMMs on
     # the hart-0 issuer), checked element-exactly against a CPU golden built
@@ -615,4 +737,16 @@ if (CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv")
     potal_add_backend_settings(potal-paired-smoke)
     target_include_directories(potal-paired-smoke PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     target_link_libraries(potal-paired-smoke PRIVATE ggml)
+endif()
+
+if (GGML_POTAL_W4A4)
+    include(tests/w4a4.cmake)
+endif()
+    # CPU metadata and recording-path measurements; no hardware transport.
+    add_executable(potal-issuer-prepared-bench tests/potal-issuer-prepared-bench.cpp ${POTAL_BACKEND_SOURCES})
+    potal_add_backend_settings(potal-issuer-prepared-bench)
+    target_link_libraries(potal-issuer-prepared-bench PRIVATE ggml)
+if (NOT CMAKE_CROSSCOMPILING)
+    add_test(NAME potal-issuer-prepared-test COMMAND potal-issuer-prepared-bench all 1)
+    add_test(NAME potal-issuer-recording-test COMMAND potal-issuer-prepared-bench issuer 2)
 endif()

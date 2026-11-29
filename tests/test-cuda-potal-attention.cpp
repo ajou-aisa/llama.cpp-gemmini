@@ -1,5 +1,5 @@
 #include "../ggml/src/ggml-npu-common/evaluation/cuda-exact/ggml-cuda-potal-attention.h"
-#include "../ggml/src/ggml-npu-common/quantization/common/hp1_scu.hpp"
+#include "../ggml/src/ggml-npu-common/quantization/common/mxint_scu.hpp"
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace hp1 = ggml::npu::quants::hp1;
+namespace mxint = ggml::npu::quants::mxint;
 using fragment = ggml_cuda_potal_attention_fragment;
 using handle = std::unique_ptr<ggml_cuda_potal_attention_weights, decltype(&ggml_cuda_potal_attention_destroy)>;
 
@@ -25,7 +25,7 @@ static size_t check_case(unsigned bits, size_t rows, size_t columns, size_t k, b
         low[i] = int(random()%(2*bound))-bound;
         high[i] = int(random()%(2*bound))-bound;
     }
-    constexpr std::array<uint32_t, 8> shifts{0, 1, 7, 15, 31, 32, 32767, hp1::zero_carrier};
+    constexpr std::array<uint32_t, 8> shifts{0, 1, 7, 15, 31, 32, 32767, mxint::zero_carrier};
     std::vector<uint32_t> carriers(k/32*columns);
     for (auto & carrier : carriers) carrier = shifts[random()%shifts.size()];
     handle w(ggml_cuda_potal_attention_create(low.data(), high.data(), carriers.data(), columns, k, bits),
@@ -65,7 +65,7 @@ static size_t check_case(unsigned bits, size_t rows, size_t columns, size_t k, b
                     const size_t original = compact ? maps[f].original_k[lane] : begin+lane;
                     raw += int32_t(activations[row*stride+begin+lane])*weights[original*columns+first+col];
                 }
-                acc = hp1::accumulate(acc, hp1::apply_validated(raw, carriers[original_block*columns+first+col]));
+                acc = mxint::accumulate(acc, mxint::apply_validated(raw, carriers[original_block*columns+first+col]));
             }
             expected[row*width+col] = acc;
         }

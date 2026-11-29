@@ -12,6 +12,32 @@ namespace {
 using clock_type = std::chrono::steady_clock;
 
 constexpr size_t DIM = POTAL_HW_DIM;
+#if defined(POTAL_W4A4)
+
+// Bound the whole public operand before computing any tile-origin pointer.
+// Row stride and useful width here are bytes, after packed-width conversion.
+uint64_t operand_span(size_t rows, size_t width, size_t stride) {
+    constexpr uint64_t limit = UINT64_C(1) << 32;
+    if (!rows || !width || stride < width || width > limit || stride > UINT32_MAX ||
+        rows - 1 > (limit - width) / stride) return 0;
+    return (rows - 1) * stride + width;
+}
+
+bool operands_ok(size_t m, size_t n, size_t k, const int8_t *a, const int8_t *b, int32_t *c,
+                 size_t lda, size_t ldb, size_t ldc) {
+    if ((lda & 1) || (ldb & 1) || ldc > UINT32_MAX / sizeof(int32_t)) return false;
+    const uint64_t ab = operand_span(m, k / 2 + k % 2, lda / 2);
+    const uint64_t bb = operand_span(k, n / 2 + n % 2, ldb / 2);
+    if (n > UINT32_MAX / sizeof(int32_t)) return false;
+    const uint64_t cb = operand_span(m, n * sizeof(int32_t), ldc * sizeof(int32_t));
+    const uintptr_t ap = (uintptr_t)a, bp = (uintptr_t)b, cp = (uintptr_t)c;
+    return a && b && c && ab && bb && cb &&
+        ap % POTAL_HW_MAX_BYTES == 0 && bp % POTAL_HW_MAX_BYTES == 0 &&
+        cp % (DIM * sizeof(int32_t)) == 0 &&
+        ab <= UINTPTR_MAX - ap && bb <= UINTPTR_MAX - bp && cb <= UINTPTR_MAX - cp &&
+        !(cp < ap + ab && ap < cp + cb) && !(cp < bp + bb && bp < cp + cb);
+}
+#endif
 
 double seconds_since(clock_type::time_point t0) {
     return std::chrono::duration<double>(clock_type::now() - t0).count();
@@ -312,6 +338,9 @@ potal_status potal_tiled_matmul(size_t dim_I, size_t dim_J, size_t dim_K,
     uint32_t passes_per_block = 0;
     if (session.ops == nullptr || A == nullptr || B == nullptr || C == nullptr || dim_I == 0 || dim_J == 0 ||
         dim_K == 0 || stride_A < dim_K || stride_B < dim_J || stride_C < dim_J ||
+#if defined(POTAL_W4A4)
+        !operands_ok(dim_I, dim_J, dim_K, A, B, C, stride_A, stride_B, stride_C) ||
+#endif
         check_scales(dim_J, dim_K, scales, &passes_per_block) != POTAL_OK) {
         return fail(r, POTAL_ERR_INVALID_ARGUMENT, "request", false);
     }
@@ -415,8 +444,13 @@ potal_status potal_tiled_matmul_outer(size_t dim_I, size_t dim_J, size_t dim_K,
                 const size_t pad_J = j0 == J0 - 1 ? padding_J : 0;
                 const size_t pad_K = k0 == K0 - 1 ? padding_K : 0;
 
+#if defined(POTAL_W4A4)
+                const int8_t * a = A + (i0 * tile_I * DIM * stride_A + k0 * tile_K * DIM) / 2;
+                const int8_t * b = B + (k0 * tile_K * DIM * stride_B + j0 * tile_J * DIM) / 2;
+#else
                 const int8_t * a = A + i0 * tile_I * DIM * stride_A + k0 * tile_K * DIM;
                 const int8_t * b = B + k0 * tile_K * DIM * stride_B + j0 * tile_J * DIM;
+#endif
 
                 // PoTal: carriers of this chunk's first scale block and J tile group.
                 const uint32_t * carriers =
