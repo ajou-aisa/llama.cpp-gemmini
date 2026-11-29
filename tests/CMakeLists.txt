@@ -464,8 +464,6 @@ endif()
 add_test(NAME test-gemmini-weight-reader-callers
     COMMAND ${CMAKE_COMMAND} -P ${CMAKE_CURRENT_SOURCE_DIR}/test-gemmini-weight-reader-callers.cmake)
 
-set(_GGML_GEMMINI_BUILD_DEQUANT_FP_TARGET TRUE)
-if (_GGML_GEMMINI_BUILD_DEQUANT_FP_TARGET)
 set(_GGML_GEMMINI_DEQUANT_FP_TARGET gemmini_native_dequant_fp)
 llama_build_and_test(
     test-gemmini-native-dequant-fp.cpp
@@ -498,8 +496,6 @@ if (GGML_GEMMINI_DEQUANT_FP_TEST)
     endif()
 endif()
 unset(_GGML_GEMMINI_DEQUANT_FP_TARGET)
-endif()
-unset(_GGML_GEMMINI_BUILD_DEQUANT_FP_TARGET)
 
 add_executable(test-gemmini-act-quant-i32-saturation
     test-gemmini-act-quant-i32-saturation.cpp
@@ -758,7 +754,7 @@ set(_GGML_GEMMINI_EXSIA_CASES
 if (_GGML_GEMMINI_ACTIVATION_BITS_VALUE EQUAL 8 AND
     _GGML_GEMMINI_WEIGHT_BITS_VALUE EQUAL 8)
     list(APPEND _GGML_GEMMINI_EXSIA_CASES
-        rmd-routes q8-srmd-software-ws hp1-srmd-software-ws
+        rmd-routes q8-srmd-software-ws mxint-srmd-software-ws
         rmd-direct-parity rmd-gather)
 endif()
 foreach(_case IN LISTS _GGML_GEMMINI_EXSIA_CASES)
@@ -1310,7 +1306,7 @@ add_compile_definitions(
     GGML_GEMMINI_ACT_QUANT_METRICS=${GGML_GEMMINI_ACT_QUANT_METRICS}
     GGML_GEMMINI_RESIDUAL_METRICS=${GGML_GEMMINI_RESIDUAL_METRICS})
 
-# POTAL: the real GPT-2 Q8_HP1 GGUF through the production model loader (buffer
+# POTAL: the real GPT-2 MXINT8 GGUF through the production model loader (buffer
 # placement only; no graph is computed). Skipped (77) when the model is absent.
 if (GGML_POTAL)
     add_executable(potal-gguf-load-test test-potal-gguf-load.cpp)
@@ -1324,12 +1320,12 @@ endif()
 
 # CUDA kernels used by the opt-in Gemmini host-graph path.
 if (GGML_GEMMINI_CUDA_CPU_EXACT)
-    foreach(_target test-cuda-cpu-exact-graph test-cuda-hp1-scu test-cuda-potal-attention test-potal-sensitivity)
+    foreach(_target test-cuda-cpu-exact-graph test-cuda-mxint-scu test-cuda-potal-attention test-potal-sensitivity)
         add_executable(${_target} ${_target}.cpp)
         target_compile_features(${_target} PRIVATE cxx_std_17)
         target_compile_definitions(${_target} PRIVATE ${GGML_GEMMINI_COMPILE_DEFS}
             TEST_CPU_EXACT_FLOAT=0
-            TEST_CPU_EXACT_HP1=$<STREQUAL:${GGML_GEMMINI_ACTIVATION_QUANT},EXSIA>
+            TEST_CPU_EXACT_MXINT=$<STREQUAL:${GGML_GEMMINI_ACTIVATION_QUANT},EXSIA>
             EVALUATION_EXACT_COMPUTE="${GGML_GEMMINI_COMPUTE_TYPE}"
             EVALUATION_EXACT_ACTIVATION="${GGML_GEMMINI_ACTIVATION_QUANT}"
             EVALUATION_EXACT_BITS=${GGML_GEMMINI_ACTIVATION_BITS}
@@ -1340,8 +1336,8 @@ if (GGML_GEMMINI_CUDA_CPU_EXACT)
         add_test(NAME ${_target} COMMAND ${_target})
     endforeach()
     add_test(NAME test-potal-sensitivity-invalid COMMAND test-potal-sensitivity 4)
-    add_test(NAME test-cuda-hp1-scu-graph
-        COMMAND ${CMAKE_COMMAND} -E env GGML_GEMMINI_HP1_SCU=1 $<TARGET_FILE:test-cuda-cpu-exact-graph>)
+    add_test(NAME test-cuda-mxint-scu-graph
+        COMMAND ${CMAKE_COMMAND} -E env GGML_GEMMINI_MXINT_SCU=1 $<TARGET_FILE:test-cuda-cpu-exact-graph>)
 endif()
 if (GGML_GEMMINI_CUDA_RTN OR GGML_GEMMINI_CUDA_RTN_ATTENTION)
     add_executable(test-cuda-rtn test-cuda-rtn.cpp)

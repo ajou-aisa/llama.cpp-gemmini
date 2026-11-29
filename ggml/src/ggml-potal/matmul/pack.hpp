@@ -30,8 +30,9 @@ struct mul_mat_shape {
     int64_t k;
 };
 
-// I8 MUL_MAT contract (ops.hpp check_op dispatches here for non-HP1 weights). require_data additionally demands allocated src/dst data
-// (graph_compute). On success fills *shape when it is not null.
+// Raw I8 MUL_MAT admission. INT4 builds reject before buffer access or shape writes.
+// INT8 builds require allocated src/dst data when require_data is true
+// (graph_compute), and fill *shape on success when it is not null.
 ggml_potal_reject check_mul_mat(const ggml_tensor * op, bool require_data, mul_mat_shape * shape);
 
 // The functions below need a tensor that passed check_mul_mat(.., true, ..).

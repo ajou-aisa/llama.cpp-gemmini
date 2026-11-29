@@ -136,7 +136,7 @@ __global__ void integer_tiles(const int32_t * a, const void * weights, int32_t *
 
 // Retain the reference's integer dot boundaries, F64 scale rounding and addition order.
 // Only final sums cross the device boundary, instead of every K fragment.
-__global__ void hp1_accumulate_kernel(const int32_t * a, const uint8_t * w, const double * scales,
+__global__ void mxint_accumulate_kernel(const int32_t * a, const uint8_t * w, const double * scales,
     double * output, unsigned rows, unsigned columns, unsigned k, unsigned tile_k, unsigned bits) {
     __shared__ int av[8][8], wv[16][8];
     const unsigned t=threadIdx.y*16+threadIdx.x;
@@ -310,7 +310,7 @@ bool int_dot(const int32_t * a, const void * w, unsigned bits, size_t rows, size
             rows <= 128 && cols <= GGML_CUDA_CPU_EXACT_MAX_COLUMNS && k <= UINT32_MAX,
             "Invalid CUDA integer dot shape");
         require(!bits || ((bits == 4 || bits == 8) && k % 32 == 0 && (fragment == 16 || fragment == 32)),
-            "Invalid native HP1 dot profile");
+            "Invalid native MXINT dot profile");
         const size_t an = product(rows, k), wn = product(cols, k), fragments = (k + fragment - 1) / fragment;
         const size_t cn = product(product(rows, cols), fragments);
         require(an <= max_elements && wn <= max_elements && cn <= max_elements && fragments <= 65535,
@@ -346,12 +346,12 @@ bool ggml_cuda_cpu_exact_int_dot(const int32_t * a, const int32_t * w,
     size_t rows, size_t cols, size_t k, size_t fragment, int32_t * output) {
     return int_dot(a, w, 0, rows, cols, k, fragment, output);
 }
-bool ggml_cuda_cpu_exact_hp1_dot(const int32_t * a, const void * w, unsigned bits,
+bool ggml_cuda_cpu_exact_mxint_dot(const int32_t * a, const void * w, unsigned bits,
     size_t rows, size_t cols, size_t k, size_t fragment, int32_t * output) {
-    if (bits != 4 && bits != 8) { error_text = "HP1 requires 4-bit or 8-bit weights"; return false; }
+    if (bits != 4 && bits != 8) { error_text = "MXINT requires 4-bit or 8-bit weights"; return false; }
     return int_dot(a, w, bits, rows, cols, k, fragment, output);
 }
-bool ggml_cuda_cpu_exact_hp1_accumulate(const int32_t * a, const void * w, const double * scales,
+bool ggml_cuda_cpu_exact_mxint_accumulate(const int32_t * a, const void * w, const double * scales,
     unsigned bits, size_t rows, size_t cols, size_t k, size_t tile_k, double * output) {
     error_text.clear();
     auto & ctx=state();
@@ -360,9 +360,9 @@ bool ggml_cuda_cpu_exact_hp1_accumulate(const int32_t * a, const void * w, const
     try {
         require(a && w && scales && output && rows && cols && k && k%32==0 &&
             (bits==4 || bits==8) && rows<=128 && cols<=GGML_CUDA_CPU_EXACT_MAX_COLUMNS &&
-            k<=UINT32_MAX && tile_k<=UINT32_MAX && tile_k%16==0,"Invalid fused HP1 dot shape");
+            k<=UINT32_MAX && tile_k<=UINT32_MAX && tile_k%16==0,"Invalid fused MXINT dot shape");
         const size_t an=product(rows,k), wn=product(cols,k), cn=product(rows,cols);
-        require(an<=max_elements && wn<=max_elements && cn<=max_elements,"Fused HP1 tile exceeds limits");
+        require(an<=max_elements && wn<=max_elements && cn<=max_elements,"Fused MXINT tile exceeds limits");
         for (size_t i=0;i<an;++i) require(a[i]>=-128 && a[i]<=127,"Activation code outside INT8 range");
         ctx.prepare();
         ctx.accumulations.resize(cn);
@@ -370,7 +370,7 @@ bool ggml_cuda_cpu_exact_hp1_accumulate(const int32_t * a, const void * w, const
         ctx.w.upload(w,wn/32*(bits==4?24:40),ctx.stream);
         ctx.scales.upload(scales,wn/32*sizeof(double),ctx.stream);
         ctx.c.reserve(cn*sizeof(double));
-        hp1_accumulate_kernel<<<dim3((cols+15)/16,(rows+7)/8),dim3(16,8),0,ctx.stream>>>(
+        mxint_accumulate_kernel<<<dim3((cols+15)/16,(rows+7)/8),dim3(16,8),0,ctx.stream>>>(
             static_cast<const int32_t *>(ctx.a.data),static_cast<const uint8_t *>(ctx.w.data),
             static_cast<const double *>(ctx.scales.data),static_cast<double *>(ctx.c.data),
             rows,cols,k,tile_k,bits);
@@ -387,7 +387,7 @@ uint64_t ggml_cuda_cpu_exact_int_launches() { return integer_calls.load(); }
 uint64_t ggml_cuda_cpu_exact_residual_launches() { return residual_calls.load(); }
 uint64_t ggml_cuda_cpu_exact_attention_calls() { return attention_calls.load(); }
 
-ggml_cuda_residual_status ggml_cuda_cpu_exact_hp1_residual(const void * weights, size_t bytes,
+ggml_cuda_residual_status ggml_cuda_cpu_exact_mxint_residual(const void * weights, size_t bytes,
     unsigned bits, size_t rows, size_t cols, size_t k, const uint32_t * offsets,
     const ggml_cuda_residual_event * events, size_t event_count, int64_t * output) {
     error_text.clear();
@@ -397,9 +397,9 @@ ggml_cuda_residual_status ggml_cuda_cpu_exact_hp1_residual(const void * weights,
     try {
         require(weights && offsets && output && (events || !event_count) && rows && cols && k &&
             rows < UINT32_MAX && cols <= UINT32_MAX && k <= UINT32_MAX && event_count <= UINT32_MAX &&
-            k % 32 == 0 && (bits == 4 || bits == 8), "Invalid HP1 residual shape");
-        require(bytes == product(product(cols, k / 32), bits == 4 ? 24 : 40), "Invalid HP1 residual weight size");
-        require(offsets[0] == 0 && offsets[rows] == event_count, "Invalid HP1 residual offsets");
+            k % 32 == 0 && (bits == 4 || bits == 8), "Invalid MXINT residual shape");
+        require(bytes == product(product(cols, k / 32), bits == 4 ? 24 : 40), "Invalid MXINT residual weight size");
+        require(offsets[0] == 0 && offsets[rows] == event_count, "Invalid MXINT residual offsets");
         for (size_t row = 0; row < rows; ++row) {
             require(offsets[row] <= offsets[row + 1] && offsets[row + 1] <= event_count, "Invalid residual row offsets");
             for (size_t e = offsets[row]; e < offsets[row + 1]; ++e)

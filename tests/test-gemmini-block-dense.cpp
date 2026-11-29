@@ -97,7 +97,7 @@ bool native_q8_h0() {
     return report("native_q8_h0", status, output, 32.0 * 0.5 - 32.0 * 2.0 * 10.0);
 }
 
-bool native_hp1_slice() {
+bool native_mxint_slice() {
     float               output = 777.0f;
     ggml_gemmini_args_t args{};
     initialize_args(args, &output);
@@ -107,19 +107,19 @@ bool native_hp1_slice() {
     }
     initialize_metadata(args, 2, {7.0f, 11.0f, 2.0f, 0.5f});
 
-    std::array<block_q8_hp1, 2> weights{};
+    std::array<block_mxint8, 2> weights{};
     std::fill(std::begin(weights[0].qs), std::end(weights[0].qs), int8_t{1});
     std::fill(std::begin(weights[1].qs), std::end(weights[1].qs), int8_t{-1});
     weights[0].channel_scale   = 0.25f;
     weights[1].channel_scale   = 2.0f;
-    args.weight_format         = Format::q8_hp1;
-    args.q8_hp1_blocks         = weights.data();
-    args.q8_hp1_block_count    = weights.size();
-    args.q8_hp1_blocks_per_row = 2;
+    args.weight_format         = Format::mxint8;
+    args.mxint8_blocks         = weights.data();
+    args.mxint8_block_count    = weights.size();
+    args.mxint8_blocks_per_row = 2;
     args.native_weight_bytes   = sizeof(weights);
 
     const MatmulStatus status = run(args);
-    return report("native_hp1_slice", status, output, 32.0 * 0.25 * 2.0 - 32.0 * 2.0 * 0.5);
+    return report("native_mxint_slice", status, output, 32.0 * 0.25 * 2.0 - 32.0 * 2.0 * 0.5);
 }
 
 bool baseline_scalar_bias() {
@@ -274,23 +274,23 @@ bool native_q4(Format format, const char * scenario) {
     initialize_metadata(args, 1, {1.0f, 10.0f});
 
     std::array<block_q4_h0, 2>  h0{};
-    std::array<block_q4_hp1, 2> hp1{};
+    std::array<block_mxint4, 2> mxint{};
     std::memset(h0[0].qs, 0x99, sizeof(h0[0].qs));
     std::memset(h0[1].qs, 0x77, sizeof(h0[1].qs));
-    std::memset(hp1[0].qs, 0x99, sizeof(hp1[0].qs));
-    std::memset(hp1[1].qs, 0x77, sizeof(hp1[1].qs));
+    std::memset(mxint[0].qs, 0x99, sizeof(mxint[0].qs));
+    std::memset(mxint[1].qs, 0x77, sizeof(mxint[1].qs));
     h0[0].d              = ggml_fp32_to_fp16(0.5f);
     h0[1].d              = ggml_fp32_to_fp16(2.0f);
-    hp1[0].channel_scale = 0.5f;
-    hp1[1].channel_scale = 2.0f;
+    mxint[0].channel_scale = 0.5f;
+    mxint[1].channel_scale = 2.0f;
 
     args.weight_format = format;
     if (format == Format::q4_h0) {
         args.q4_h0_blocks        = h0.data();
         args.native_weight_bytes = sizeof(h0);
     } else {
-        args.q4_hp1_blocks       = hp1.data();
-        args.native_weight_bytes = sizeof(hp1);
+        args.mxint4_blocks       = mxint.data();
+        args.native_weight_bytes = sizeof(mxint);
     }
     args.native_block_count    = 2;
     args.native_blocks_per_row = 2;
@@ -303,12 +303,12 @@ bool native_q4(Format format, const char * scenario) {
 
 int main() {
 #if GGML_GEMMINI_ACTIVATION_BITS == 8 && GGML_GEMMINI_WEIGHT_BITS == 8
-    return native_q8_h0() && native_hp1_slice() && external_unpacked_h1() &&
+    return native_q8_h0() && native_mxint_slice() && external_unpacked_h1() &&
                    baseline_scalar_bias() && baseline_channel() && invalid_metadata_is_atomic()
                ? 0
                : 1;
 #elif GGML_GEMMINI_ACTIVATION_BITS == 4 && GGML_GEMMINI_WEIGHT_BITS == 4
-    return native_q4(Format::q4_h0, "native_q4_h0") && native_q4(Format::q4_hp1, "native_q4_hp1")
+    return native_q4(Format::q4_h0, "native_q4_h0") && native_q4(Format::mxint4, "native_mxint4")
                ? 0
                : 1;
 #else

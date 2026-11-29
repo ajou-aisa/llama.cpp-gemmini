@@ -3,14 +3,21 @@
 // their Index Windows (paired-auto.hpp). No RoCC command, no hardware access.
 
 #include "paired-auto.hpp"
+#ifdef GGML_POTAL_PROTOCOL
+#include "protocol-session.hpp"
+#endif
+#if defined(POTAL_W4A4)
+#include "include/potal-int4.h"
+#endif
 #include "trace/hw-window.hpp"
 #include "trace/timeline.hpp"
+#include "trace/issuer-profile.h"
 
 #if defined(POTAL_PLANNING_DIAGNOSTICS)
 #include "planning-profile.hpp"
 #endif
 
-#include "../../ggml-npu-common/quantization/common/hp1_scu.hpp"
+#include "../../ggml-npu-common/quantization/common/mxint_scu.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -757,7 +764,24 @@ potal_paired_status potal_make_execution_plan(const potal_paired_tile_plan & til
 
     // The ACC1 chain of every J group: first / last (panel, window) with residual work.
     size_t first_panel = no_index, first_window = no_index, last_panel = no_index, last_window = no_index;
+#if defined(POTAL_W4A4)
+    size_t windows = 0, entries = 0;
+    bool sized = true;
+#endif
     for (const potal_paired_k_panel & panel : tile.panels) {
+#if defined(POTAL_W4A4)
+        sized = sized && add(windows, panel.windows.size(), windows);
+        for (const potal_paired_index_window & window : panel.windows) {
+            // Count emitted entries, including filler before the last fragment.
+            // Malformed geometry is still handled by the ordinary builder/validator.
+            size_t count = 0;
+            sized = sized && window.fragment_begin < window.fragment_end &&
+                    window.fragment_end <= tile.fragments.size() &&
+                    mul(window.fragment_end - window.fragment_begin - 1, D, count) &&
+                    add(count, tile.fragments[window.fragment_end - 1].count, count) &&
+                    add(entries, count, entries);
+        }
+#endif
         if (panel.windows.empty()) {
             continue;
         }
@@ -768,9 +792,35 @@ potal_paired_status potal_make_execution_plan(const potal_paired_tile_plan & til
         last_panel  = panel.index;
         last_window = panel.windows.size() - 1;
     }
+#if defined(POTAL_W4A4)
+    // Each residency emits six ops and three transitions; each residual
+    // window adds five ops. ACC0 and, when present, ACC1 complete once per J.
+    // These are capacity hints only: leave unsafe sizes to the existing path.
+    size_t residencies = 0, scales = 0, transitions = 0, ops = 0, residual_ops = 0, completes = 0;
+    if (sized && mul(tile.j_groups, tile.k_panels, residencies) &&
+        mul(tile.j_groups, windows, windows) &&
+        add(residencies, windows, scales) && mul(residencies, 3, transitions) &&
+        mul(residencies, 6, ops) && mul(windows, 5, residual_ops) &&
+        add(ops, residual_ops, ops) && mul(tile.j_groups, first_panel != no_index ? 2 : 1, completes) &&
+        add(ops, completes, ops) &&
+        ops <= b.plan.ops.max_size() && entries <= b.plan.index_entries.max_size() &&
+        scales <= b.plan.scale_windows.max_size() && residencies <= b.plan.residencies.max_size() &&
+        transitions <= b.plan.transitions.max_size()) {
+        b.plan.ops.reserve(ops);
+        b.plan.index_entries.reserve(entries);
+        b.plan.scale_windows.reserve(scales);
+        b.plan.residencies.reserve(residencies);
+        b.plan.transitions.reserve(transitions);
+    }
+#endif
     const size_t last_J = tile.j_tiles - (tile.j_groups - 1) * tile.tile_J;
 
     for (size_t g = 0; g < tile.j_groups; ++g) {
+#if defined(POTAL_W4A4)
+        // Every J group uses the same panel/window Index payload. Only the
+        // per-op Index header (B base, J width, buffer) changes between groups.
+        size_t entry_cursor = 0;
+#endif
         const size_t j_tiles_g = g + 1 == tile.j_groups ? last_J : tile.tile_J;
         const size_t pad_j     = g + 1 == tile.j_groups ? tile.pad_J : 0;
         for (size_t p = 0; p < tile.k_panels; ++p) {
@@ -890,9 +940,17 @@ potal_paired_status potal_make_execution_plan(const potal_paired_tile_plan & til
                     op.index_active_rows        = win.active_rows;
                     op.b_sp_begin               = b_begin;
                     op.b_sp_rows                = b_rows;
+#if defined(POTAL_W4A4)
+                    op.entry_begin              = entry_cursor;
+#else
                     op.entry_begin              = b.plan.index_entries.size();
+#endif
                     op.same_buffer_predecessor  = b.last_indexed_gemm[q];
+#if defined(POTAL_W4A4)
+                    for (size_t f = win.fragment_begin; g == 0 && f < win.fragment_end; ++f) {
+#else
                     for (size_t f = win.fragment_begin; f < win.fragment_end; ++f) {
+#endif
                         const potal_paired_fragment & fr   = tile.fragments[f];
                         const size_t                  slot0 = (f - win.fragment_begin) * D;
                         const size_t first_k = potal_paired_fragment_original_k(*residual, fr, 0, hw);
@@ -917,7 +975,12 @@ potal_paired_status potal_make_execution_plan(const potal_paired_tile_plan & til
                             }
                         }
                     }
+#if defined(POTAL_W4A4)
+                    op.entry_end = g == 0 ? b.plan.index_entries.size() : entry_cursor + win.active_rows;
+                    entry_cursor = op.entry_end;
+#else
                     op.entry_end = b.plan.index_entries.size();
+#endif
                     index_op     = b.add(op);
                     b.dep(index_op, load_b, false);
                     b.dep(index_op, b.last_indexed_gemm[q], false); // same buffer: hardware-stalled while busy
@@ -1559,13 +1622,12 @@ bool plan_live_scan_enabled() {
     return enabled;
 }
 
-// GGML_POTAL_WINDOW_SCALE_ISSUE, read once per process: ON or 1 issues each Scale
-// window through the window calls of potal.h. Unset, OFF, 0 and any other value
-// keep the per-column calls. The command stream is the same either way.
+// GGML_POTAL_WINDOW_SCALE_ISSUE, read once per process: OFF or 0 selects the
+// per-column baseline. The checked window path is otherwise the default.
 bool window_scale_issue_enabled() {
     static const bool enabled = [] {
         const char * v = std::getenv("GGML_POTAL_WINDOW_SCALE_ISSUE");
-        return v != nullptr && (std::strcmp(v, "ON") == 0 || std::strcmp(v, "1") == 0);
+        return v == nullptr || (std::strcmp(v, "OFF") != 0 && std::strcmp(v, "0") != 0);
     }();
     return enabled;
 }
@@ -1612,7 +1674,8 @@ void potal_paired_staging::abandon() {
 }
 
 potal_paired_staging::potal_paired_staging(potal_paired_staging && other) noexcept :
-    windows(std::move(other.windows)), rows(other.rows), buffer_(other.buffer_), bytes_(other.bytes_) {
+    windows(std::move(other.windows)), op_windows(std::move(other.op_windows)),
+    rows(other.rows), buffer_(other.buffer_), bytes_(other.bytes_) {
     other.buffer_ = nullptr;
     other.bytes_  = 0;
     other.rows    = 0;
@@ -1623,6 +1686,7 @@ potal_paired_staging & potal_paired_staging::operator=(potal_paired_staging && o
     if (this != &other) {
         std::free(buffer_);
         windows       = std::move(other.windows);
+        op_windows    = std::move(other.op_windows);
         rows          = other.rows;
         buffer_       = other.buffer_;
         bytes_        = other.bytes_;
@@ -1676,6 +1740,7 @@ potal_paired_status potal_paired_pack_residual(const potal_paired_execution_plan
     const potal_paired_tile_plan & tile = plan.tile;
     const size_t                   D    = hw.dim;
     out.windows.clear();
+    out.op_windows.assign(plan.ops.size(), potal_paired_no_index);
     out.rows = 0;
     std::free(out.buffer_);
     out.buffer_ = nullptr;
@@ -1685,24 +1750,40 @@ potal_paired_status potal_paired_pack_residual(const potal_paired_execution_plan
         explain(why, "staging: no residual in the plan or no digits in the packet");
         return potal_paired_status::invalid_argument;
     }
-    // Layout: one [rows][lda] matrix per window, lda a multiple of the DMA beat.
+    // One matrix per window: physical row pitch is DMA-aligned, lda bytes
+    // for INT8 or lda/2 bytes for packed INT4.
     size_t pitch = 0;
     if (fixed_pitch) {
         for (const auto & panel : tile.panels)
             for (const auto & window : panel.windows)
+#if defined(POTAL_W4A4)
+                pitch = std::max(pitch, 2 * align_up(potal_int4_row_bytes(window.k_tiles * D), POTAL_HW_MAX_BYTES));
+#else
                 pitch = std::max(pitch, align_up(window.k_tiles * D, POTAL_HW_MAX_BYTES));
+#endif
     }
     size_t bytes = 0;
+    std::vector<size_t> panel_windows;
+    panel_windows.reserve(tile.panels.size());
     for (const potal_paired_k_panel & panel : tile.panels) {
+        panel_windows.push_back(out.windows.size());
         for (const potal_paired_index_window & w : panel.windows) {
             potal_paired_staging::window sw;
             sw.panel  = panel.index;
             sw.index  = w.index;
             sw.cols   = w.k_tiles * D;
+#if defined(POTAL_W4A4)
+            sw.lda    = fixed_pitch ? pitch : 2 * align_up(potal_int4_row_bytes(sw.cols), POTAL_HW_MAX_BYTES);
+#else
             sw.lda    = fixed_pitch ? pitch : align_up(sw.cols, POTAL_HW_MAX_BYTES);
+#endif
             sw.offset = bytes;
             size_t rows_bytes = 0;
+#if defined(POTAL_W4A4)
+            if (!mul(residual.rows.size(), sw.lda / 2, rows_bytes) || !add(bytes, rows_bytes, bytes)) {
+#else
             if (!mul(residual.rows.size(), sw.lda, rows_bytes) || !add(bytes, rows_bytes, bytes)) {
+#endif
                 explain(why, "staging: size overflow");
                 return potal_paired_status::invalid_argument;
             }
@@ -1712,6 +1793,21 @@ potal_paired_status potal_paired_pack_residual(const potal_paired_execution_plan
     if (out.windows.size() != tile.residual_windows) {
         explain(why, "staging: window count differs from the plan");
         return potal_paired_status::invalid_argument;
+    }
+    for (const auto & op : plan.ops) {
+        if (op.kind != potal_paired_op_kind::index_program &&
+            op.kind != potal_paired_op_kind::residual_gemm) continue;
+        if (op.id >= out.op_windows.size() || op.panel >= tile.panels.size() ||
+            op.window >= tile.panels[op.panel].windows.size()) {
+            explain(why, "staging: index window not in the plan's panels");
+            return potal_paired_status::invalid_argument;
+        }
+        const size_t wi = panel_windows[op.panel] + op.window;
+        if (out.windows[wi].panel != op.panel || out.windows[wi].index != op.window) {
+            explain(why, "staging: index window not in the plan's panels");
+            return potal_paired_status::invalid_argument;
+        }
+        out.op_windows[op.id] = wi;
     }
     out.rows    = residual.rows.size();
     out.buffer_ = static_cast<int8_t *>(dma_alloc(bytes == 0 ? POTAL_HW_MAX_BYTES : bytes)); // zeroed
@@ -1726,15 +1822,16 @@ potal_paired_status potal_paired_pack_residual(const potal_paired_execution_plan
         if (op.kind != potal_paired_op_kind::index_program || op.j_group != 0) {
             continue;
         }
-        size_t wi = 0;
-        while (wi < out.windows.size() && !(out.windows[wi].panel == op.panel && out.windows[wi].index == op.window)) {
-            ++wi;
-        }
-        if (wi == out.windows.size()) {
-            explain(why, "staging: index window not in the plan's panels");
+        const size_t wi = out.op_windows[op.id];
+        const potal_paired_staging::window & sw = out.windows[wi];
+#if defined(POTAL_W4A4)
+        size_t values = 0;
+        if (!mul(out.rows, sw.cols, values)) {
+            explain(why, "staging: logical size overflow");
             return potal_paired_status::invalid_argument;
         }
-        const potal_paired_staging::window & sw = out.windows[wi];
+        std::vector<int8_t> logical(values, 0);
+#endif
         for (size_t e = op.entry_begin; e < op.entry_end; ++e) {
             const potal_paired_index_entry & en = plan.index_entries[e];
             if (en.slot >= sw.cols) {
@@ -1749,9 +1846,21 @@ potal_paired_status potal_paired_pack_residual(const potal_paired_execution_plan
                 return potal_paired_status::invalid_argument;
             }
             for (size_t r = 0; r < out.rows; ++r) {
+#if defined(POTAL_W4A4)
+                logical[r * sw.cols + en.slot] = residual.digits[r * residual.k_compact + en.compact_k];
+#else
                 out.buffer_[sw.offset + r * sw.lda + en.slot] = residual.digits[r * residual.k_compact + en.compact_k];
+#endif
             }
             ++packed;
+#if defined(POTAL_W4A4)
+        }
+        if (potal_int4_pack_rows(reinterpret_cast<uint8_t *>(out.buffer_) + sw.offset,
+                                out.rows * (sw.lda / 2), sw.lda / 2, logical.data(), sw.cols,
+                                out.rows, sw.cols) != POTAL_OK) {
+            explain(why, "staging: invalid INT4 digits");
+            return potal_paired_status::invalid_argument;
+#endif
         }
     }
     if (packed + tile.residual_filler_slots != plan.index_writes / tile.j_groups) {
@@ -1797,6 +1906,7 @@ struct executor {
     bool                         strict      = false; // req.prepared: record issuer.wait_hw around drains
     bool                         window_scale = false; // Scale windows through the window calls of potal.h
     std::vector<uint32_t>         queue_entries; // prepared before issue
+    std::vector<potal_paired_loop_ws> loops; // producer-prepared immutable descriptor fields
     // Read once on the executing thread: unregistered threads (serial route) record nothing,
     // and per-entry spans exist only in the detail profile.
     const bool                    tl_on     = ::potal::timeline::active();
@@ -2491,13 +2601,34 @@ struct executor {
         report.last_generation = generation;
         report.counts.residual_staging_bytes = staging.bytes();
         for (const auto & window : staging.windows) {
+#if defined(POTAL_W4A4)
+            report.counts.residual_pitch_padding_bytes += staging.rows * (window.lda / 2 - potal_int4_row_bytes(window.cols));
+#else
             report.counts.residual_pitch_padding_bytes += staging.rows * (window.lda - window.cols);
+#endif
             const auto & w = report.tile.panels[window.panel].windows[window.index];
+#if defined(POTAL_W4A4)
+            report.counts.residual_load_bytes_declared += staging.rows * potal_int4_row_bytes(w.active_rows) * report.tile.j_groups;
+        }
+        // Staging is shared across J groups. Count group 0's useful packed
+        // bytes, for both shared and caller-supplied expanded entry storage.
+        for (const auto & op : plan.ops) {
+            if (op.kind != potal_paired_op_kind::index_program || op.j_group != 0) continue;
+            for (size_t e = op.entry_begin; e < op.entry_end; ++e) {
+                const auto & entry = plan.index_entries[e];
+                if (entry.filler) continue;
+                const bool previous_low = entry.slot % 2 != 0 && e != op.entry_begin &&
+                    plan.index_entries[e - 1].slot + 1 == entry.slot && !plan.index_entries[e - 1].filler;
+                if (!previous_low) report.counts.residual_valid_bytes += staging.rows;
+            }
+        }
+#else
             report.counts.residual_load_bytes_declared += staging.rows * w.active_rows * report.tile.j_groups;
         }
         for (const auto & entry : plan.index_entries)
             if (!entry.filler) report.counts.residual_valid_bytes += staging.rows;
         report.counts.residual_valid_bytes /= report.tile.j_groups;
+#endif
         const char * manifest = std::getenv("POTAL_STREAM_MANIFEST");
         if (manifest && std::strcmp(manifest, "1") == 0) {
             size_t ordinal = 0;
@@ -2609,14 +2740,30 @@ struct executor {
         config.continuous = req.stream != potal_paired_stream_mode::bounded;
         config.early_b_only = req.stream == potal_paired_stream_mode::continuous_early;
         size_t prefix = 0, bytes = 0;
+#if defined(POTAL_W4A4)
+        if (!mul(req.k - 1, req.weight->ldb / 2, prefix) || !add(prefix, potal_int4_row_bytes(req.n), bytes))
+#else
         if (!mul(req.k - 1, req.weight->ldb, prefix) || !add(prefix, req.n, bytes))
+#endif
             return fail(potal_paired_status::invalid_argument, "stream_source", "B extent overflow", POTAL_OK);
         config.weight = {req.weight->b, req.k, req.n, req.weight->ldb, bytes};
+#if defined(POTAL_W4A4)
+        if (!mul(req.rows - 1, req.lda / 2, prefix) || !add(prefix, potal_int4_row_bytes(req.k), bytes))
+#else
         if (!mul(req.rows - 1, req.lda, prefix) || !add(prefix, req.k, bytes))
+#endif
             return fail(potal_paired_status::invalid_argument, "stream_source", "A extent overflow", POTAL_OK);
+#if defined(POTAL_W4A4)
+        config.main = {req.a, bytes, req.lda / 2};
+#else
         config.main = {req.a, bytes, req.lda};
+#endif
         if (!staging.windows.empty())
+#if defined(POTAL_W4A4)
+            config.residual = {staging.a(0), staging.bytes(), staging.windows.front().lda / 2};
+#else
             config.residual = {staging.a(0), staging.bytes(), staging.windows.front().lda};
+#endif
         config.counter = req.stream_counter;
         const char * counters = std::getenv("POTAL_STREAM_COUNTERS");
         const bool diagnostic = counters && std::strcmp(counters, "1") == 0;
@@ -2691,7 +2838,11 @@ struct executor {
                     panels[id].prefetched = true;
                     ++report.counts.prefetch_loads;
                     ++report.counts.prefetch_ldb_only;
+#if defined(POTAL_W4A4)
+                    report.counts.prefetch_bytes_declared += uint64_t(report.tile.panels[r.panel].k_rows) * potal_int4_row_bytes(r.cols);
+#else
                     report.counts.prefetch_bytes_declared += uint64_t(report.tile.panels[r.panel].k_rows) * r.cols;
+#endif
                     break;
                 }
                 case stream_action_kind::release:
@@ -3002,7 +3153,11 @@ struct executor {
     potal_paired_status prepare_prefetch() {
         if (!req.next_k_prefetch) return potal_paired_status::ok;
         size_t prefix = 0, bytes = 0;
+#if defined(POTAL_W4A4)
+        if (!mul(req.k - 1, req.weight->ldb / 2, prefix) || !add(prefix, potal_int4_row_bytes(req.n), bytes)) {
+#else
         if (!mul(req.k - 1, req.weight->ldb, prefix) || !add(prefix, req.n, bytes)) {
+#endif
             return fail(potal_paired_status::invalid_argument, "h2_begin", "weight extent overflow", POTAL_OK);
         }
         panels.resize(report.plan.residencies.size());
@@ -3054,7 +3209,11 @@ struct executor {
         panels[next].prefetched = true;
         report.counts.prefetch_loads++;
         const auto & r = report.plan.residencies[next];
+#if defined(POTAL_W4A4)
+        report.counts.prefetch_bytes_declared += uint64_t(report.tile.panels[r.panel].k_rows) * potal_int4_row_bytes(r.cols);
+#else
         report.counts.prefetch_bytes_declared += uint64_t(report.tile.panels[r.panel].k_rows) * r.cols;
+#endif
         return potal_paired_status::ok;
     }
 
@@ -3107,7 +3266,7 @@ struct executor {
         }
         ++window_fences;
 
-        namespace hp1ref = ggml::npu::quants::hp1;
+        namespace mxintref = ggml::npu::quants::mxint;
         const residual::decoded_packet & d = *req.residual;
         const potal_paired_k_panel & pan = report.tile.panels[op.panel];
         const potal_paired_index_window & win = pan.windows[op.window];
@@ -3124,12 +3283,17 @@ struct executor {
                     int32_t partial = 0;
                     for (size_t x = 0; x < fr.count; ++x) {
                         const size_t k = (size_t) run.block_id * hw.block_k + run.local_k[fr.local_begin + x];
+#if defined(POTAL_W4A4)
+                        partial += (int32_t) digits[x] * potal_int4_get(
+                            reinterpret_cast<const uint8_t *>(req.weight->b) + k * (req.weight->ldb / 2), col);
+#else
                         partial += (int32_t) digits[x] * req.weight->b[k * req.weight->ldb + col];
+#endif
                     }
                     const uint32_t carrier = req.weight->carriers[(size_t) run.block_id * req.weight->cstride + col];
-                    const int32_t value = hp1ref::apply_validated(partial, carrier);
+                    const int32_t value = mxintref::apply_validated(partial, carrier);
                     int32_t & acc = window_expected[row * req.n + col];
-                    acc = op.first && f == win.fragment_begin ? value : hp1ref::accumulate(acc, value);
+                    acc = op.first && f == win.fragment_begin ? value : mxintref::accumulate(acc, value);
                 }
             }
         }
@@ -3472,6 +3636,7 @@ struct executor {
     }
 
     potal_paired_status main_gemm(const potal_paired_op & op) {
+        POTAL_ISSUER_SCOPE(POTAL_ISSUER_MAIN_OP);
         const potal_paired_tile_plan & t   = report.tile;
         const potal_paired_k_panel &   pan = t.panels[op.panel];
         if (op.first && pending_readback[0] != potal_paired_no_index) {
@@ -3480,29 +3645,36 @@ struct executor {
                 return hw_fail("fence", st, &op);
             }
         }
-        potal_paired_loop_ws l   = {};
-        l.loop.a                 = req.a + pan.k_begin;
-        l.loop.b                 = req.weight->b + pan.k_begin * req.weight->ldb + op.j_group * t.tile_J * hw.dim;
-        l.loop.c                 = nullptr;
-        l.loop.lda               = req.lda;
-        l.loop.ldb               = req.weight->ldb;
-        l.loop.ldc               = 0;
-        l.loop.i_tiles           = (uint32_t) op.i_tiles;
-        l.loop.j_tiles           = (uint32_t) op.j_tiles;
-        l.loop.k_tiles           = (uint32_t) op.k_tiles;
-        l.loop.pad_i             = (uint32_t) op.pad_i;
-        l.loop.pad_j             = (uint32_t) op.pad_j;
-        l.loop.pad_k             = (uint32_t) op.pad_k;
+        potal_paired_loop_ws l   = strict ? loops[op.id] : potal_paired_loop_ws{};
+        if (!strict) {
+#if defined(POTAL_W4A4)
+            l.loop.a                 = req.a + pan.k_begin / 2;
+            l.loop.b                 = req.weight->b + (pan.k_begin * req.weight->ldb + op.j_group * t.tile_J * hw.dim) / 2;
+#else
+            l.loop.a                 = req.a + pan.k_begin;
+            l.loop.b                 = req.weight->b + pan.k_begin * req.weight->ldb + op.j_group * t.tile_J * hw.dim;
+#endif
+            l.loop.c                 = nullptr;
+            l.loop.lda               = req.lda;
+            l.loop.ldb               = req.weight->ldb;
+            l.loop.ldc               = 0;
+            l.loop.i_tiles           = (uint32_t) op.i_tiles;
+            l.loop.j_tiles           = (uint32_t) op.j_tiles;
+            l.loop.k_tiles           = (uint32_t) op.k_tiles;
+            l.loop.pad_i             = (uint32_t) op.pad_i;
+            l.loop.pad_j             = (uint32_t) op.pad_j;
+            l.loop.pad_k             = (uint32_t) op.pad_k;
+            l.loop.passes_per_block  = t.passes_per_block;
+            l.loop.flags             = op.first ? 0 : POTAL_GEMM_ACCUMULATE;
+            l.path                   = POTAL_PAIRED_MAIN;
+            l.pair                   = (uint32_t) op.pair;
+            l.a_offset_tiles         = 0;
+            l.resident_b             = 0;
+            l.indexed                = 0;
+        }
         l.loop.scale_base        = (uint32_t) (streaming() ? stream_scale_base[op.scale_window] :
                                               report.plan.scale_windows[op.scale_window].slot_base);
         l.loop.scale_generation  = hw_generation[op.scale_window];
-        l.loop.passes_per_block  = t.passes_per_block;
-        l.loop.flags             = op.first ? 0 : POTAL_GEMM_ACCUMULATE;
-        l.path                   = POTAL_PAIRED_MAIN;
-        l.pair                   = (uint32_t) op.pair;
-        l.a_offset_tiles         = 0;
-        l.resident_b             = 0;
-        l.indexed                = 0;
         const potal_paired_status st = issue_loop(l, "main_loop_ws", op);
         if (st == potal_paired_status::ok) {
             report.counts.main_loop_ws++;
@@ -3533,6 +3705,25 @@ struct executor {
             return st == POTAL_OK ? potal_paired_status::ok : hw_fail("index_queue", st, &op);
         }
         const auto   t    = time_now();
+        if (!tl_detail && !window_profile && index_profile.op == no_index &&
+            !window_diag && !streaming() && !req.next_k_prefetch) {
+            uint64_t written = 0;
+            const potal_status st = timeline_call(::potal::timeline::stage::acc_index_scalar, op.id, cfg.active_rows,
+                [&] { return potal_paired_index_window_issue(session, &cfg, queue_entries.data() + op.entry_begin,
+                                                            op.entry_end - op.entry_begin, &written); });
+            report.issued = true;
+            report.counts.index_writes += written;
+            // CONFIG opens the transaction only after its successful reply. The
+            // failed-call query preserves the scalar failure stage and counters.
+            const bool configured = st == POTAL_OK ||
+                potal_paired_session_query(session).index_transaction_open != 0;
+            if (configured) ++report.counts.index_configs;
+            const double elapsed = seconds_since(t);
+            report.counts.issue_s += elapsed;
+            if (profile) index_s += elapsed;
+            return st == POTAL_OK ? potal_paired_status::ok :
+                hw_fail(configured ? "index_write" : "index_config", st, &op);
+        }
         auto * config_record = window_begin(window_kind::index_config, op.id);
         potal_status st   = timeline_call(::potal::timeline::stage::acc_index_scalar, op.id, cfg.active_rows,
             [&] { return potal_paired_index_config(session, &cfg); });
@@ -3579,6 +3770,7 @@ struct executor {
     }
 
     potal_paired_status residual_gemm(const potal_paired_op & op) {
+        POTAL_ISSUER_SCOPE(POTAL_ISSUER_RESIDUAL_OP);
         if (op.first && pending_readback[1] != potal_paired_no_index) {
             const potal_status st = ensure_complete(pending_readback[1]);
             if (st != POTAL_OK) {
@@ -3590,30 +3782,32 @@ struct executor {
             return hw_fail("fence", ds, &op);
         }
         auto * descriptor_record = window_begin(window_kind::descriptor, op.id, 0);
-        size_t wi = 0;
-        while (wi < staging.windows.size() && !(staging.windows[wi].panel == op.panel && staging.windows[wi].index == op.window)) {
-            ++wi;
+        const size_t wi = staging.op_windows[op.id];
+        potal_paired_loop_ws l   = strict ? loops[op.id] : potal_paired_loop_ws{};
+        if (!strict) {
+            l.loop.a                 = staging.a(wi);
+            l.loop.b                 = nullptr;
+            l.loop.c                 = nullptr;
+            l.loop.lda               = staging.windows[wi].lda;
+            l.loop.ldb               = 0;
+            l.loop.ldc               = 0;
+            l.loop.i_tiles           = (uint32_t) op.i_tiles;
+            l.loop.j_tiles           = (uint32_t) op.j_tiles;
+            l.loop.k_tiles           = (uint32_t) op.k_tiles;
+            l.loop.pad_i             = (uint32_t) op.pad_i;
+            l.loop.pad_j             = (uint32_t) op.pad_j;
+            l.loop.pad_k             = (uint32_t) op.pad_k;
+            l.loop.passes_per_block  = 1; // one carrier per fragment
+            l.loop.flags             = op.first ? 0 : POTAL_GEMM_ACCUMULATE;
+            l.path                   = POTAL_PAIRED_RESIDUAL;
+            l.pair                   = (uint32_t) op.pair;
+            l.a_offset_tiles         = (uint32_t) op.a_offset_tiles;
+            l.resident_b             = 1;
+            l.indexed                = 1;
         }
-        if (wi == staging.windows.size()) {
-            return fail(potal_paired_status::invalid_execution_plan, "staging", "no staged window for the op", POTAL_OK);
-        }
-        potal_paired_loop_ws l   = {};
-        l.loop.a                 = staging.a(wi);
-        l.loop.b                 = nullptr;
-        l.loop.c                 = nullptr;
-        l.loop.lda               = staging.windows[wi].lda;
-        l.loop.ldb               = 0;
-        l.loop.ldc               = 0;
-        l.loop.i_tiles           = (uint32_t) op.i_tiles;
-        l.loop.j_tiles           = (uint32_t) op.j_tiles;
-        l.loop.k_tiles           = (uint32_t) op.k_tiles;
-        l.loop.pad_i             = (uint32_t) op.pad_i;
-        l.loop.pad_j             = (uint32_t) op.pad_j;
-        l.loop.pad_k             = (uint32_t) op.pad_k;
         l.loop.scale_base        = (uint32_t) (streaming() ? stream_scale_base[op.scale_window] :
                                               report.plan.scale_windows[op.scale_window].slot_base);
         l.loop.scale_generation  = hw_generation[op.scale_window];
-        l.loop.passes_per_block  = 1; // one carrier per fragment
         if (!streaming() && req.ktile_scale_reuse && scale_owner[op.scale_window] != op.scale_window) {
             const auto & main = report.plan.scale_windows[scale_owner[op.scale_window]];
             const auto & panel = report.tile.panels[op.panel];
@@ -3621,12 +3815,6 @@ struct executor {
             const size_t first = report.tile.fragments[window.fragment_begin].block_id;
             l.loop.scale_base = (uint32_t) (main.slot_base + (first - panel.block_begin) * main.j_tiles);
         }
-        l.loop.flags             = op.first ? 0 : POTAL_GEMM_ACCUMULATE;
-        l.path                   = POTAL_PAIRED_RESIDUAL;
-        l.pair                   = (uint32_t) op.pair;
-        l.a_offset_tiles         = (uint32_t) op.a_offset_tiles;
-        l.resident_b             = 1;
-        l.indexed                = 1;
         window_end(descriptor_record, POTAL_OK);
         const potal_paired_status st = issue_loop(l, "residual_loop_ws", op);
         if (st == potal_paired_status::ok) {
@@ -3934,7 +4122,11 @@ potal_paired_status potal_paired_select_jk(
                 ++W;
                 A = sum(A, sum(product(count - 1, D), fragments[end_f - 1].count));
                 const size_t width = product(count, D);
+#if defined(POTAL_W4A4)
+                staging = sum(staging, product(L, product(tiles_of(potal_int4_row_bytes(width), POTAL_HW_MAX_BYTES), POTAL_HW_MAX_BYTES)));
+#else
                 staging = sum(staging, product(L, product(tiles_of(width, POTAL_HW_MAX_BYTES), POTAL_HW_MAX_BYTES)));
+#endif
                 bool alias = reuse;
                 for (size_t x = f; x < end_f; ++x) {
                     alias = alias && fragments[x].block_id == fragments[f].block_id + x - f;
@@ -4021,7 +4213,11 @@ potal_paired_status potal_paired_select_jk(
     for (const auto & panel : built.panels) {
         for (const auto & w : panel.windows) {
             staged_bytes = sum(staged_bytes,
+#if defined(POTAL_W4A4)
+                product(L, product(tiles_of(potal_int4_row_bytes(product(w.k_tiles, D)), POTAL_HW_MAX_BYTES), POTAL_HW_MAX_BYTES)));
+#else
                 product(L, product(tiles_of(product(w.k_tiles, D), POTAL_HW_MAX_BYTES), POTAL_HW_MAX_BYTES)));
+#endif
         }
     }
     if (built.tile_K != best.K || built.tile_K_main != best.K || built.tile_J != best.J ||
@@ -4073,7 +4269,11 @@ potal_paired_status potal_paired_run_session(const potal_paired_request & req, c
                                              potal_paired_report & report) {
     report                       = potal_paired_report{};
     potal_paired_session * s     = nullptr;
-    const potal_status     open  = potal_paired_session_open(sink, &s);
+#ifdef GGML_POTAL_PROTOCOL
+    const potal_status open = production_session_open(sink, &s);
+#else
+    const potal_status open = potal_paired_session_open(sink, &s);
+#endif
     if (open != POTAL_OK) {
         report.status    = potal_paired_status::execution_failed;
         report.stage     = "session_open";
@@ -4085,8 +4285,12 @@ potal_paired_status potal_paired_run_session(const potal_paired_request & req, c
     // Not fatal: drained (or cleaned), the accelerator is free. Fatal: close keeps it
     // owned when work may be outstanding; the owner treats the accelerator as unknown.
     const bool managed = req.next_k_prefetch && potal_paired_h2_query(s).active;
+#ifdef GGML_POTAL_PROTOCOL
+    const potal_status closed = production_session_close(&s, managed);
+#else
     const potal_status closed = managed ?
         potal_paired_h2_close(&s) : potal_paired_session_close(s);
+#endif
     if (managed && s != nullptr) report.fatal = true;
     if (st == potal_paired_status::ok && closed != POTAL_OK) {
         report.status = potal_paired_status::execution_failed;
@@ -4100,6 +4304,7 @@ potal_paired_status potal_paired_run_session(const potal_paired_request & req, c
 
 potal_paired_status potal_paired_matmul_auto(const potal_paired_request & req, potal_paired_session * session,
                                              potal_paired_report & report) {
+    POTAL_ISSUER_SCOPE(POTAL_ISSUER_REQUEST);
 #if defined(POTAL_PLANNING_DIAGNOSTICS)
     planning_profile::Root planning_root(planning_profile::Phase::executor, req.rows, req.n, req.k);
 #endif
@@ -4116,9 +4321,16 @@ potal_paired_status potal_paired_matmul_auto(const potal_paired_request & req, p
     const char * timing = std::getenv("POTAL_PAIRED_TIMING");
     ex.measure = !ex.streaming() && !(timing && std::strcmp(timing, "0") == 0);
     const char * queue = std::getenv("GGML_POTAL_INDEX_QUEUE");
+#if defined(POTAL_W4A4)
+    if (queue && std::strcmp(queue, "ON") == 0) {
+        return ex.fail(potal_paired_status::invalid_argument, "index_queue",
+                       "W4A4 requires scalar Index commands", POTAL_ERR_UNSUPPORTED);
+    }
+#else
     ex.index_queue = queue && std::strcmp(queue, "ON") == 0;
+#endif
     ex.strict = req.prepared != nullptr;
-    ex.window_scale = (req.window_scale_issue || window_scale_issue_enabled()) && !ex.tl_detail && !ex.streaming() &&
+    ex.window_scale = req.window_scale_issue && window_scale_issue_enabled() && !ex.tl_detail && !ex.streaming() &&
                       hw.dim == POTAL_HW_DIM;
     const char * window_option = std::getenv("POTAL_INDEX_WINDOW_PROFILE");
     ex.window_profile = window_option && std::strcmp(window_option, "1") == 0;
@@ -4140,7 +4352,7 @@ potal_paired_status potal_paired_matmul_auto(const potal_paired_request & req, p
 #if defined(POTAL_PLANNING_DIAGNOSTICS)
         planning_profile::Scope planning_request(planning_profile::Site::executor_request, planning_profile::Component::validation);
 #endif
-        const hp1_weight * w = req.weight;
+        const prepared_weight * w = req.weight;
         // A packet with neither rows nor runs is no residual; an inconsistent one is the planner's refusal.
         const bool has_residual =
             req.residual != nullptr && !(req.residual->rows.empty() && req.residual->runs.empty());
@@ -4154,9 +4366,26 @@ potal_paired_status potal_paired_matmul_auto(const potal_paired_request & req, p
             w->ldb < req.n || w->cstride < req.n) {
             return ex.fail(potal_paired_status::invalid_argument, "request", "prepared weight does not match n / k", POTAL_OK);
         }
+#if defined(POTAL_W4A4)
+        if (req.lda < req.k || (req.lda & 1) || (w->ldb & 1) ||
+            !aligned_to(req.a, POTAL_HW_MAX_BYTES) || !aligned_to(w->b, POTAL_HW_MAX_BYTES) || req.ldc_main < req.n ||
+#else
         if (req.lda < req.k || !aligned_to(req.a, hw.dim) || !aligned_to(w->b, hw.dim) || req.ldc_main < req.n ||
+#endif
             !aligned_to(req.c_main, hw.dim * sizeof(int32_t))) {
             return ex.fail(potal_paired_status::invalid_argument, "request", "A / B / C alignment or stride", POTAL_OK);
+#if defined(POTAL_W4A4)
+        }
+        size_t a_prefix = 0, b_prefix = 0, a_bytes = 0, b_bytes = 0;
+        if (!mul(req.rows - 1, req.lda / 2, a_prefix) ||
+            !add(a_prefix, potal_int4_row_bytes(req.k), a_bytes) ||
+            !mul(req.k - 1, w->ldb / 2, b_prefix) ||
+            !add(b_prefix, potal_int4_row_bytes(req.n), b_bytes) ||
+            a_bytes > UINT64_C(0x100000000) || b_bytes > UINT64_C(0x100000000) ||
+            a_bytes > UINTPTR_MAX - reinterpret_cast<uintptr_t>(req.a) ||
+            b_bytes > UINTPTR_MAX - reinterpret_cast<uintptr_t>(w->b)) {
+            return ex.fail(potal_paired_status::invalid_argument, "request", "packed A / B extent overflow", POTAL_OK);
+#endif
         }
         if (has_residual) {
             if (req.residual->digits.empty() || req.c_residual == nullptr || req.ldc_residual < req.n ||
@@ -4205,30 +4434,34 @@ potal_paired_status potal_paired_matmul_auto(const potal_paired_request & req, p
             // Strict issuer: the producer validated, planned and staged this request
             // (potal_paired_prepare). Only ownership moves here; the Queue budget is session state.
             potal_paired_prepared & p = *req.prepared;
-            if (!p.ready || ex.streaming() || req.plan != nullptr) {
+            if (!p.ready || ex.streaming() || req.plan != nullptr ||
+                p.main_a != req.a || p.main_lda != req.lda || p.weight != req.weight ||
+                p.loops.size() != p.plan.ops.size()) {
                 return ex.fail(potal_paired_status::invalid_argument, "prepared",
-                               "prepared job not ready, stream mode or a second plan", POTAL_OK);
+                               "prepared job not ready, incompatible mode, plan or descriptor operands", POTAL_OK);
             }
             p.ready      = false;
             report.plan  = std::move(p.plan);
             report.tile  = std::move(p.tile);
             ex.staging   = std::move(p.staging);
             ex.scale_owner = std::move(p.scale_owner);
+            ex.loops = std::move(p.loops);
+            ex.queue_entries = std::move(p.queue_entries);
             if (report.tile.rows != req.rows || report.tile.n != req.n || report.tile.k != req.k ||
                 report.tile.residual != has_residual ||
                 (req.ktile_scale_reuse && ex.scale_owner.size() != report.plan.scale_windows.size())) {
                 return ex.fail(potal_paired_status::invalid_argument, "prepared",
                                "the prepared job describes another request", POTAL_OK);
             }
+            if (ex.queue_entries.size() != report.plan.index_entries.size()) {
+                return ex.fail(potal_paired_status::invalid_argument, "prepared",
+                               "prepared Index entries differ from the plan", POTAL_OK);
+            }
             if (ex.index_queue) {
                 const uint32_t remaining = potal_index_queue_remaining();
                 if (!remaining || p.index_windows > remaining)
                     return ex.fail(potal_paired_status::execution_failed, "index_queue_preflight",
                                    "request exceeds admitted process Queue budget", POTAL_ERR_CAPACITY);
-                if (p.queue_entries.size() != report.plan.index_entries.size())
-                    return ex.fail(potal_paired_status::invalid_argument, "prepared",
-                                   "prepared Queue entries differ from the plan", POTAL_OK);
-                ex.queue_entries = std::move(p.queue_entries);
             }
         } else {
         if (req.plan != nullptr) {
@@ -4300,9 +4533,9 @@ potal_paired_status potal_paired_matmul_auto(const potal_paired_request & req, p
             if (!remaining || windows > remaining)
                 return ex.fail(potal_paired_status::execution_failed, "index_queue_preflight",
                                "request exceeds admitted process Queue budget", POTAL_ERR_CAPACITY);
-            ex.queue_entries.reserve(report.plan.index_entries.size());
-            for (const auto & entry : report.plan.index_entries) ex.queue_entries.push_back(uint32_t(entry.resident_k));
         }
+        ex.queue_entries.reserve(report.plan.index_entries.size());
+        for (const auto & entry : report.plan.index_entries) ex.queue_entries.push_back(uint32_t(entry.resident_k));
         // 2. Residual staging (DMA-ready, slot order), before any command.
         if (report.tile.residual) {
             ::potal::timeline::scoped_span pack_span(ex.tl_on, ::potal::timeline::stage::exec_pack_residual, tl_run,
@@ -4326,6 +4559,34 @@ potal_paired_status potal_paired_matmul_auto(const potal_paired_request & req, p
         if (st != potal_paired_status::ok) {
             return st;
         }
+#ifdef GGML_POTAL_PROTOCOL
+        const auto bind = [&](const void *data, size_t rows, size_t stride, size_t columns,
+                              unsigned bits, uint32_t access) {
+            if (!rows || (rows > 1 && stride > (SIZE_MAX - columns) / (rows - 1)))
+                return POTAL_ERR_INVALID_ARGUMENT;
+            const size_t elements = (rows - 1) * stride + columns;
+            if (elements > (SIZE_MAX - 7) / bits) return POTAL_ERR_INVALID_ARGUMENT;
+            return production_bind_buffer(session, data, (elements * bits + 7) / 8, access);
+        };
+#ifdef POTAL_W4A4
+        constexpr unsigned input_bits = 4;
+#else
+        constexpr unsigned input_bits = 8;
+#endif
+        auto binding = bind(req.a, req.rows, req.lda, req.k, input_bits, NPU_BUFFER_READ);
+        if (binding == POTAL_OK)
+            binding = bind(w->b, req.k, w->ldb, req.n, input_bits, NPU_BUFFER_READ);
+        if (binding == POTAL_OK)
+            binding = bind(req.c_main, req.rows, req.ldc_main, req.n, 32, NPU_BUFFER_WRITE);
+        if (binding == POTAL_OK && !ex.staging.windows.empty()) {
+            binding = production_bind_buffer(session, ex.staging.a(0), ex.staging.bytes(), NPU_BUFFER_READ);
+            if (binding == POTAL_OK)
+                binding = bind(req.c_residual, ex.staging.rows, req.ldc_residual, req.n, 32, NPU_BUFFER_WRITE);
+        }
+        if (binding != POTAL_OK)
+            return ex.fail(potal_paired_status::invalid_argument, "protocol_buffers",
+                           "DMA buffers must be registered before issuing the stripe", binding);
+#endif
 
         // Specialize only Scale lowering, after validating the immutable H2 plan.
         // No allocation or alias proof is deferred until after command effects.
@@ -4435,6 +4696,51 @@ potal_paired_status potal_paired_prepare(const potal_paired_request & req, potal
         }
         out.scale_owner.clear();
         if (req.ktile_scale_reuse) out.scale_owner = compute_scale_owner(out.plan, out.tile);
+        if (req.a == nullptr || req.weight == nullptr || req.weight->b == nullptr) {
+            return refuse(potal_paired_status::invalid_argument, "request", "missing descriptor operands");
+        }
+        out.main_a = req.a;
+        out.main_lda = req.lda;
+        out.weight = req.weight;
+        out.loops.assign(out.plan.ops.size(), potal_paired_loop_ws{});
+        for (const auto & op : out.plan.ops) {
+            if (op.kind != potal_paired_op_kind::main_gemm &&
+                op.kind != potal_paired_op_kind::residual_gemm) continue;
+            auto & l = out.loops[op.id];
+            l.loop.i_tiles = uint32_t(op.i_tiles);
+            l.loop.j_tiles = uint32_t(op.j_tiles);
+            l.loop.k_tiles = uint32_t(op.k_tiles);
+            l.loop.pad_i = uint32_t(op.pad_i);
+            l.loop.pad_j = uint32_t(op.pad_j);
+            l.loop.pad_k = uint32_t(op.pad_k);
+            l.loop.flags = op.first ? 0 : POTAL_GEMM_ACCUMULATE;
+            l.pair = uint32_t(op.pair);
+            if (op.kind == potal_paired_op_kind::main_gemm) {
+                const auto & panel = out.tile.panels[op.panel];
+#if defined(POTAL_W4A4)
+                l.loop.a = req.a + panel.k_begin / 2;
+                l.loop.b = req.weight->b + (panel.k_begin * req.weight->ldb +
+                                           op.j_group * out.tile.tile_J * hw.dim) / 2;
+#else
+                l.loop.a = req.a + panel.k_begin;
+                l.loop.b = req.weight->b + panel.k_begin * req.weight->ldb +
+                           op.j_group * out.tile.tile_J * hw.dim;
+#endif
+                l.loop.lda = req.lda;
+                l.loop.ldb = req.weight->ldb;
+                l.loop.passes_per_block = out.tile.passes_per_block;
+                l.path = POTAL_PAIRED_MAIN;
+            } else {
+                const size_t wi = out.staging.op_windows[op.id];
+                l.loop.a = out.staging.a(wi);
+                l.loop.lda = out.staging.windows[wi].lda;
+                l.loop.passes_per_block = 1;
+                l.path = POTAL_PAIRED_RESIDUAL;
+                l.a_offset_tiles = uint32_t(op.a_offset_tiles);
+                l.resident_b = 1;
+                l.indexed = 1;
+            }
+        }
         out.ready = true;
         return potal_paired_status::ok;
     } catch (const std::bad_alloc &) {

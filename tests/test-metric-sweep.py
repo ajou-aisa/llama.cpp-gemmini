@@ -641,7 +641,7 @@ from pathlib import Path
 argv = sys.argv[1:]
 if argv == ["--build-info"]:
     print(json.dumps({"schema": "potal-evaluation-build", "version": 1, "activation_metrics": 1, "residual_metrics": 1,
-                      "scale_metrics": 1, "backend": "HARDWARE", "hp1": True, "gemmini": 1,
+                      "scale_metrics": 1, "backend": "HARDWARE", "mxint": True, "gemmini": 1,
                       "gemmini_option": "WS", "activation_bits": 8, "weight_bits": 8, "dim": 64,
                       "activation_mode": "EXSIA", "block_size": 32, "rmd_enabled": 1, "rmd_backend": "WS"}))
     sys.exit(0)

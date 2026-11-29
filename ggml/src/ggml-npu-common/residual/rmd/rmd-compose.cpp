@@ -255,7 +255,7 @@ RmdStatus prepare_column_scales(const npu_matmul_args &     args,
                                 const wroute::WeightRoutePlan & plan,
                                 const StripePacket *            packet,
                                 std::vector<float> &            column_scale) {
-    if (plan.route != wroute::WeightRouteKind::H1 && plan.route != wroute::WeightRouteKind::HP1)
+    if (plan.route != wroute::WeightRouteKind::H1 && plan.route != wroute::WeightRouteKind::MXINT)
         return RmdStatus::success;
     try {
         column_scale.resize(args.J);
@@ -467,9 +467,9 @@ RmdStatus compose_block_rmd_output(const npu_matmul_args & args,
         return RmdStatus::invalid_arguments;
 
     const wroute::WeightRoutePlan plan =
-        wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualHp1Scu);
+        wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualMxintScu);
     if (!plan.valid ||
-        (plan.route != wroute::WeightRouteKind::H1 && plan.route != wroute::WeightRouteKind::HP1)) {
+        (plan.route != wroute::WeightRouteKind::H1 && plan.route != wroute::WeightRouteKind::MXINT)) {
         return RmdStatus::unsupported_route;
     }
     std::vector<float> column_scale;
@@ -545,7 +545,7 @@ static RmdStatus merge_rmd_correction_to_impl(const npu_matmul_args & args,
     }
 
     const wroute::WeightRoutePlan plan =
-        wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualHp1Scu);
+        wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualMxintScu);
     if (!plan.valid) {
         return RmdStatus::unsupported_route;
     }
@@ -603,7 +603,7 @@ RmdStatus merge_rmd_correction_to(const npu_matmul_args & args,
     }
 
     const wroute::WeightRoutePlan plan =
-        wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualHp1Scu);
+        wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualMxintScu);
     if (!plan.valid || !wroute::route_supports_integer_block_scale(plan)) {
         return RmdStatus::unsupported_route;
     }
@@ -638,7 +638,7 @@ const wroute::WeightRoutePlan & RmdWeightPreparation::route_plan(const npu_matmu
     std::lock_guard<std::mutex> lock(mutex_);
     if (!plan_ready_) {
         plan_ =
-            wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualHp1Scu);
+            wroute::resolve_weight_route_plan(args, wroute::WeightScaleInfoMode::ResidualMxintScu);
         plan_ready_ = true;
     }
     return plan_;
@@ -648,7 +648,7 @@ RmdStatus RmdWeightPreparation::prepare_columns(const npu_matmul_args & args,
                                                 const StripePacket &        packet) {
     std::lock_guard<std::mutex> lock(mutex_);
     const bool                  native_columns =
-        plan_.route == wroute::WeightRouteKind::H1 || plan_.route == wroute::WeightRouteKind::HP1;
+        plan_.route == wroute::WeightRouteKind::H1 || plan_.route == wroute::WeightRouteKind::MXINT;
     if (!columns_ready_) {
         std::vector<float>   columns;
         std::vector<uint8_t> checked;

@@ -8,6 +8,10 @@
 #if defined(GEMMINI_ROCC_MODEL)
 #include "pb-rocc-model.hpp"
 #endif
+#if defined(GGML_GEMMINI_PB_PROTOCOL)
+#include "pb-protocol.hpp"
+#include <optional>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -115,8 +119,8 @@ struct ContiguousWeights {
     }
 };
 
-struct Hp1Weights {
-    const block_q8_hp1 * blocks;
+struct MxintWeights {
+    const block_mxint8 * blocks;
     size_t blocks_per_row;
 
     void pack(size_t block, size_t width, size_t j, int8_t * packed) const {
@@ -134,7 +138,7 @@ struct Hp1Weights {
     }
     void scales_cols(size_t block, size_t, size_t c0, size_t c1, float * out) const {
         for (size_t col = c0; col < c1; ++col) {
-            const block_q8_hp1 & weight = blocks[col * blocks_per_row + block];
+            const block_mxint8 & weight = blocks[col * blocks_per_row + block];
             out[col] = weight.m == INT16_MIN ? 0.0f : std::ldexp(weight.channel_scale, int(weight.m));
         }
     }
@@ -165,7 +169,7 @@ struct Q8_0Weights {
 // The RoCC macros carry no memory clobber, so the compiler must be told that Gemmini accesses this buffer.
 inline void gemmini_memory_barrier(const void * p) { asm volatile("" : : "r"(p) : "memory"); }
 
-// ---- Five-core runtime (opt-in, see start_runtime) ----
+// ---- Multicore runtime (opt-in, see start_runtime) ----
 constexpr size_t NONE = std::numeric_limits<size_t>::max();
 constexpr size_t EVENT_CAP = 16384;
 enum : int { KIND_FLUSH = 0, KIND_GEMM = 1, KIND_INIT = 2, KIND_SCALE_PREP = 3, KIND_QUANT = 4 };
@@ -221,6 +225,10 @@ struct IssuerRequest {
     const int8_t * a;
     const int8_t * b;
     int32_t * c;
+#if defined(GGML_GEMMINI_PB_PROTOCOL)
+    const ProtocolBuffers * buffers = nullptr;
+    bool final = false;
+#endif
 };
 
 struct Runtime {
@@ -274,9 +282,14 @@ bool wait_for_session(Runtime & r, uint64_t & seen) {
 void issuer_main(Runtime & r) {
 #if defined(GEMMINI_ROCC_MODEL)
     FunctionalTransport model;
-    const auto &transport = model.transport();
+    const auto &consumer = model.transport();
 #else
-    const auto &transport = *gemmini_rocc_transport();
+    const auto &consumer = *gemmini_rocc_transport();
+#endif
+#if defined(GGML_GEMMINI_PB_PROTOCOL)
+    std::optional<ProtocolExecution> protocol;
+#else
+    const auto &transport = consumer;
 #endif
 
     ThreadStats & st = r.stats[0];
@@ -296,6 +309,10 @@ void issuer_main(Runtime & r) {
                 last = q;
                 const IssuerRequest rq = r.req;
                 std::atomic_thread_fence(std::memory_order_seq_cst);
+#if defined(GGML_GEMMINI_PB_PROTOCOL)
+                if (rq.kind == KIND_FLUSH) protocol.emplace(consumer, *rq.buffers);
+                const auto &transport = protocol->transport();
+#endif
                 if (rq.kind == KIND_FLUSH) {
                     // Linux sfence.vma does not reach Gemmini's TLB, and per-call buffers can land on remapped pages.
                     gemmini_command_t command;
@@ -319,6 +336,10 @@ void issuer_main(Runtime & r) {
                                       MVIN_SCALE_IDENTITY, MVIN_SCALE_IDENTITY, MVIN_SCALE_IDENTITY,
                                       GEMMINI_ACT_NONE, ACC_SCALE_IDENTITY, 0,
                                       false, false, false, true, false, 0, WS);
+#if defined(GGML_GEMMINI_PB_PROTOCOL)
+                    // The existing tiler drain completed the job's last program.
+                    if (rq.final) protocol.reset();
+#endif
                     gemmini_memory_barrier(rq.c);
 #if defined(GEMMINI_ROCC_MODEL) && defined(GGML_GEMMINI_TESTING)
                     r.config_commands = model.command_count(GEMMINI_FUNCT_CONFIG) - config_before;
@@ -488,7 +509,7 @@ void block_phase(void * p, size_t lane, size_t lanes, ThreadStats & st) {
 }
 
 template <class Weights>
-Status run_blocks_five(Runtime & r, const int8_t * a, const float * s_a, const Weights & weights,
+Status run_blocks_multicore(Runtime & r, const int8_t * a, const float * s_a, const Weights & weights,
                        size_t m, size_t j, size_t k, size_t blocks, size_t c_count,
                        float * output, size_t row_stride, size_t column_stride,
                        ggml_gemmini_pb_node_type type) {
@@ -503,12 +524,22 @@ Status run_blocks_five(Runtime & r, const int8_t * a, const float * s_a, const W
         BlockJob<Weights> job{a, s_a, &weights, m, j, k, blocks, output, row_stride, column_stride,
                               {pa0.data(), pa1.data()}, {pb0.data(), pb1.data()},
                               {sa0.data(), sa1.data()}, {sb0.data(), sb1.data()}, acc.data(), true, NONE, 0};
+#if defined(GGML_GEMMINI_PB_PROTOCOL)
+        const ProtocolBuffers buffers{{pa0.data(), pa1.data()}, {pb0.data(), pb1.data()}, acc.data(),
+                                       pa0.size(), pb0.size(), acc.size() * sizeof(int32_t)};
+        issue(r, {KIND_FLUSH, 0, 0, 0, 0, nullptr, nullptr, nullptr, &buffers});
+#else
         issue(r, {KIND_FLUSH, 0, 0, 0, 0, nullptr, nullptr, nullptr});
+#endif
         run_phase(r, &block_phase<Weights>, &job, KIND_INIT, 0);
         job.zero = false;
         for (size_t block = 0; block < blocks; ++block) {
             const size_t s = block % 2, width = std::min(size_t{32}, k - block * 32);
-            issue(r, {KIND_GEMM, block, m, j, width, job.pa[s], job.pb[s], acc.data()});
+            issue(r, {KIND_GEMM, block, m, j, width, job.pa[s], job.pb[s], acc.data()
+#if defined(GGML_GEMMINI_PB_PROTOCOL)
+                      , nullptr, block + 1 == blocks
+#endif
+            });
             ++counters[type].k_blocks;
             counters[type].int32_elements += c_count;
             job.scale_block = block;
@@ -579,14 +610,17 @@ Status run_blocks(const int8_t * a, const float * s_a, const Weights & weights,
                   size_t m, size_t j, size_t k, size_t blocks, size_t c_count,
                   float * output, size_t row_stride, size_t column_stride,
                   ggml_gemmini_pb_node_type type) {
-    if (runtime) return run_blocks_five(*runtime, a, s_a, weights, m, j, k, blocks, c_count,
+    if (runtime) return run_blocks_multicore(*runtime, a, s_a, weights, m, j, k, blocks, c_count,
                                         output, row_stride, column_stride, type);
     try {
 #if defined(GEMMINI_ROCC_MODEL)
         FunctionalTransport model;
-        const auto &transport = model.transport();
+        const auto &consumer = model.transport();
 #else
-        const auto &transport = *gemmini_rocc_transport();
+        const auto &consumer = *gemmini_rocc_transport();
+#endif
+#if !defined(GGML_GEMMINI_PB_PROTOCOL)
+        const auto &transport = consumer;
 #endif
         size_t packed_a_count, packed_b_count;
         if (!product(m, std::min(k, size_t{32}), packed_a_count) ||
@@ -594,6 +628,12 @@ Status run_blocks(const int8_t * a, const float * s_a, const Weights & weights,
         std::vector<int8_t> packed_a(packed_a_count), packed_b(packed_b_count);
         std::vector<int32_t> acc(c_count);
         std::vector<float> scales_a(m), scratch_b(j);
+#if defined(GGML_GEMMINI_PB_PROTOCOL)
+        const ProtocolBuffers buffers{{packed_a.data(), nullptr}, {packed_b.data(), nullptr}, acc.data(),
+                                       packed_a.size(), packed_b.size(), acc.size() * sizeof(int32_t)};
+        ProtocolExecution protocol(consumer, buffers);
+        const auto &transport = protocol.transport();
+#endif
         for (size_t i = 0; i < m; ++i)
             for (size_t col = 0; col < j; ++col) output[i * row_stride + col * column_stride] = +0.0f;
         // Linux sfence.vma does not reach Gemmini's TLB, and these per-call buffers can land on remapped pages.
@@ -667,7 +707,7 @@ Status run_blocks(const int8_t * a, const float * s_a, const Weights & weights,
 }
 
 Status validate_weights_once(const ggml_gemmini_args_t & args, size_t stored_blocks) {
-    const WeightKey key{args.q8_hp1_blocks, args.J, args.K};
+    const WeightKey key{args.mxint8_blocks, args.J, args.K};
     if (validated_weights.count(key)) return Status::success;
     namespace qr = quants::wreader;
     namespace route = quants::wroute;
@@ -675,7 +715,7 @@ Status validate_weights_once(const ggml_gemmini_args_t & args, size_t stored_blo
     if (!plan.valid || plan.scale_domain != route::WeightScaleDomain::FloatingBlock ||
         qr::validate(args, plan) != qr::WeightReaderStatus::Success) return Status::invalid_arguments;
     for (size_t n = 0; n < stored_blocks; ++n)
-        for (const int8_t code : args.q8_hp1_blocks[n].qs)
+        for (const int8_t code : args.mxint8_blocks[n].qs)
             if (code == -128) return Status::invalid_codes;
     validated_weights.insert(key);
     ++weight_validations;
@@ -860,14 +900,14 @@ Status execute_linear(const ggml_gemmini_args_t & args) {
     const size_t blocks = args.K / 32;
     size_t a_count, c_count, stored_blocks, s_count;
     if (!args.I || !args.J || !args.K || args.K % 32 || !args.mxint_weight ||
-        args.weight_format != ggml_gemmini_args_t::weight_format_t::q8_hp1 ||
+        args.weight_format != ggml_gemmini_args_t::weight_format_t::mxint8 ||
         args.tiled_matmul_type != WS || args.A.bits != 8 || !args.A.valid() ||
         args.A.rows != args.I || args.A.cols != args.K || !args.f_out || !meta ||
         meta->cols != args.K || args.activation_row_offset > meta->rows ||
         args.I > meta->rows - args.activation_row_offset ||
         !product(args.I, args.K, a_count) || !product(args.I, args.J, c_count) ||
-        !product(args.J, blocks, stored_blocks) || !args.q8_hp1_blocks ||
-        args.q8_hp1_blocks_per_row != blocks || args.q8_hp1_block_count < stored_blocks ||
+        !product(args.J, blocks, stored_blocks) || !args.mxint8_blocks ||
+        args.mxint8_blocks_per_row != blocks || args.mxint8_block_count < stored_blocks ||
         !product(meta->rows, blocks, s_count) || meta->scales.size() != s_count) {
         return Status::invalid_arguments;
     }
@@ -884,7 +924,7 @@ Status execute_linear(const ggml_gemmini_args_t & args) {
                 if (code < -127 || code > 127) return Status::invalid_codes;
                 a[i * args.K + k] = static_cast<int8_t>(code);
             }
-        return run_blocks(a.data(), s_a, Hp1Weights{args.q8_hp1_blocks, blocks},
+        return run_blocks(a.data(), s_a, MxintWeights{args.mxint8_blocks, blocks},
                           args.I, args.J, args.K, blocks, c_count, args.f_out,
                           args.stride_f_out ? args.stride_f_out : args.J,
                           args.col_stride_f_out ? args.col_stride_f_out : 1, node_type(args.matmul_layer));

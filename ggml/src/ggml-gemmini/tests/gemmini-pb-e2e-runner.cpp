@@ -1,5 +1,5 @@
 // Generates exactly M tokens (EOS is never tested) and stops at the first graph not run fully on PB.
-// Default: the whole process on hart 0, one thread. With --issuer-cpu and --lane-cpus (five-core mode):
+// Default: the whole process on hart 0, one thread. With --issuer-cpu and --lane-cpus (multicore mode):
 // a PB issuer thread alone on the CPU of hart 0 runs every Gemmini command, the main thread and the PB
 // helpers split the PB CPU stages over the lane CPUs, and ggml's CPU operators use a threadpool on them.
 #include "llama.h"
@@ -120,7 +120,7 @@ int to_int(const std::string & key, const std::string & value) {
 struct Options {
     std::string model, out, prompt_file, dump_logits;
     int n_prompt = 0, n_gen = 0, n_ctx = 2048, n_ubatch = -1, threads = 1;
-    int issuer_cpu = -1;            // five-core mode when set
+    int issuer_cpu = -1;            // multicore mode when set
     std::vector<int> lane_cpus;     // ascending; the last one runs the main thread
 };
 
@@ -143,7 +143,7 @@ Options parse(int argc, char ** argv) {
         if (key == "--help" || key == "-h") {
             std::puts("gemmini-pb-e2e-runner --model GGUF --out DIR --prompt-file IDS --prompt-tokens N --gen-tokens M\n"
                       "  [--ctx C=2048] [--ubatch U=N] [--threads T=1]\n"
-                      "  [--issuer-cpu CPU_OF_HART0 --lane-cpus A,B,C,D]  five-core mode; threads = number of lane CPUs");
+                      "  [--issuer-cpu CPU_OF_HART0 --lane-cpus MAIN,HELPER,...]  multicore mode; threads = number of lane CPUs");
             std::exit(0);
         }
         if (++i == argc) throw std::runtime_error("missing value for " + key);
@@ -275,10 +275,10 @@ std::ofstream open_out(const std::filesystem::path & path) {
 
 int main(int argc, char ** argv) try {
     const Options o = parse(argc, argv);
-    const bool five = o.issuer_cpu >= 0;
+    const bool multicore = o.issuer_cpu >= 0;
     ggml_threadpool * threadpool = nullptr;
     std::vector<int> helper_cpus;
-    if (!five) {
+    if (!multicore) {
         pin_to_hart0();
     } else {
         const auto harts = cpu_harts();
@@ -301,8 +301,8 @@ int main(int argc, char ** argv) try {
         helper_cpus.assign(o.lane_cpus.begin(), o.lane_cpus.end() - 1);
         const auto status = pb::start_runtime({o.issuer_cpu, helper_cpus});
         if (status != pb::Status::success)
-            throw std::runtime_error("PB five-core runtime failed to start, status " + std::to_string(int(status)));
-        std::printf("E2E_FIVE_CORE issuer_cpu=%d issuer_hart=%d main_cpu=%d main_hart=%d helper_cpus=%s ggml_threads=%d\n",
+            throw std::runtime_error("PB multicore runtime failed to start, status " + std::to_string(int(status)));
+        std::printf("E2E_MULTICORE issuer_cpu=%d issuer_hart=%d main_cpu=%d main_hart=%d helper_cpus=%s ggml_threads=%d\n",
                     o.issuer_cpu, hart_of(o.issuer_cpu), main_cpu, hart_of(main_cpu), join(helper_cpus).c_str(), o.threads);
     }
     std::filesystem::create_directories(o.out);
@@ -342,7 +342,7 @@ int main(int argc, char ** argv) try {
     Counters prev = snapshot();
     std::vector<Step> steps(o.n_gen);
     std::vector<std::vector<pb::ThreadReport>> thread_steps;
-    if (five) thread_steps.push_back(pb::runtime_report());
+    if (multicore) thread_steps.push_back(pb::runtime_report());
     const char * run_status = "ok";
     int done = 0;
     llama_token input = 0;
@@ -391,7 +391,7 @@ int main(int argc, char ** argv) try {
         const std::string route_err = routing_error(st.d, n_layer, n_head);
         if (!route_err.empty()) st.status = "routing_failed";
         else if (!st.logits_finite) st.status = "nonfinite_logits";
-        if (five) {
+        if (multicore) {
             thread_steps.push_back(pb::runtime_report());
             const auto & a = thread_steps[thread_steps.size() - 2];
             const auto & b = thread_steps.back();
@@ -452,7 +452,7 @@ int main(int argc, char ** argv) try {
         auto f = open_out(dir / "summary.txt");
         f << "model=" << o.model << "\nprompt_file=" << o.prompt_file << "\nprompt_tokens=" << o.n_prompt
           << "\ngen_tokens=" << o.n_gen << "\nctx=" << llama_n_ctx(ctx) << "\nubatch=" << llama_n_ubatch(ctx)
-          << "\nthreads=" << o.threads << "\nfive_core=" << (five ? 1 : 0) << "\nissuer_cpu=" << o.issuer_cpu
+          << "\nthreads=" << o.threads << "\nmulticore=" << (multicore ? 1 : 0) << "\nissuer_cpu=" << o.issuer_cpu
           << "\nlane_cpus=" << join(o.lane_cpus) << "\nsteps_run=" << done << "\ntokens_generated=" << generated
           << "\nrun_wall_ns=" << (t_run_end - t_run_start) << "\ntotal_qk_tensors=" << total.qk_tensors
           << "\ntotal_pv_tensors=" << total.pv_tensors << "\ntotal_linear_nodes=" << total.linear_nodes()
@@ -464,7 +464,7 @@ int main(int argc, char ** argv) try {
         f << "\nstatus=" << run_status << "\nexit=" << (ok ? 0 : 1) << '\n';
     }
 
-    if (five) {
+    if (multicore) {
         auto f = open_out(dir / "threads-steps.csv");
         f << "after_step,role,lane,tid,cpu_assigned,cpu_first,cpu_last,cpu_mismatch,sessions,phases,thread_cpu_ns,"
              "busy_prep_ns,busy_scale_ns,busy_quant_ns,busy_gemm_ns,wait_ns,gemm_calls,flushes,packed_a_bytes,"

@@ -78,7 +78,7 @@ def _metric(kind: str, measures: str, raw: str, summary: str, layers: str,
                     "`--prepared-build DIR` reuses a verified `build_measurement.sh` build"),
         measures=measures,
         never="TTFT/TPOT, NPU cycle replay, scheduling, timeline; the other two metric sinks",
-        inputs=("HP1 GGUF model (`--model gpt2|llama3.2-1B` or `--model-path`), WikiText-2 test text "
+        inputs=("MXINT GGUF model (`--model gpt2|llama3.2-1B` or `--model-path`), WikiText-2 test text "
                 "(`--dataset-manifest`), internal Gemmini SDK"),
         outputs=("manifest.json", "request.json", "evaluation_manifest.json", "dataset_manifest.json", "build/",
                  f"collection/{raw}", f"raw.jsonl{'.gz' if raw.endswith('.gz') else ''}",
@@ -103,7 +103,7 @@ MEASUREMENTS: Final[dict[str, Measurement]] = {
         ("compact-shape-summary.json",)),
     "scu": _metric(
         "scu",
-        "scale / block alignment statistics of the SCU path (HP1 block-PoT to channel-anchor shifts, partial-sum "
+        "scale / block alignment statistics of the SCU path (MXINT block-PoT to channel-anchor shifts, partial-sum "
         "update fraction)",
         "scale-alignment-metrics.jsonl.gz", "scale_alignment_metrics.json", "layer_scale_metrics.json",
         (("with `--scu-mode aggregate`: collection/scale-alignment-aggregate.jsonl and raw.jsonl instead of the "

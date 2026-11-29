@@ -116,10 +116,10 @@ bool verify_frozen(const bench_case & c) {
     const ggml_init_params ip{size_t(4*(c.n*c.k+2*c.m*c.n+c.m*c.k)+64*1024*1024),nullptr,false};
     ggml_context_ptr context(ggml_init(ip));
     if (!context) return false;
-    auto * w = hp1_weight_tensor(context.get(),c.k,c.n,rng);
+    auto * w = mxint_weight_tensor(context.get(),c.k,c.n,rng);
     auto * x = activations(context.get(),c.k,c.m,rng,c.outlier,c.blocks,c.step);
     auto * y = ggml_new_tensor_2d(context.get(),GGML_TYPE_F32,c.n,c.m);
-    const hp1_shape shape{c.m,c.n,c.k};
+    const matmul_shape shape{c.m,c.n,c.k};
     potal_tile_plan original, restricted;
     if (potal_tile_select(c.m,c.n,c.k,2,&original) != POTAL_OK ||
         potal_frozen_plan(c.m,c.n,c.k,original.tile_I,original.tile_J,
@@ -130,11 +130,11 @@ bool verify_frozen(const bench_case & c) {
     for (int mode = 0; mode < 2; ++mode) {
         const auto & plan = mode ? restricted : original;
         npu_matmul_args args;
-        hp1_operands o;
-        hp1::stats stats;
+        matmul_operands o;
+        mxint::stats stats;
         if (!o.allocate(shape) ||
             !init_args(w,y,shape,"","e3_verify",ggml::npu::residual::ResidualRoute::ws_packet,plan,args) ||
-            unpack_weights(args,o,&stats) != hp1::status::ok || !quantize_activations(x,args,o)) return false;
+            unpack_weights(args,o,&stats) != mxint::status::ok || !quantize_activations(x,args,o)) return false;
         hashes[mode] = prepared_fingerprint(args);
         std::vector<int32_t> independent(size_t(c.m*c.n));
         reference_gemm_i32(o.a,o.lda,o.b,o.ldb,o.carriers,o.cstride,32,c.m,c.n,c.k,independent.data(),c.n);
@@ -173,7 +173,7 @@ void bench_control(ggml_backend_t backend,const bench_case & c,int repeats) {
     ggml_init_params ip{size_t(4*(c.n*c.k+2*c.m*c.n+c.m*c.k)+64*1024*1024),nullptr,false};
     ggml_context_ptr context(ggml_init(ip));
     if (!context) throw std::runtime_error("context");
-    auto * w=hp1_weight_tensor(context.get(),c.k,c.n,rng);
+    auto * w=mxint_weight_tensor(context.get(),c.k,c.n,rng);
     auto * x=activations(context.get(),c.k,c.m,rng,c.outlier,c.blocks,c.step);
     auto * expected=ggml_new_tensor_2d(context.get(),GGML_TYPE_F32,c.n,c.m);
     const auto gold=golden(w,x,expected);
@@ -183,7 +183,7 @@ void bench_control(ggml_backend_t backend,const bench_case & c,int repeats) {
     activations_before.bytes(x->data,ggml_nbytes(x));
     ggml_init_params wip{2*ggml_tensor_overhead(),nullptr,true};
     ggml_context_ptr weight_context(ggml_init(wip));
-    auto * cached=ggml_new_tensor_2d(weight_context.get(),GGML_TYPE_Q8_HP1,c.k,c.n);
+    auto * cached=ggml_new_tensor_2d(weight_context.get(),GGML_TYPE_MXINT8,c.k,c.n);
     auto * buft=ggml_backend_cpu_buffer_type();
     ggml_backend_buffer_ptr buffer(ggml_backend_buft_alloc_buffer(buft,ggml_backend_buft_get_alloc_size(buft,cached)));
     if (!buffer || ggml_backend_tensor_alloc(buffer.get(),cached,ggml_backend_buffer_get_base(buffer.get()))!=GGML_STATUS_SUCCESS)
@@ -254,7 +254,7 @@ potal_status e3_tile_select(size_t m,size_t n,size_t k,uint32_t ppb,potal_tile_p
     return POTAL_OK;
 }
 
-pipeline_report e3_run_pipeline(const ggml_tensor * x,npu_matmul_args & args,const hp1_weight & w,
+pipeline_report e3_run_pipeline(const ggml_tensor * x,npu_matmul_args & args,const prepared_weight & w,
                                 const potal_tile_plan & plan,const pipeline_config & cfg,stripe_owner & owner) {
     auto result=run_stripe_pipeline(x,args,w,plan,cfg,owner);
     if (capture_preparation && result.ok) preparation_hash=prepared_fingerprint(args);

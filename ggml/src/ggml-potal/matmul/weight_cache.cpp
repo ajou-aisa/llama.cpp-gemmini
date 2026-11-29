@@ -80,19 +80,19 @@ ggml_status weight_cache::prepare(const ggml_tensor * src0) {
             return GGML_STATUS_FAILED;
         }
         size_t bytes;
-        if (!hp1_weight::required_bytes(src0->ne[1], src0->ne[0], bytes) || bytes > SIZE_MAX - c_.bytes) {
+        if (!prepared_weight::required_bytes(src0->ne[1], src0->ne[0], bytes) || bytes > SIZE_MAX - c_.bytes) {
             return GGML_STATUS_ALLOC_FAILED;
         }
         const size_t total = c_.bytes + bytes;
         if (!eager_grow_ && total > c_.budget) return GGML_STATUS_ALLOC_FAILED;
 
-        std::unique_ptr<hp1_weight> w(new (std::nothrow) hp1_weight);
+        std::unique_ptr<prepared_weight> w(new (std::nothrow) prepared_weight);
         if (!w || !w->allocate(src0->ne[1], src0->ne[0])) return GGML_STATUS_ALLOC_FAILED;
         auto reader = ggml::npu::quants::wreader::WeightReaderStatus::Success;
         const auto status = prepare_weight(args, *w, &reader);
-        if (status != quants::weight::hp1::status::ok) {
+        if (status != quants::weight::mxint::status::ok) {
             log::failure("potal.init", "[POTAL_INIT] weight=%s prepare=%s reader=%s",
-                         src0->name, quants::weight::hp1::status_name(status),
+                         src0->name, quants::weight::mxint::status_name(status),
                          ggml::npu::quants::wreader::weight_reader_status_name(reader));
             return GGML_STATUS_FAILED;
         }
@@ -129,7 +129,7 @@ weight_lookup weight_cache::get(const ggml_tensor * src0, const npu_matmul_args 
 
     const bool measure = log::timing_enabled();
     auto t = measure ? clock_type::now() : clock_type::time_point{};
-    std::unique_ptr<hp1_weight> w(new (std::nothrow) hp1_weight);
+    std::unique_ptr<prepared_weight> w(new (std::nothrow) prepared_weight);
     const bool                  allocated = w != nullptr && w->allocate(src0->ne[1], src0->ne[0]);
     r.alloc_s                             = seconds_since(t);
     if (!allocated) {
@@ -140,7 +140,7 @@ weight_lookup weight_cache::get(const ggml_tensor * src0, const npu_matmul_args 
     t          = measure ? clock_type::now() : clock_type::time_point{};
     r.status   = prepare_weight(args, *w, &r.reader);
     r.prepare_s = seconds_since(t);
-    if (r.status != quants::weight::hp1::status::ok) {
+    if (r.status != quants::weight::mxint::status::ok) {
         c_.failures++;
         return r; // never cached: the next use validates again
     }
@@ -170,7 +170,7 @@ weight_lookup weight_cache::get(const ggml_tensor * src0, const npu_matmul_args 
     return r;
 }
 
-void weight_cache::abandon(const hp1_weight * w) {
+void weight_cache::abandon(const prepared_weight * w) {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto it = entries_.begin(); it != entries_.end(); ++it) {
         if (it->second.get() == w) {

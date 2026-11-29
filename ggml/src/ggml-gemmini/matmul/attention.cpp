@@ -9,7 +9,7 @@
 #include "../ggml-gemmini-geometry.hpp"
 #include "../../ggml-npu-common/quantization/activation/exsia/local.hpp"
 #include "../../ggml-npu-common/quantization/activation/exsia/exsia_shift.hpp"
-#include "../../ggml-npu-common/quantization/common/hp1_scu.hpp"
+#include "../../ggml-npu-common/quantization/common/mxint_scu.hpp"
 #include "../../ggml-npu-common/quantization/common/math.hpp"
 #include "../../ggml-npu-common/residual/rmd/rmd-bitmap-builder.hpp"
 #include "../residual/rmd/rmd-run-aware.hpp"
@@ -100,7 +100,7 @@ void scaled_add(int64_t & accumulator, int64_t part, int shift) {
 }
 
 size_t stripe_rows(size_t rows, size_t columns, size_t k) {
-    const auto geometry = make_potal_geometry({rows, columns, k}, pe_bits);
+    const auto geometry = make_potal_quantization_geometry({rows, columns, k}, pe_bits);
     require(geometry.ok());
     return geometry.geometry.stripe_rows;
 }
@@ -144,14 +144,14 @@ Stationary stationary(const ggml_tensor & t, size_t head, size_t batch, bool qk)
         }
         if (w.base[j] == std::numeric_limits<int16_t>::max()) w.base[j] = 0;
         for (size_t b = 0; b < theta.size(); ++b)
-            require(quants::hp1::encode_carrier(theta[b] == neg ? neg : theta[b]-w.base[j],
+            require(quants::mxint::encode_carrier(theta[b] == neg ? neg : theta[b]-w.base[j],
                                                 w.carriers[b*w.n+j]));
     }
     if (!qk) {
         w.colsum.resize(w.n);
         for (size_t b = 0; b < w.kp/bk; ++b) {
             for (size_t j = 0; j < w.n; ++j) {
-                if (w.carriers[b*w.n+j] == quants::hp1::zero_carrier) continue;
+                if (w.carriers[b*w.n+j] == quants::mxint::zero_carrier) continue;
                 int64_t sum = 0;
                 for (size_t k = 0; k < bk; ++k) sum += w.codes[0][(b*bk+k)*w.n+j];
                 scaled_add(w.colsum[j], sum, w.carriers[b*w.n+j]);
@@ -348,7 +348,7 @@ struct ScuGemm {
                             part += int32_t(a[i*stride+begin+c])*w[original_k*stationary_stride+j];
                         }
                         const size_t block = runs ? (*runs)[b].original_block_id : b;
-                        acc = quants::hp1::accumulate(acc, quants::hp1::apply_validated(part, carriers[block*stationary_stride+j]));
+                        acc = quants::mxint::accumulate(acc, quants::mxint::apply_validated(part, carriers[block*stationary_stride+j]));
                     }
                 }
                 out[i*n+j] = acc;

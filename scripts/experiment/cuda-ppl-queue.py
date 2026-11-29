@@ -102,8 +102,8 @@ def verify(log, job, chunks):
                         observed_attention_matmuls=attention, verified_attention_matmuls=attention)
         require(all(p.get(k) == v for k, v in expected.items()), 'Wrong PoTal profile/CUDA coverage')
         require(p['integer_gpu_launches'] > 0 and p['residual_gpu_launches'] > 0, 'Missing main/residual CUDA work')
-        s = proof('HP1_SCU_PROOF')
-        require(s.get('schema') == 'hp1-scu-v1' and s.get('dim') == 32
+        s = proof('MXINT_SCU_PROOF')
+        require(s.get('schema') == 'mxint-scu-v1' and s.get('dim') == 32
                 and s.get('final_merge') == 'legacy_fp32_main_plus_residual'
                 and s.get('main_launches') == p['integer_gpu_launches']
                 and s.get('residual_launches') == p['residual_gpu_launches'], 'Wrong SCU execution')
@@ -124,9 +124,9 @@ def verify(log, job, chunks):
                               stripe_folding=False, residual=False,
                               mxint4_matmuls=dense if job['bits'] == 4 else 0,
                               mxint8_matmuls=dense if job['bits'] == 8 else 0), 'Wrong no-compensation baseline')
-            result['hp1_proof'] = h
+            result['mxint_proof'] = h
         else:
-            require('RTN_WA_HP1_PROOF ' not in text, 'Unexpected HP1 weights in Q4_0/E4M3 job')
+            require('RTN_WA_MXINT_PROOF ' not in text, 'Unexpected MXINT weights in Q4_0/E4M3 job')
     if job['kind'] == 'nvfp4':
         n = proof('NVFP4_PROOF')
         expected = dict(schema='nvfp4-fake-v1', complete=True, format='NVFP4', weight_bits=4,
@@ -184,7 +184,7 @@ def settings(job, dataset, phase, identity):
     if job['kind'] == 'nvfp4':
         env.update(GGML_CUDA_NVFP4='1', LD_PRELOAD=str((ROOT / job['preload']).resolve()))
     if job['kind'] == 'potal':
-        env.update(GGML_GEMMINI_CUDA_CPU_EXACT='1', GGML_GEMMINI_HP1_SCU='1',
+        env.update(GGML_GEMMINI_CUDA_CPU_EXACT='1', GGML_GEMMINI_MXINT_SCU='1',
                    GGML_GEMMINI_CUDA_CPU_EXACT_Q6_HEAD='0', GGML_CUDA_RTN_A_BITS='16')
     return dict(schema='mxint-cuda-ppl-v1', job=job, phase=phase, command=command,
                 environment=env, input_sha256=identity, runner_sha256=digest(Path(__file__)))
@@ -278,7 +278,7 @@ def main():
         require(job['kind'] != 'nvfp4' or (job['bits'] == 4 and job.get('weight_bits') == 4
                 and isinstance(job.get('preload'), str) and job['preload']), 'NVFP4 requires explicit reference preload')
         require(job['kind'] != 'fp16' or (job['bits'] == 16 and job.get('weight_bits', 16) == 16), 'FP16 requires A16/W16')
-        require(job['kind'] not in ('potal', 'rtn-mx') or job['bits'] in (4, 8), 'HP1 requires A4/A8')
+        require(job['kind'] not in ('potal', 'rtn-mx') or job['bits'] in (4, 8), 'MXINT requires A4/A8')
         if job['kind'] == 'potal':
             require(job.get('anchor') in (2, 3), 'Invalid stripe anchor')
     if not args.run and not args.check:

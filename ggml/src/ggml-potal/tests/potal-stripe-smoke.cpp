@@ -1,5 +1,5 @@
 // FireSim hardware test of the stripe pipeline (STRIPE_PIPELINE, ExSIA):
-// F32 x Q8_HP1 MUL_MAT graphs computed by the POTAL backend. ExSIA hands every
+// F32 x MXINT8 MUL_MAT graphs computed by the POTAL backend. ExSIA hands every
 // folding-committed stripe to the hart-0 issuer, which runs its Main GEMM and,
 // with residual packets, its Residual GEMM on PoTal (RoCC), then reconstructs
 // and merges on its CPU. Every dst is compared element-exactly with a golden
@@ -55,7 +55,7 @@
 #include <vector>
 
 using namespace ggml::potal;
-namespace hp1 = ggml::potal::quants::weight::hp1;
+namespace mxint = ggml::potal::quants::weight::mxint;
 
 namespace {
 
@@ -71,8 +71,8 @@ ggml_backend_potal_stats stats_of(ggml_backend_t potal) {
     return st;
 }
 
-ggml_tensor * hp1_weight_tensor(ggml_context * ctx, int64_t K, int64_t N, std::mt19937 & rng) {
-    ggml_tensor *                   w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_HP1, K, N);
+ggml_tensor * mxint_weight_tensor(ggml_context * ctx, int64_t K, int64_t N, std::mt19937 & rng) {
+    ggml_tensor *                   w = ggml_new_tensor_2d(ctx, GGML_TYPE_MXINT8, K, N);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::vector<float>              f(N * K);
     for (int64_t n = 0; n < N; ++n) {
@@ -81,7 +81,7 @@ ggml_tensor * hp1_weight_tensor(ggml_context * ctx, int64_t K, int64_t N, std::m
             f[n * K + k]      = nd(rng) * 0.02f * mag[(k / 32 + n) % 4];
         }
     }
-    ggml_quantize_chunk(GGML_TYPE_Q8_HP1, f.data(), w->data, 0, N, K, nullptr);
+    ggml_quantize_chunk(GGML_TYPE_MXINT8, f.data(), w->data, 0, N, K, nullptr);
     return w;
 }
 
@@ -115,17 +115,17 @@ struct golden_result {
 // FULL-style ExSIA of the same input (ws_packet route) -> pipeline golden.
 golden_result golden(const ggml_tensor * w, const ggml_tensor * x, ggml_tensor * expected) {
     golden_result       g;
-    const hp1_shape     s = { x->ne[1], w->ne[1], w->ne[0] };
+    const matmul_shape     s = { x->ne[1], w->ne[1], w->ne[0] };
     potal_tile_plan     plan;
-    hp1_operands        o;
+    matmul_operands        o;
     npu_matmul_args args;
-    hp1::stats          ws;
+    mxint::stats          ws;
     std::vector<float>  want;
-    g.ok = potal_tile_select((size_t) s.m, (size_t) s.n, (size_t) s.k, hp1::block_k / POTAL_HW_DIM, &plan) ==
+    g.ok = potal_tile_select((size_t) s.m, (size_t) s.n, (size_t) s.k, mxint::block_k / POTAL_HW_DIM, &plan) ==
                POTAL_OK &&
            o.allocate(s) &&
            init_args(w, expected, s, "", "golden", ggml::npu::residual::ResidualRoute::ws_packet, plan, args) &&
-           unpack_weights(args, o, &ws) == hp1::status::ok && quantize_activations(x, args, o) &&
+           unpack_weights(args, o, &ws) == mxint::status::ok && quantize_activations(x, args, o) &&
            potal_test::pipeline_golden(args, o, want, &g.counts);
     if (g.ok) {
         std::memcpy(expected->data, want.data(), want.size() * sizeof(float));
@@ -151,7 +151,7 @@ void run_case(ggml_backend_t potal, const char * name, int64_t M, int64_t N, int
               std::mt19937 & rng, size_t min_stripes) {
     ggml_init_params ip = { (size_t) (4 * (N * K + 2 * M * N + M * K) + 64 * 1024 * 1024), nullptr, false };
     ggml_context_ptr ctx(ggml_init(ip));
-    ggml_tensor *    w        = hp1_weight_tensor(ctx.get(), K, N, rng);
+    ggml_tensor *    w        = mxint_weight_tensor(ctx.get(), K, N, rng);
     ggml_tensor *    x        = activations(ctx.get(), K, M, rng, outlier, blocks);
     ggml_tensor *    y        = ggml_mul_mat(ctx.get(), w, x);
     ggml_tensor *    expected = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, N, M);
@@ -177,7 +177,7 @@ void run_case(ggml_backend_t potal, const char * name, int64_t M, int64_t N, int
     const uint64_t writes    = a.scale_writes - b.scale_writes;
     const uint64_t releases  = a.scale_releases - b.scale_releases;
     const bool     matched   = gold.ok && status == GGML_STATUS_SUCCESS && same(y, expected, name);
-    const bool     ok = matched && a.hp1_completed == b.hp1_completed + 1 && a.hp1_failed == b.hp1_failed &&
+    const bool     ok = matched && a.mxint_completed == b.mxint_completed + 1 && a.mxint_failed == b.mxint_failed &&
                     a.stripe_pipeline_nodes == b.stripe_pipeline_nodes + 1 &&
                     a.stripe_pipeline_failed == b.stripe_pipeline_failed && stripes == gold.stripes &&
                     stripes >= min_stripes && main_gemm == stripes && main_fnc == main_loop && main_loop > 0 &&
@@ -315,7 +315,7 @@ int main(int argc, char ** argv) {
     } else {
         std::printf("POTAL_RESIDUAL_GEMM NOT_APPLICABLE compensation=OFF (Main-only control)\n");
     }
-    if (failures != 0 || st.stripe_pipeline_failed != 0 || st.hp1_failed != 0) {
+    if (failures != 0 || st.stripe_pipeline_failed != 0 || st.mxint_failed != 0) {
         std::printf("POTAL_STRIPE_PIPELINE_SMOKE FAIL (%d)\n", failures);
         log::debug("potal.smoke", "[POTAL_STRIPE_SMOKE] FAIL failures=%d", failures);
         return 1;

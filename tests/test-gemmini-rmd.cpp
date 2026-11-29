@@ -1,5 +1,5 @@
 #include "../ggml/src/ggml-gemmini/ggml-gemmini-args.h"
-#include "../ggml/src/ggml-npu-common/quantization/common/hp1_scu.hpp"
+#include "../ggml/src/ggml-npu-common/quantization/common/mxint_scu.hpp"
 #include "../ggml/src/ggml-npu-common/quantization/common/weight_reader.hpp"
 #include "../ggml/src/ggml-npu-common/residual/direct/direct-executor.hpp"
 #include "../ggml/src/ggml-npu-common/residual/residual-capture.hpp"
@@ -569,18 +569,19 @@ bool test_padding_overflow_fails() {
 enum class WeightFamily : uint8_t {
     H0,
     H1,
-    HP1,
+    MXINT,
 };
 
 struct WeightCapabilityFixture {
     ggml_gemmini_args_t args{};
     block_q4_h0         q4_h0{};
-    block_q4_hp1        q4_hp1{};
+    block_mxint4        mxint4{};
     block_q8_0          q8_h0{};
-    block_q8_hp1        q8_hp1{};
-    block_q16_h0        q16_h0{};
-    block_q16_h1        q16_h1{};
-    block_q16_hp1       q16_hp1{};
+    block_mxint8        mxint8{};
+    std::array<int8_t, QK8_0> affine_weights{};
+    uint8_t affine_code = 2;
+    uint16_t affine_offset = 3;
+    float affine_scale = 0.25f;
 
     WeightCapabilityFixture(uint8_t bits, WeightFamily family) {
         using Format               = ggml_gemmini_args_t::weight_format_t;
@@ -591,25 +592,29 @@ struct WeightCapabilityFixture {
         args.native_blocks_per_row = 1;
 
         std::fill(std::begin(q4_h0.qs), std::end(q4_h0.qs), uint8_t{0x88});
-        std::fill(std::begin(q4_hp1.qs), std::end(q4_hp1.qs), uint8_t{0x88});
+        std::fill(std::begin(mxint4.qs), std::end(mxint4.qs), uint8_t{0x88});
         q4_h0.d     = ggml_fp32_to_fp16(0.5f);
         q8_h0.d     = ggml_fp32_to_fp16(0.5f);
-        q16_h0.d    = ggml_fp32_to_fp16(0.5f);
-        q16_h1.c_b  = 2;
-        q16_h1.R    = 3;
-        q16_h1.s_rf = 0.25f;
-        q4_hp1.m = q8_hp1.m = q16_hp1.m = 2;
-        q4_hp1.channel_scale = q8_hp1.channel_scale = q16_hp1.channel_scale = 0.25f;
+        mxint4.m = mxint8.m = 2;
+        mxint4.channel_scale = mxint8.channel_scale = 0.25f;
 
-        if (bits == 4) {
+        if (family == WeightFamily::H1) {
+            args.weight_format = Format::q8_0_unpacked_to_h1;
+            args.B = affine_weights.data();
+            args.sB = QK8_0;
+            args.blocks_per_row = 1;
+            args.c_b = &affine_code;
+            args.R = &affine_offset;
+            args.s_rf = &affine_scale;
+        } else if (bits == 4) {
             if (family == WeightFamily::H0) {
                 args.weight_format       = Format::q4_h0;
                 args.q4_h0_blocks        = &q4_h0;
                 args.native_weight_bytes = sizeof(q4_h0);
             } else {
-                args.weight_format       = Format::q4_hp1;
-                args.q4_hp1_blocks       = &q4_hp1;
-                args.native_weight_bytes = sizeof(q4_hp1);
+                args.weight_format       = Format::mxint4;
+                args.mxint4_blocks       = &mxint4;
+                args.native_weight_bytes = sizeof(mxint4);
             }
         } else if (bits == 8) {
             if (family == WeightFamily::H0) {
@@ -619,24 +624,12 @@ struct WeightCapabilityFixture {
                 args.blocks_K            = 1;
                 args.native_weight_bytes = sizeof(q8_h0);
             } else {
-                args.weight_format         = Format::q8_hp1;
-                args.q8_hp1_blocks         = &q8_hp1;
-                args.q8_hp1_block_count    = 1;
-                args.q8_hp1_blocks_per_row = 1;
-                args.native_weight_bytes   = sizeof(q8_hp1);
+                args.weight_format         = Format::mxint8;
+                args.mxint8_blocks         = &mxint8;
+                args.mxint8_block_count    = 1;
+                args.mxint8_blocks_per_row = 1;
+                args.native_weight_bytes   = sizeof(mxint8);
             }
-        } else if (family == WeightFamily::H0) {
-            args.weight_format       = Format::q16_h0;
-            args.q16_h0_blocks       = &q16_h0;
-            args.native_weight_bytes = sizeof(q16_h0);
-        } else if (family == WeightFamily::H1) {
-            args.weight_format       = Format::q16_h1;
-            args.q16_h1_blocks       = &q16_h1;
-            args.native_weight_bytes = sizeof(q16_h1);
-        } else {
-            args.weight_format       = Format::q16_hp1;
-            args.q16_hp1_blocks      = &q16_hp1;
-            args.native_weight_bytes = sizeof(q16_hp1);
         }
     }
 };
@@ -651,15 +644,15 @@ bool test_weight_capability_happy_table() {
         wroute::WeightScaleDomain domain;
         bool                      compact;
     };
-    constexpr std::array<CapabilityCase, 7> cases = {{
+    constexpr std::array<CapabilityCase, 5> cases = {{
         {4,
          WeightFamily::H0,
          wroute::WeightRouteKind::H0,
          wroute::WeightScaleDomain::FloatingBlock,
          false},
         {4,
-         WeightFamily::HP1,
-         wroute::WeightRouteKind::HP1,
+         WeightFamily::MXINT,
+         wroute::WeightRouteKind::MXINT,
          wroute::WeightScaleDomain::IntegerBlockTimesColumn,
          true},
         {8,
@@ -668,23 +661,13 @@ bool test_weight_capability_happy_table() {
          wroute::WeightScaleDomain::FloatingBlock,
          false},
         {8,
-         WeightFamily::HP1,
-         wroute::WeightRouteKind::HP1,
+         WeightFamily::MXINT,
+         wroute::WeightRouteKind::MXINT,
          wroute::WeightScaleDomain::IntegerBlockTimesColumn,
          true},
-        {16,
-         WeightFamily::H0,
-         wroute::WeightRouteKind::H0,
-         wroute::WeightScaleDomain::FloatingBlock,
-         false},
-        {16,
+        {8,
          WeightFamily::H1,
          wroute::WeightRouteKind::H1,
-         wroute::WeightScaleDomain::IntegerBlockTimesColumn,
-         true},
-        {16,
-         WeightFamily::HP1,
-         wroute::WeightRouteKind::HP1,
          wroute::WeightScaleDomain::IntegerBlockTimesColumn,
          true},
     }};
@@ -718,7 +701,7 @@ bool test_weight_capability_happy_table() {
 bool test_weight_capability_failure_table() {
     namespace wroute = ggml::npu::quants::wroute;
     bool ok          = true;
-    for (uint8_t bits : {uint8_t{4}, uint8_t{8}, uint8_t{16}}) {
+    for (uint8_t bits : {uint8_t{4}, uint8_t{8}}) {
         WeightCapabilityFixture       fixture(bits, WeightFamily::H0);
         const wroute::WeightRoutePlan plan =
             wroute::resolve_weight_route_plan(fixture.args, wroute::WeightScaleInfoMode::Residual);
@@ -746,8 +729,8 @@ const char * weight_family_name(WeightFamily family) {
         return "H0";
     case WeightFamily::H1:
         return "H1";
-    case WeightFamily::HP1:
-        return "HP1";
+    case WeightFamily::MXINT:
+        return "MXINT";
     }
     return "unknown";
 }
@@ -755,12 +738,13 @@ const char * weight_family_name(WeightFamily family) {
 struct DirectOracleFixture {
     ggml_gemmini_args_t                 args{};
     std::array<block_q4_h0, 4>          q4_h0{};
-    std::array<block_q4_hp1, 4>         q4_hp1{};
+    std::array<block_mxint4, 4>         mxint4{};
     std::array<block_q8_0, 4>           q8_h0{};
-    std::array<block_q8_hp1, 4>         q8_hp1{};
-    std::array<block_q16_h0, 4>         q16_h0{};
-    std::array<block_q16_h1, 4>         q16_h1{};
-    std::array<block_q16_hp1, 4>        q16_hp1{};
+    std::array<block_mxint8, 4>         mxint8{};
+    std::array<int8_t, 4 * QK8_0> affine_weights{};
+    std::array<uint8_t, 4> affine_codes{2, 0, 3, 5};
+    std::array<uint16_t, 2> affine_offsets{};
+    std::array<float, 2> affine_scales{0.25f, -0.5f};
     residual::DirectStripePayloadHandle payload;
 
     DirectOracleFixture(uint8_t bits, WeightFamily family) {
@@ -788,7 +772,7 @@ struct DirectOracleFixture {
             blocks[3].qs[15] = 0x4f; // [-8, +7, -4]
         };
         populate_q4(q4_h0);
-        populate_q4(q4_hp1);
+        populate_q4(mxint4);
 
         auto populate_q8 = [](auto & blocks) {
             blocks[0].qs[0]  = -128;
@@ -805,60 +789,45 @@ struct DirectOracleFixture {
             blocks[3].qs[31] = -64;
         };
         populate_q8(q8_h0);
-        populate_q8(q8_hp1);
+        populate_q8(mxint8);
 
-        auto populate_q16 = [](auto & blocks) {
-            blocks[0].qs[0]  = -32768;
-            blocks[0].qs[16] = 32767;
-            blocks[0].qs[31] = -257;
-            blocks[1].qs[0]  = 32767;
-            blocks[1].qs[15] = -32768;
-            blocks[1].qs[31] = 12345;
-            blocks[2].qs[0]  = 32767;
-            blocks[2].qs[16] = -32768;
-            blocks[2].qs[31] = 511;
-            blocks[3].qs[0]  = -32768;
-            blocks[3].qs[15] = 32767;
-            blocks[3].qs[31] = -16384;
-        };
-        populate_q16(q16_h0);
-        populate_q16(q16_h1);
-        populate_q16(q16_hp1);
+        for (size_t block = 0; block < q8_h0.size(); ++block)
+            std::copy_n(q8_h0[block].qs, QK8_0, affine_weights.data() + block * QK8_0);
 
         constexpr std::array<float, 4>    h0_scales     = {0.5f, 0.0f, -1.25f, 2.0f};
-        constexpr std::array<uint8_t, 4>  h1_codes      = {1, 0, 1, 2};
-        constexpr std::array<uint16_t, 4> h1_offsets    = {1, 0, 2, 3};
-        constexpr std::array<float, 4>    h1_columns    = {0.25f, 0.25f, -0.5f, -0.5f};
-        constexpr std::array<int16_t, 4>  hp1_exponents = {
+        constexpr std::array<int16_t, 4>  mxint_exponents = {
             1,
             std::numeric_limits<int16_t>::min(),
             2,
             3,
         };
-        constexpr std::array<float, 4> hp1_columns = {0.125f, 0.125f, -0.75f, -0.75f};
+        constexpr std::array<float, 4> mxint_columns = {0.125f, 0.125f, -0.75f, -0.75f};
         for (size_t i = 0; i < 4; ++i) {
             q4_h0[i].d  = ggml_fp32_to_fp16(h0_scales[i]);
             q8_h0[i].d  = ggml_fp32_to_fp16(h0_scales[i]);
-            q16_h0[i].d = ggml_fp32_to_fp16(h0_scales[i]);
-
-            q16_h1[i].c_b  = h1_codes[i];
-            q16_h1[i].R    = h1_offsets[i];
-            q16_h1[i].s_rf = h1_columns[i];
-
-            q4_hp1[i].m = q8_hp1[i].m = q16_hp1[i].m = hp1_exponents[i];
-            q4_hp1[i].channel_scale = q8_hp1[i].channel_scale = q16_hp1[i].channel_scale =
-                hp1_columns[i];
+            mxint4[i].m = mxint8[i].m = mxint_exponents[i];
+            mxint4[i].channel_scale = mxint8[i].channel_scale =
+                mxint_columns[i];
         }
 
-        if (bits == 4) {
+        if (family == WeightFamily::H1) {
+            args.weight_format = Format::q8_0_unpacked_to_h1;
+            args.B = affine_weights.data();
+            args.sB = args.K;
+            args.transpose_B = true;
+            args.blocks_per_row = 2;
+            args.c_b = affine_codes.data();
+            args.R = affine_offsets.data();
+            args.s_rf = affine_scales.data();
+        } else if (bits == 4) {
             if (family == WeightFamily::H0) {
                 args.weight_format       = Format::q4_h0;
                 args.q4_h0_blocks        = q4_h0.data();
                 args.native_weight_bytes = sizeof(q4_h0);
             } else {
-                args.weight_format       = Format::q4_hp1;
-                args.q4_hp1_blocks       = q4_hp1.data();
-                args.native_weight_bytes = sizeof(q4_hp1);
+                args.weight_format       = Format::mxint4;
+                args.mxint4_blocks       = mxint4.data();
+                args.native_weight_bytes = sizeof(mxint4);
             }
         } else if (bits == 8) {
             if (family == WeightFamily::H0) {
@@ -868,24 +837,12 @@ struct DirectOracleFixture {
                 args.blocks_K            = 2;
                 args.native_weight_bytes = sizeof(q8_h0);
             } else {
-                args.weight_format         = Format::q8_hp1;
-                args.q8_hp1_blocks         = q8_hp1.data();
-                args.q8_hp1_block_count    = q8_hp1.size();
-                args.q8_hp1_blocks_per_row = 2;
-                args.native_weight_bytes   = sizeof(q8_hp1);
+                args.weight_format         = Format::mxint8;
+                args.mxint8_blocks         = mxint8.data();
+                args.mxint8_block_count    = mxint8.size();
+                args.mxint8_blocks_per_row = 2;
+                args.native_weight_bytes   = sizeof(mxint8);
             }
-        } else if (family == WeightFamily::H0) {
-            args.weight_format       = Format::q16_h0;
-            args.q16_h0_blocks       = q16_h0.data();
-            args.native_weight_bytes = sizeof(q16_h0);
-        } else if (family == WeightFamily::H1) {
-            args.weight_format       = Format::q16_h1;
-            args.q16_h1_blocks       = q16_h1.data();
-            args.native_weight_bytes = sizeof(q16_h1);
-        } else {
-            args.weight_format       = Format::q16_hp1;
-            args.q16_hp1_blocks      = q16_hp1.data();
-            args.native_weight_bytes = sizeof(q16_hp1);
         }
 
         residual::DirectStripeBuilder builder;
@@ -920,14 +877,12 @@ struct DirectOracleCase {
     std::array<double, 6>  floating_expected{};
 };
 
-constexpr std::array<DirectOracleCase, 7> kDirectOracleCases = {{
+constexpr std::array<DirectOracleCase, 5> kDirectOracleCases = {{
     {4, WeightFamily::H0, {}, {-21.5, 145.0, 0.0, 0.0, 51.5, -84.0}},
-    {4, WeightFamily::HP1, {-86, 1048, 0, 0, 206, -1272}, {}},
+    {4, WeightFamily::MXINT, {-86, 1048, 0, 0, 206, -1272}, {}},
     {8, WeightFamily::H0, {}, {-361.5, 2580.0, 0.0, 0.0, 855.5, -1389.0}},
-    {8, WeightFamily::HP1, {-1446, 17448, 0, 0, 3422, -21288}, {}},
-    {16, WeightFamily::H0, {}, {-82561.5, 709500.0, 0.0, 0.0, 213375.5, -383109.0}},
-    {16, WeightFamily::H1, {-330246, 2792901, 0, 0, 853502, -3576259}, {}},
-    {16, WeightFamily::HP1, {-330246, 4335528, 0, 0, 853502, -5380008}, {}},
+    {8, WeightFamily::MXINT, {-1446, 17448, 0, 0, 3422, -21288}, {}},
+    {8, WeightFamily::H1, {-1446, 11301, 0, 0, 3422, -14179}, {}},
 }};
 
 template <typename T, size_t N>
@@ -954,8 +909,8 @@ bool direct_outputs_match(const rmd::DirectOutput & lhs, const rmd::DirectOutput
 
 bool test_block_direct_weight_families() {
     bool ok = true;
-    for (WeightFamily family : {WeightFamily::H0, WeightFamily::H1, WeightFamily::HP1}) {
-        DirectOracleFixture fixture(family == WeightFamily::H1 ? 16 : 8, family);
+    for (WeightFamily family : {WeightFamily::H0, WeightFamily::H1, WeightFamily::MXINT}) {
+        DirectOracleFixture fixture(8, family);
         if (!check(fixture.payload != nullptr, "BLOCK direct family fixture builds")) {
             return false;
         }
@@ -983,11 +938,12 @@ bool test_block_direct_weight_families() {
                     code  = fixture.q8_h0[index].qs[k];
                     scale = ggml_fp16_to_fp32(fixture.q8_h0[index].d);
                 } else if (family == WeightFamily::H1) {
-                    const auto & weight = fixture.q16_h1[index];
-                    code                = weight.qs[k];
-                    scale               = static_cast<double>(weight.c_b + weight.R) * weight.s_rf;
+                    code  = fixture.affine_weights[index * QK8_0 + k];
+                    scale = static_cast<double>(fixture.affine_codes[index] +
+                                                fixture.affine_offsets[j]) *
+                            fixture.affine_scales[j];
                 } else {
-                    const auto & weight = fixture.q8_hp1[index];
+                    const auto & weight = fixture.mxint8[index];
                     code                = weight.qs[k];
                     scale = weight.m == std::numeric_limits<int16_t>::min()
                                 ? 0.0
@@ -1005,11 +961,11 @@ bool test_block_direct_weight_families() {
         const auto * fully_scaled = std::get_if<FullyScaledFloat64Correction>(&actual);
         ok = check(status == RmdStatus::success && fully_scaled != nullptr &&
                        fully_scaled->values == expected,
-                   "BLOCK H0/H1/HP1 direct matches independent per-block reference") &&
+                   "BLOCK H0/H1/MXINT direct matches independent per-block reference") &&
              ok;
     }
     if (ok)
-        std::puts("BLOCK_DIRECT_FAMILIES H0=pass H1=pass HP1=pass scales=differ");
+        std::puts("BLOCK_DIRECT_FAMILIES H0=pass H1=pass MXINT=pass scales=differ");
     return ok;
 }
 
@@ -1037,7 +993,7 @@ bool test_direct_oracle_happy_matrix() {
             const auto * output = std::get_if<rmd::BlockScaledInt64Correction>(&actual);
             case_ok =
                 check(output != nullptr && values_match(output->values, test.integer_expected),
-                      "H1/HP1 direct output matches literal integer-domain oracle") &&
+                      "H1/MXINT direct output matches literal integer-domain oracle") &&
                 case_ok;
             if (output != nullptr) {
                 std::vector<rmd::ReferenceResidual> residuals;
@@ -1136,7 +1092,7 @@ bool test_direct_failure_matrix() {
 
     bool ok = test_a16_allocation_products();
 
-    DirectOracleFixture           malformed_payload_fixture(16, WeightFamily::H1);
+    DirectOracleFixture           malformed_payload_fixture(8, WeightFamily::MXINT);
     residual::DirectStripePayload malformed_payload = *malformed_payload_fixture.payload;
     std::swap(malformed_payload.events[0], malformed_payload.events[1]);
     ok = fails_atomically(malformed_payload_fixture.args,
@@ -1145,7 +1101,7 @@ bool test_direct_failure_matrix() {
                           "malformed payload leaves direct output unchanged") &&
          ok;
 
-    DirectOracleFixture missing_extent(16, WeightFamily::H1);
+    DirectOracleFixture missing_extent(8, WeightFamily::MXINT);
     missing_extent.args.native_weight_bytes = 0;
     ok = fails_atomically(missing_extent.args,
                           *missing_extent.payload,
@@ -1153,15 +1109,15 @@ bool test_direct_failure_matrix() {
                           "zero native byte extent rejects atomically") &&
          ok;
 
-    DirectOracleFixture malformed_storage(4, WeightFamily::HP1);
-    malformed_storage.args.native_weight_bytes = sizeof(malformed_storage.q4_hp1) - 1;
+    DirectOracleFixture malformed_storage(4, WeightFamily::MXINT);
+    malformed_storage.args.native_weight_bytes = sizeof(malformed_storage.mxint4) - 1;
     ok = fails_atomically(malformed_storage.args,
                           *malformed_storage.payload,
                           rmd::RmdStatus::unsupported_route,
                           "truncated Q4 storage leaves direct output unchanged") &&
          ok;
 
-    DirectOracleFixture                 reference_fixture(16, WeightFamily::HP1);
+    DirectOracleFixture                 reference_fixture(8, WeightFamily::MXINT);
     std::vector<rmd::ReferenceResidual> malformed_reference = {
         {0, static_cast<uint32_t>(reference_fixture.args.K), 1},
     };
@@ -1174,16 +1130,16 @@ bool test_direct_failure_matrix() {
                "malformed width-native reference input rejects atomically") &&
          ok;
 
-    DirectOracleFixture invalid_h0(16, WeightFamily::H0);
+    DirectOracleFixture invalid_h0(8, WeightFamily::H0);
     const uint16_t      quiet_nan = 0x7e00u;
-    std::memcpy(&invalid_h0.q16_h0[0].d, &quiet_nan, sizeof(quiet_nan));
+    std::memcpy(&invalid_h0.q8_h0[0].d, &quiet_nan, sizeof(quiet_nan));
     ok = fails_atomically(invalid_h0.args,
                           *invalid_h0.payload,
                           rmd::RmdStatus::unsupported_route,
                           "non-finite H0 block scale leaves direct output unchanged") &&
          ok;
 
-    DirectOracleFixture           shape_overflow(16, WeightFamily::H1);
+    DirectOracleFixture           shape_overflow(8, WeightFamily::MXINT);
     residual::DirectStripePayload oversized = *shape_overflow.payload;
     oversized.row_begin                     = 0;
     oversized.row_count                     = std::numeric_limits<size_t>::max() / 2 + 1;
@@ -1193,8 +1149,8 @@ bool test_direct_failure_matrix() {
                           "direct result size overflow leaves output unchanged") &&
          ok;
 
-    DirectOracleFixture scale_overflow(16, WeightFamily::HP1);
-    scale_overflow.q16_hp1[0].m = 62;
+    DirectOracleFixture scale_overflow(8, WeightFamily::MXINT);
+    scale_overflow.mxint8[0].m = 62;
     residual::DirectStripeBuilder scale_builder;
     scale_builder.reset(23, 0, 1, 64, 2);
     scale_builder.add_residual(0, 0, std::numeric_limits<int32_t>::max());
@@ -1208,21 +1164,20 @@ bool test_direct_failure_matrix() {
              ok;
     }
 
-    std::array<block_q16_h1, 2> add_weights{};
-    for (block_q16_h1 & block : add_weights) {
-        std::fill(std::begin(block.qs), std::end(block.qs), int16_t{32767});
-        block.c_b  = 1;
-        block.R    = 2999;
-        block.s_rf = 0.25f;
+    std::array<block_mxint8, 2> add_weights{};
+    for (block_mxint8 & block : add_weights) {
+        std::fill(std::begin(block.qs), std::end(block.qs), int8_t{127});
+        block.m = 20;
+        block.channel_scale = 0.25f;
     }
     ggml_gemmini_args_t add_args{};
     add_args.I = add_args.J        = 1;
     add_args.K                     = 64;
     add_args.block_size_k          = 32;
-    add_args.weight_format         = ggml_gemmini_args_t::weight_format_t::q16_h1;
-    add_args.q16_h1_blocks         = add_weights.data();
-    add_args.native_block_count    = add_weights.size();
-    add_args.native_blocks_per_row = add_weights.size();
+    add_args.weight_format         = ggml_gemmini_args_t::weight_format_t::mxint8;
+    add_args.mxint8_blocks         = add_weights.data();
+    add_args.mxint8_block_count    = add_weights.size();
+    add_args.mxint8_blocks_per_row = add_weights.size();
     add_args.native_weight_bytes   = sizeof(add_weights);
     residual::DirectStripeBuilder add_builder;
     add_builder.reset(29, 0, 1, 64, 1);
@@ -1260,10 +1215,12 @@ struct CompactOracleFixture {
     static constexpr size_t block_count    = columns * blocks_per_row;
 
     ggml_gemmini_args_t                    args{};
-    std::array<block_q4_hp1, block_count>  q4_hp1{};
-    std::array<block_q8_hp1, block_count>  q8_hp1{};
-    std::array<block_q16_h1, block_count>  q16_h1{};
-    std::array<block_q16_hp1, block_count> q16_hp1{};
+    std::array<block_mxint4, block_count>  mxint4{};
+    std::array<block_mxint8, block_count>  mxint8{};
+    std::array<int8_t, columns * logical_k> affine_weights{};
+    std::array<uint8_t, block_count> affine_codes{};
+    std::array<uint16_t, columns> affine_offsets{0, 256, 0};
+    std::array<float, columns> affine_scales{0.125f, 0.25f, 0.375f};
     std::vector<int32_t>                   codes;
     std::array<uint64_t, block_count>      integer_scales{};
     std::vector<CompactOracleResidual>     residuals;
@@ -1283,7 +1240,7 @@ struct CompactOracleFixture {
             return;
         }
 
-        for (auto & block : q4_hp1) {
+        for (auto & block : mxint4) {
             std::fill(std::begin(block.qs), std::end(block.qs), uint8_t{0x88});
         }
         codes.assign(columns * logical_k, 0);
@@ -1302,10 +1259,8 @@ struct CompactOracleFixture {
                 const size_t block_index = j * blocks_per_row + block_id;
                 for (size_t local_k = 0; local_k < kBlockSize; ++local_k) {
                     const size_t seed = 1 + j * 97 + block_id * 43 + local_k * 19;
-                    int32_t      code = bits == 4 ? static_cast<int32_t>(seed % 16) - 8
-                                        : bits == 8
-                                            ? static_cast<int32_t>((seed * 37) % 256) - 128
-                                            : static_cast<int32_t>((seed * 7919) % 65536) - 32768;
+                    int32_t code = bits == 4 ? static_cast<int32_t>(seed % 16) - 8
+                                              : static_cast<int32_t>((seed * 37) % 256) - 128;
                     if (local_k == 0) {
                         code = -(int32_t{1} << (bits - 1));
                     } else if (local_k == 1) {
@@ -1315,12 +1270,11 @@ struct CompactOracleFixture {
                     }
                     codes[j * logical_k + block_id * kBlockSize + local_k] = code;
                     if (bits == 4) {
-                        set_q4(q4_hp1[block_index], local_k, code);
-                    } else if (bits == 8) {
-                        q8_hp1[block_index].qs[local_k] = static_cast<int8_t>(code);
+                        set_q4(mxint4[block_index], local_k, code);
                     } else {
-                        q16_h1[block_index].qs[local_k]  = static_cast<int16_t>(code);
-                        q16_hp1[block_index].qs[local_k] = static_cast<int16_t>(code);
+                        mxint8[block_index].qs[local_k] = static_cast<int8_t>(code);
+                        affine_weights[j * logical_k + block_id * kBlockSize + local_k] =
+                            static_cast<int8_t>(code);
                     }
                 }
             }
@@ -1330,11 +1284,11 @@ struct CompactOracleFixture {
             0,
             1,
             257,
-            65535,
+            258,
             3,
-            1024,
+            4,
         };
-        constexpr std::array<int16_t, block_count> hp1_exponents = {
+        constexpr std::array<int16_t, block_count> mxint_exponents = {
             std::numeric_limits<int16_t>::min(),
             0,
             1,
@@ -1345,44 +1299,40 @@ struct CompactOracleFixture {
         for (size_t index = 0; index < block_count; ++index) {
             const size_t   column   = index / blocks_per_row;
             const uint64_t h1_scale = h1_scales[index];
-            const uint8_t  code     = static_cast<uint8_t>(std::min<uint64_t>(h1_scale, 255));
-            const uint16_t offset   = static_cast<uint16_t>(h1_scale - code);
-            q16_h1[index].c_b       = code;
-            q16_h1[index].R         = offset;
-            q16_h1[index].s_rf      = static_cast<float>(column + 1) * 0.125f;
-
-            q4_hp1[index].m = q8_hp1[index].m = q16_hp1[index].m = hp1_exponents[index];
-            q4_hp1[index].channel_scale                          = q8_hp1[index].channel_scale =
-                q16_hp1[index].channel_scale = static_cast<float>(column + 1) * 0.0625f;
+            affine_codes[index] = static_cast<uint8_t>(h1_scale - affine_offsets[column]);
+            mxint4[index].m = mxint8[index].m = mxint_exponents[index];
+            mxint4[index].channel_scale = mxint8[index].channel_scale =
+                static_cast<float>(column + 1) * 0.0625f;
             integer_scales[index] = family == WeightFamily::H1 ? h1_scale
-                                    : hp1_exponents[index] == std::numeric_limits<int16_t>::min()
+                                    : mxint_exponents[index] == std::numeric_limits<int16_t>::min()
                                         ? 0
                                         : uint64_t{1}
-                                              << static_cast<unsigned>(hp1_exponents[index]);
+                                              << static_cast<unsigned>(mxint_exponents[index]);
         }
 
-        if (bits == 4) {
+        if (family == WeightFamily::H1) {
+            args.weight_format = Format::q8_0_unpacked_to_h1;
+            args.B = affine_weights.data();
+            args.sB = logical_k;
+            args.transpose_B = true;
+            args.blocks_per_row = blocks_per_row;
+            args.c_b = affine_codes.data();
+            args.R = affine_offsets.data();
+            args.s_rf = affine_scales.data();
+        } else if (bits == 4) {
 
-            args.weight_format       = Format::q4_hp1;
-            args.q4_hp1_blocks       = q4_hp1.data();
-            args.native_weight_bytes = sizeof(q4_hp1);
+            args.weight_format       = Format::mxint4;
+            args.mxint4_blocks       = mxint4.data();
+            args.native_weight_bytes = sizeof(mxint4);
 
         } else if (bits == 8) {
 
-            args.weight_format         = Format::q8_hp1;
-            args.q8_hp1_blocks         = q8_hp1.data();
-            args.q8_hp1_block_count    = q8_hp1.size();
-            args.q8_hp1_blocks_per_row = blocks_per_row;
-            args.native_weight_bytes   = sizeof(q8_hp1);
+            args.weight_format         = Format::mxint8;
+            args.mxint8_blocks         = mxint8.data();
+            args.mxint8_block_count    = mxint8.size();
+            args.mxint8_blocks_per_row = blocks_per_row;
+            args.native_weight_bytes   = sizeof(mxint8);
 
-        } else if (family == WeightFamily::H1) {
-            args.weight_format       = Format::q16_h1;
-            args.q16_h1_blocks       = q16_h1.data();
-            args.native_weight_bytes = sizeof(q16_h1);
-        } else {
-            args.weight_format       = Format::q16_hp1;
-            args.q16_hp1_blocks      = q16_hp1.data();
-            args.native_weight_bytes = sizeof(q16_hp1);
         }
 
         const BalancedRadixContract radix = balanced_radix_contract(bits);
@@ -1454,16 +1404,16 @@ bool compact_oracle_output(const CompactOracleFixture & fixture,
             for (size_t row = 0; row < CompactOracleFixture::rows; ++row) {
                 for (size_t j = 0; j < CompactOracleFixture::columns; ++j) {
                     using Format   = ggml_gemmini_args_t::weight_format_t;
-                    const bool hp1 = fixture.args.weight_format == Format::q4_hp1 ||
-                                     fixture.args.weight_format == Format::q8_hp1;
-                    if (hp1) {
+                    const bool mxint = fixture.args.weight_format == Format::mxint4 ||
+                                     fixture.args.weight_format == Format::mxint8;
+                    if (mxint) {
                         namespace wr    = ggml::npu::quants::wreader;
                         namespace route = ggml::npu::quants::wroute;
-                        namespace scu   = ggml::npu::quants::hp1;
+                        namespace scu   = ggml::npu::quants::mxint;
                         const auto plan = route::resolve_weight_route_plan(
-                            fixture.args, route::WeightScaleInfoMode::ResidualHp1Scu);
+                            fixture.args, route::WeightScaleInfoMode::ResidualMxintScu);
                         const auto carrier =
-                            wr::read_hp1_carrier_validated(fixture.args, plan, j, block.block_id);
+                            wr::read_mxint_carrier_validated(fixture.args, plan, j, block.block_id);
                         if (!plan.valid || !carrier.ok())
                             return false;
                         const auto group = std::find_if(
@@ -1511,7 +1461,7 @@ bool compact_oracle_output(const CompactOracleFixture & fixture,
                         expected[lane_base + row * fixture.packet->j_padded + j] = acc;
                         continue;
                     }
-                    // Explicit legacy H1/A16 oracle; not a production HP1 SCU model.
+                    // Explicit legacy H1/A16 oracle; not a production MXINT SCU model.
                     __int128 raw = 0;
                     for (const CompactOracleResidual & residual : fixture.residuals) {
                         if (residual.event.local_row != row || residual.lane_id != lane_id ||
@@ -1542,7 +1492,7 @@ bool compressed_outputs_match(const CompressedOutput & lhs, const CompressedOutp
 }
 
 bool test_block_scale_before_sum() {
-    CompactOracleFixture fixture(8, (8 == 16 ? WeightFamily::H1 : WeightFamily::HP1));
+    CompactOracleFixture fixture(8, WeightFamily::MXINT);
     if (!check(fixture.valid, "BLOCK compact scale fixture builds"))
         return false;
 
@@ -1624,7 +1574,7 @@ bool test_block_scale_before_sum() {
 }
 
 bool test_block_correction_failure_atomicity() {
-    CompactOracleFixture fixture(8, (8 == 16 ? WeightFamily::H1 : WeightFamily::HP1));
+    CompactOracleFixture fixture(8, WeightFamily::MXINT);
     if (!check(fixture.valid, "BLOCK correction failure fixture builds"))
         return false;
 
@@ -1654,7 +1604,10 @@ bool test_block_correction_failure_atomicity() {
     CompressedOutput compressed;
     compressed.j_padded = fixture.packet->j_padded;
     compressed.values   = std::move(values);
-    metadata.scales[0]  = std::numeric_limits<float>::quiet_NaN();
+    const size_t active_scale =
+        (fixture.args.activation_row_offset + fixture.packet->row_begin) *
+        CompactOracleFixture::blocks_per_row;
+    metadata.scales[active_scale] = std::numeric_limits<float>::quiet_NaN();
     correction          = correction_before;
     ok = check(compose_block_rmd_output(fixture.args, *fixture.packet, compressed, correction) ==
                        RmdStatus::invalid_arguments &&
@@ -1662,7 +1615,7 @@ bool test_block_correction_failure_atomicity() {
                "malformed BLOCK scale preserves compact correction") &&
          ok;
 
-    metadata.scales[0] = 1.0f;
+    metadata.scales[active_scale] = 1.0f;
 #if GGML_GEMMINI_WEIGHT_BITS == 8
     auto                channel_args = fixture.args;
     std::vector<elem_t> channel_codes(channel_args.J * channel_args.K, 1);
@@ -1847,11 +1800,10 @@ bool test_compact_oracle_happy_matrix() {
         uint8_t      bits;
         WeightFamily family;
     };
-    constexpr std::array<CompactCase, 4> cases = {{
-        {4, WeightFamily::HP1},
-        {8, WeightFamily::HP1},
-        {16, WeightFamily::H1},
-        {16, WeightFamily::HP1},
+    constexpr std::array<CompactCase, 3> cases = {{
+        {4, WeightFamily::MXINT},
+        {8, WeightFamily::MXINT},
+        {8, WeightFamily::H1},
     }};
 
     bool                                 ok = true;
@@ -1876,16 +1828,17 @@ bool test_compact_oracle_happy_matrix() {
                                                                   kArrayDim,
                                                                   &gather_metrics)
                           : RmdStatus::invalid_packet;
+        const size_t expected_resolutions = test.family == WeightFamily::H1 ? edge_k.size() * 2 : 2;
         bool gather_ok = check(gather_status == RmdStatus::success,
                                "matched-width WeightGather accepts signed edge codes");
         gather_ok =
             check(
                 gather_metrics.weight_values_gathered == edge_k.size() * 2 &&
                     gather_metrics.weight_baseline_address_resolutions == edge_k.size() * 2 &&
-                    gather_metrics.weight_address_resolutions == 2 &&
+                    gather_metrics.weight_address_resolutions == expected_resolutions &&
                     ggml::npu::quants::wreader::test_weight_reader_code_address_resolutions() ==
-                        2,
-                "native gather resolves each selected column block exactly once") &&
+                        expected_resolutions,
+                "native and affine gathers report their expected address resolutions") &&
             gather_ok;
         for (size_t k = 0; k < kArrayDim; ++k) {
             for (size_t j = 0; j < kArrayDim; ++j) {
@@ -1914,7 +1867,8 @@ bool test_compact_oracle_happy_matrix() {
                                                       kArrayDim,
                                                       &gather_metrics) ==
                         RmdStatus::execution_failed &&
-                    wide_tile == valid_tile && gather_metrics.weight_address_resolutions == 2 &&
+                    wide_tile == valid_tile &&
+                    gather_metrics.weight_address_resolutions == expected_resolutions &&
                     gather_metrics.weight_values_gathered == edge_k.size() * 2 &&
                     ggml::npu::quants::wreader::test_weight_reader_code_address_resolutions() ==
                         0,
@@ -1982,15 +1936,6 @@ bool test_compact_oracle_happy_matrix() {
                 ? execute_rmd_stripe_reference(fixture.args, *fixture.packet, actual, &metrics)
                 : RmdStatus::invalid_packet;
         bool case_ok = gather_ok;
-        if (test.bits == 16 && test.family == WeightFamily::HP1) {
-            ok = check(status == RmdStatus::unsupported_route && actual.j_padded == 7 &&
-                           actual.values == std::vector<OutputValue>{91, 92, 93} &&
-                           metrics.packet_call_count == 0,
-                       "A16 HP1 compact execution is explicitly outside the Gemmini "
-                       "SCU contract") &&
-                 case_ok && ok;
-            continue;
-        }
         case_ok =
             check(status == RmdStatus::success, "matched-width compact oracle executes") && case_ok;
         case_ok = check(actual.domain == CompressedOutput::Domain::block_scaled_int64 &&
@@ -2077,10 +2022,10 @@ bool test_compact_oracle_happy_matrix() {
 bool test_full_int32_compact_direct_agreement(size_t rows) {
     namespace act = ggml::npu::quants::act;
     bool ok       = true;
-    for (uint8_t bits : {uint8_t{4}, uint8_t{8}, uint8_t{16}}) {
+    for (uint8_t bits : {uint8_t{4}, uint8_t{8}}) {
         for (WeightFamily family :
-             bits == 16 ? std::vector<WeightFamily>{WeightFamily::H1, WeightFamily::HP1}
-                        : std::vector<WeightFamily>{WeightFamily::HP1}) {
+             bits == 8 ? std::vector<WeightFamily>{WeightFamily::H1, WeightFamily::MXINT}
+                        : std::vector<WeightFamily>{WeightFamily::MXINT}) {
             WeightCapabilityFixture fixture(bits, family);
             const auto              contract       = balanced_radix_contract(bits);
             int64_t                 carry_boundary = 0;
@@ -2108,12 +2053,12 @@ bool test_full_int32_compact_direct_agreement(size_t rows) {
                        "full int32 fixture activation storage allocates"))
                 return false;
             fixture.args.act_quant.storage().emplace<act::tensor::Meta>().scale = 0.5f;
-            fixture.q4_hp1.qs[0]                                                = 0x85;
-            fixture.q4_hp1.qs[15]                                               = 0xd8;
-            fixture.q8_hp1.qs[0]                                                = -3;
-            fixture.q8_hp1.qs[31]                                               = 5;
-            fixture.q16_h1.qs[0] = fixture.q16_hp1.qs[0] = -3;
-            fixture.q16_h1.qs[31] = fixture.q16_hp1.qs[31] = 5;
+            fixture.mxint4.qs[0]                                                = 0x85;
+            fixture.mxint4.qs[15]                                               = 0xd8;
+            fixture.mxint8.qs[0]                                                = -3;
+            fixture.mxint8.qs[31]                                               = 5;
+            fixture.affine_weights[0] = -3;
+            fixture.affine_weights[31] = 5;
 
             RmdStripeBuilder              compact_builder;
             residual::DirectStripeBuilder direct_builder;
@@ -2138,19 +2083,6 @@ bool test_full_int32_compact_direct_agreement(size_t rows) {
             Correction          composed = streamed;
             CompressedOutput    compressed;
             RmdExecutionMetrics metrics{};
-            if (bits == 16 && family == WeightFamily::HP1) {
-                ok =
-                    check(execute_rmd_stripe_reference(fixture.args, *packet, streamed, &metrics) ==
-                                  RmdStatus::unsupported_route &&
-                              std::get<PreScaledFloat64Correction>(streamed).values ==
-                                  std::vector<double>{-7.5} &&
-                              residual::execute_direct_stripe(
-                                  fixture.args, *direct_payload, direct) == RmdStatus::success,
-                          "A16 NPU is unsupported while explicit full-int32 "
-                          "CPU-direct remains available") &&
-                    ok;
-                continue;
-            }
             if (!check(execute_rmd_stripe_reference(fixture.args, *packet, streamed, &metrics) ==
                                RmdStatus::success &&
                            execute_rmd_stripe_reference(fixture.args, *packet, compressed) ==
@@ -2256,8 +2188,8 @@ bool test_full_int32_compact_direct_agreement(size_t rows) {
 
 bool test_compact_residual_metrics() {
     bool ok = true;
-    for (uint8_t bits : {uint8_t{4}, uint8_t{8}, uint8_t{16}}) {
-        CompactOracleFixture fixture(bits, (bits == 16 ? WeightFamily::H1 : WeightFamily::HP1));
+    for (uint8_t bits : {uint8_t{4}, uint8_t{8}}) {
+        CompactOracleFixture fixture(bits, WeightFamily::MXINT);
         if (!check(fixture.valid, "residual metrics weight fixture builds"))
             return false;
         const auto                    contract = balanced_radix_contract(bits);
@@ -2298,7 +2230,7 @@ bool test_compact_residual_metrics() {
                            RmdStatus::success,
                    "residual metrics fixture executes compact and direct"))
             return false;
-        const bool hp1_scu = bits == 4 || bits == 8;
+        const bool mxint_scu = bits == 4 || bits == 8;
         std::vector<int64_t> expected(rows * columns, 0);
         std::vector<int64_t> direct_expected(rows * columns, 0);
         for (size_t j = 0; j < columns; ++j) {
@@ -2314,7 +2246,7 @@ bool test_compact_residual_metrics() {
             const int64_t tail_contribution =
                 static_cast<int64_t>(negative) * fixture.code(j, 2 * kBlockSize - 1) * second_scale;
             direct_expected[2 * columns + j] = carry_contribution + tail_contribution;
-            if (hp1_scu) {
+            if (mxint_scu) {
                 // This row has one event in the first block: saturate each centered-radix
                 // digit's shifted dot before recomposing, independently of the SCU helpers.
                 int64_t remaining  = std::numeric_limits<int32_t>::max();
@@ -2395,7 +2327,7 @@ bool test_compact_residual_metrics() {
                        metrics.packet_bytes == payload_bytes + metadata_bytes &&
                        metrics.gathered_weight_host_bytes == 21 * columns * sizeof(int32_t) &&
                        metrics.block_scale_values_bytes ==
-                           2 * columns * (hp1_scu ? sizeof(uint32_t) : sizeof(uint64_t)) &&
+                           2 * columns * (mxint_scu ? sizeof(uint32_t) : sizeof(uint64_t)) &&
                        metrics.correction_bytes == rows * columns * sizeof(int64_t) &&
                        metrics.logical_dot_result_bytes ==
                            expected_dot_rows * columns * sizeof(int64_t) &&
@@ -2433,22 +2365,19 @@ bool test_compact_residual_metrics() {
 bool test_shared_weight_merge_preparation() {
     namespace wreader = ggml::npu::quants::wreader;
     namespace act     = ggml::npu::quants::act;
-    WeightCapabilityFixture fixture(GGML_GEMMINI_WEIGHT_BITS, WeightFamily::HP1);
+    WeightCapabilityFixture fixture(GGML_GEMMINI_WEIGHT_BITS, WeightFamily::MXINT);
     auto &                  args = fixture.args;
 #if GGML_GEMMINI_WEIGHT_BITS == 4
-    std::array<block_q4_hp1, 3> blocks{};
-    args.q4_hp1_blocks = blocks.data();
-#elif GGML_GEMMINI_WEIGHT_BITS == 16
-    std::array<block_q16_hp1, 3> blocks{};
-    args.q16_hp1_blocks = blocks.data();
+    std::array<block_mxint4, 3> blocks{};
+    args.mxint4_blocks = blocks.data();
 #else
-    std::array<block_q8_hp1, 3> blocks{};
-    args.q8_hp1_blocks = blocks.data();
+    std::array<block_mxint8, 3> blocks{};
+    args.mxint8_blocks = blocks.data();
 #endif
     args.I                  = 3;
     args.K                  = kBlockSize * blocks.size();
-    args.q8_hp1_block_count = args.native_block_count = blocks.size();
-    args.q8_hp1_blocks_per_row = args.native_blocks_per_row = blocks.size();
+    args.mxint8_block_count = args.native_block_count = blocks.size();
+    args.mxint8_blocks_per_row = args.native_blocks_per_row = blocks.size();
     args.native_weight_bytes                                = sizeof(blocks);
     for (size_t block = 0; block < blocks.size(); ++block) {
 #if GGML_GEMMINI_WEIGHT_BITS == 4
@@ -2482,14 +2411,12 @@ bool test_shared_weight_merge_preparation() {
         const int64_t expected =
             static_cast<int64_t>(residuals[stripe]) * 5 * (stripe == 0 ? 4 : 8);
         corrections[stripe] = BlockScaledInt64Correction{{expected}};
-#if GGML_GEMMINI_WEIGHT_BITS != 16
         Correction reference;
         if (!check(execute_rmd_stripe_reference(stripe_args[stripe], *packets[stripe], reference) ==
                            RmdStatus::success &&
                        direct_outputs_match(reference, corrections[stripe]),
-                   "shared-merge inputs agree with the explicit HP1 numerical reference"))
+                   "shared-merge inputs agree with the explicit MXINT numerical reference"))
             return false;
-#endif
     }
     std::array<RmdStatus, 3>          statuses{};
     std::array<float, 3>              shared_output{7, 7, 7};
@@ -2606,7 +2533,7 @@ bool test_shared_weight_merge_preparation() {
                    fresh_output[0] == 168.25f,
                "a fresh job reads changed metadata at the same storage address") &&
          ok;
-    // All nonnegative INT16 HP1 exponents are valid SCU carriers. Exercise
+    // All nonnegative INT16 MXINT exponents are valid SCU carriers. Exercise
     // metadata rejection with an actually invalid negative exponent instead.
     blocks[0].m = -1;
     rmd::detail::RmdWeightPreparation overflow_job;
@@ -2615,7 +2542,7 @@ bool test_shared_weight_merge_preparation() {
                    stripe_args[0], *packets[0], correction, overflow_job, &metrics) ==
                        RmdStatus::unsupported_route &&
                    direct_outputs_match(correction, sentinel) && metrics.packet_call_count == 73,
-               "a fresh job rejects invalid HP1 carrier metadata without "
+               "a fresh job rejects invalid MXINT carrier metadata without "
                "changing output metrics") &&
          ok;
     ok = check(execute_rmd_stripe_ws(stripe_args[0], *packets[0], correction) ==
@@ -2686,7 +2613,7 @@ bool test_compact_failure_matrix() {
         return false;
     }
 
-    for (uint8_t bits : {uint8_t{4}, uint8_t{8}, uint8_t{16}}) {
+    for (uint8_t bits : {uint8_t{4}, uint8_t{8}}) {
         WeightCapabilityFixture                              h0(bits, WeightFamily::H0);
         const ggml::npu::quants::wroute::WeightRoutePlan h0_plan =
             ggml::npu::quants::wroute::resolve_weight_route_plan(
@@ -2734,7 +2661,7 @@ bool test_compact_failure_matrix() {
                           "HP2 compact rejects before packet dispatch") &&
          ok;
 
-    CompactOracleFixture forged_mask(8, WeightFamily::HP1);
+    CompactOracleFixture forged_mask(8, WeightFamily::MXINT);
     ok = check(forged_mask.valid, "forged K-mask fixture builds") && ok;
     if (forged_mask.valid) {
         StripePacket malformed = *forged_mask.packet;
@@ -2746,7 +2673,7 @@ bool test_compact_failure_matrix() {
              ok;
     }
 
-    CompactOracleFixture mixed(16, WeightFamily::H1);
+    CompactOracleFixture mixed(4, WeightFamily::MXINT);
     mixed.args.A.allocate(CompactOracleFixture::rows, CompactOracleFixture::logical_k, 8);
     ok = check(mixed.valid, "mixed artifact compact fixture builds") && ok;
     if (mixed.valid) {
@@ -2759,7 +2686,7 @@ bool test_compact_failure_matrix() {
 
 #if defined(GGML_GEMMINI_TESTING)
     if constexpr (GGML_GEMMINI_ACTIVATION_BITS == 4) {
-        CompactOracleFixture a4_native(4, (4 == 16 ? WeightFamily::H1 : WeightFamily::HP1));
+        CompactOracleFixture a4_native(4, WeightFamily::MXINT);
         if (!check(a4_native.valid, "A4 native rejection fixture builds"))
             return false;
         CompressedOutput    output = sentinel;
@@ -2777,9 +2704,9 @@ bool test_compact_failure_matrix() {
                 "A4 digits cannot enter an elem_t-addressed raw WS adapter") &&
             ok;
     }
-    constexpr uint8_t mismatch_bits = GGML_GEMMINI_ACTIVATION_BITS == 16 ? uint8_t{8} : uint8_t{16};
+    constexpr uint8_t mismatch_bits = GGML_GEMMINI_ACTIVATION_BITS == 4 ? uint8_t{8} : uint8_t{4};
     CompactOracleFixture mismatched_native(
-        mismatch_bits, (mismatch_bits == 16 ? WeightFamily::H1 : WeightFamily::HP1));
+        mismatch_bits, WeightFamily::MXINT);
     ok = check(mismatched_native.valid, "packet/build mismatch compact fixture builds") && ok;
     if (mismatched_native.valid) {
         CompressedOutput    output = sentinel;
@@ -2795,7 +2722,7 @@ bool test_compact_failure_matrix() {
     }
     CompactOracleFixture truncated_native(
         GGML_GEMMINI_WEIGHT_BITS,
-        (GGML_GEMMINI_WEIGHT_BITS == 16 ? WeightFamily::H1 : WeightFamily::HP1));
+        WeightFamily::MXINT);
     --truncated_native.args.native_weight_bytes;
     if (truncated_native.valid) {
         CompressedOutput    output = sentinel;
@@ -2816,80 +2743,13 @@ bool test_compact_failure_matrix() {
     } else {
         ok = check(false, "truncated native fixture builds") && ok;
     }
-    if (sizeof(elem_t) < sizeof(int16_t)) {
-        CompactOracleFixture                      wide_source(16, WeightFamily::HP1);
-        const std::array<uint16_t, 2>             local_k = {2, 0};
-        std::array<elem_t, kArrayDim * kArrayDim> tile{};
-        tile.fill(71);
-        const auto          before = tile;
-        RmdExecutionMetrics metrics{};
-        metrics.weight_values_gathered     = 19;
-        metrics.weight_address_resolutions = 23;
-        ok = check(wide_source.valid &&
-                       gather_weight_tile_for_test(wide_source.args,
-                                                   1,
-                                                   local_k.data(),
-                                                   local_k.size(),
-                                                   1,
-                                                   2,
-                                                   tile.data(),
-                                                   kArrayDim,
-                                                   &metrics) == RmdStatus::overflow &&
-                       tile == before && metrics.weight_values_gathered == 19 &&
-                       metrics.weight_address_resolutions == 23,
-                   "late code narrowing overflow preserves the whole tile and "
-                   "metrics") &&
-             ok;
-    }
 #else
     ok = check(false, "compact failure matrix requires GGML_GEMMINI_TESTING") && ok;
 #endif
 
-    CompactOracleFixture scale_overflow(16, WeightFamily::HP1);
-    scale_overflow.q16_hp1[0].m = 62;
-    std::fill(std::begin(scale_overflow.q16_hp1[0].qs),
-              std::end(scale_overflow.q16_hp1[0].qs),
-              int16_t{32767});
-    ok = check(scale_overflow.valid, "scale overflow compact fixture builds") && ok;
-    if (scale_overflow.valid) {
-#if defined(GGML_GEMMINI_TESTING)
-        CompressedOutput    output = sentinel;
-        RmdExecutionMetrics metrics{};
-        const RmdStatus     status = execute_rmd_stripe_reference(
-            scale_overflow.args, *scale_overflow.packet, output, &metrics);
-        ok = check(status == RmdStatus::unsupported_route &&
-                       compressed_outputs_match(output, sentinel) &&
-                       metrics.packet_call_count == 0 && metrics.ws_call_count == 0 &&
-                       metrics.matmul_call_count == 0,
-                   "unsupported A16 HP1 execution preserves compressed output and "
-                   "metrics") &&
-             ok;
-        const Correction correction_sentinel = PreScaledFloat64Correction{{13.25, -9.5}};
-        Correction       correction          = correction_sentinel;
-        metrics.packet_call_count            = 17;
-        metrics.matmul_call_count            = 19;
-        metrics.residual_nnz                 = 29;
-        metrics.residual_max                 = 31;
-        metrics.digit_nnz                    = 37;
-        metrics.gathered_weight_host_bytes   = 41;
-        ok = check(execute_rmd_stripe_reference(
-                       scale_overflow.args, *scale_overflow.packet, correction, &metrics) ==
-                           RmdStatus::unsupported_route &&
-                       direct_outputs_match(correction, correction_sentinel) &&
-                       metrics.packet_call_count == 17 && metrics.matmul_call_count == 19 &&
-                       metrics.residual_nnz == 29 &&
-                       metrics.residual_max == 31 && metrics.digit_nnz == 37 &&
-                       metrics.gathered_weight_host_bytes == 41,
-                   "unsupported A16 HP1 stream preserves correction and existing metrics") &&
-             ok;
-#else
-        ok = check(false, "scale overflow oracle requires GGML_GEMMINI_TESTING") && ok;
-#endif
-    }
-
     CompactOracleFixture malformed(
         GGML_GEMMINI_ACTIVATION_BITS,
-        (GGML_GEMMINI_ACTIVATION_BITS == 16 ? WeightFamily::H1 : WeightFamily::HP1));
+        WeightFamily::MXINT);
     ok = check(malformed.valid, "malformed compact fixture builds") && ok;
     if (malformed.valid) {
         StripePacket packet = *malformed.packet;
@@ -2995,8 +2855,7 @@ static bool test_empty_capture_and_single_sink_selection() {
     ws.reset(0, 0, 1, 1, 1);
     const ResidualStripePayload ws_empty = ws.finish();
     DirectOracleFixture         fixture(GGML_GEMMINI_ACTIVATION_BITS,
-                                        GGML_GEMMINI_ACTIVATION_BITS == 16 ? WeightFamily::H1
-                                                                           : WeightFamily::HP1);
+                                        WeightFamily::MXINT);
     DirectStripePayload         empty;
     empty.row_count = fixture.args.I;
     empty.logical_k = fixture.args.K;

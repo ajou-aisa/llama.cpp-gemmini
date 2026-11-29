@@ -22,8 +22,8 @@ struct WeightScaleInfo {
 enum class WeightScaleInfoMode {
     CommonOutput,
     Residual,
-    // NPU HP1 consumes the original carrier, not an expanded integer factor.
-    ResidualHp1Scu,
+    // NPU MXINT consumes the original carrier, not an expanded integer factor.
+    ResidualMxintScu,
 };
 
 WeightScaleInfo build_weight_scale_info(const npu_matmul_args & args, WeightScaleInfoMode mode);
@@ -40,7 +40,7 @@ enum class WeightRouteKind {
     Q8ChannelSidecar,
     H0,
     H1,
-    HP1,
+    MXINT,
 };
 
 enum class WeightScaleDomain {
@@ -74,7 +74,7 @@ struct WeightRoutePlan {
     bool              cpu_direct_capable   = false;
     bool              compact_capable      = false;
     bool              valid                = false;
-    bool              hp1_carriers = false; // explicit NPU/reference scale-validation domain
+    bool              mxint_carriers = false; // explicit NPU/reference scale-validation domain
 };
 
 WeightRoutePlan resolve_weight_route_plan(const npu_matmul_args & args,
@@ -104,7 +104,7 @@ float route_weight_scale(const WeightRoutePlan &     plan,
 //
 //     weight_scale(j, block) == integer_block(j, block) * column_float(j)
 //
-// H1 and HP1 satisfy this for every supported width. H0 deliberately does
+// H1 and MXINT satisfy this for every supported width. H0 deliberately does
 // not: its arbitrary floating block scale belongs to the CPU-direct path.
 bool route_supports_integer_block_scale(const WeightRoutePlan & plan);
 
@@ -120,10 +120,10 @@ inline bool is_q8_h2_args(const npu_matmul_args & args) {
            args.q8_h2_blocks != nullptr && args.q8_h2_blocks_per_row > 0;
 }
 
-inline bool is_q8_hp1_args(const npu_matmul_args & args) {
-    return args.weight_format == npu_matmul_args::weight_format_t::q8_hp1 &&
-           args.q8_hp1_blocks != nullptr && args.q8_hp1_block_count > 0 &&
-           args.q8_hp1_blocks_per_row > 0;
+inline bool is_mxint8_args(const npu_matmul_args & args) {
+    return args.weight_format == npu_matmul_args::weight_format_t::mxint8 &&
+           args.mxint8_blocks != nullptr && args.mxint8_block_count > 0 &&
+           args.mxint8_blocks_per_row > 0;
 }
 
 inline bool is_q8_hp2_args(const npu_matmul_args & args) {
@@ -141,9 +141,9 @@ inline bool is_q8_channel_dense_sidecar_args(const npu_matmul_args & args) {
     return args.has_q8_channel_dense_sidecar_contract();
 }
 
-inline bool has_q8_hp1_native_contract(const npu_matmul_args & args) {
-    return args.B == nullptr && !args.weight_i8_scale_active && is_q8_hp1_args(args) &&
-           args.has_q8_hp1_contract();
+inline bool has_mxint8_native_contract(const npu_matmul_args & args) {
+    return args.B == nullptr && !args.weight_i8_scale_active && is_mxint8_args(args) &&
+           args.has_mxint8_contract();
 }
 
 inline bool has_q8_hp2_native_contract(const npu_matmul_args & args) {
@@ -160,10 +160,7 @@ inline bool is_native_matched_width_format(const npu_matmul_args & args) {
     using Format = npu_matmul_args::weight_format_t;
     switch (args.weight_format) {
     case Format::q4_h0:
-    case Format::q4_hp1:
-    case Format::q16_h0:
-    case Format::q16_h1:
-    case Format::q16_hp1:
+    case Format::mxint4:
         return true;
     default:
         return false;
@@ -174,7 +171,7 @@ inline WeightLayout resolve_weight_layout(const npu_matmul_args & args) {
     if (is_q8_channel_direct_read_args(args) || is_q8_channel_dense_sidecar_args(args))
         return WeightLayout::JxK_ColMajor;
 
-    if (is_native_matched_width_format(args) || is_q8_hp1_args(args) || is_q8_hp2_args(args) ||
+    if (is_native_matched_width_format(args) || is_mxint8_args(args) || is_q8_hp2_args(args) ||
         is_affine_weight_args(args) || args.transpose_B)
         return WeightLayout::JxK_ColMajor;
 
@@ -182,7 +179,7 @@ inline WeightLayout resolve_weight_layout(const npu_matmul_args & args) {
 }
 
 inline size_t resolve_weight_stride_elems(const npu_matmul_args & args) {
-    if (is_native_matched_width_format(args) || is_q8_hp1_args(args) || is_q8_hp2_args(args) ||
+    if (is_native_matched_width_format(args) || is_mxint8_args(args) || is_q8_hp2_args(args) ||
         is_affine_weight_args(args))
         return args.K;
 

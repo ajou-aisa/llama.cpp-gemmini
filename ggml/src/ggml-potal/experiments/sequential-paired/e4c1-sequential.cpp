@@ -1,4 +1,7 @@
 #include "e4c1-sequential.hpp"
+#if defined(GGML_POTAL_PROTOCOL)
+#include "../../matmul/protocol-session.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -45,6 +48,14 @@ struct executor {
     executor(const gp::potal_paired_request & request, const options & config,
              gp::potal_paired_report & result, statistics & counters) :
         req(request), cfg(config), report(result), stats(counters) {}
+
+    potal_status close() {
+#if defined(GGML_POTAL_PROTOCOL)
+        return gp::production_resident_close(&session);
+#else
+        return potal_paired_resident_close(&session);
+#endif
+    }
 
     template<class Call> potal_status call(scope kind, const char * stage, Call action) {
         potal_status result;
@@ -412,7 +423,13 @@ struct executor {
     }
 
     void execute() {
-        call(scope::prepare, "prepare", [&] { return potal_paired_resident_prepare(session); });
+        call(scope::prepare, "prepare", [&] {
+#if defined(GGML_POTAL_PROTOCOL)
+            return gp::production_resident_prepare(session);
+#else
+            return potal_paired_resident_prepare(session);
+#endif
+        });
         ++stats.fences;
         for (size_t j = 0; j < report.tile.j_groups; ++j) {
             const size_t j_begin = j * report.tile.tile_J * D;
@@ -441,7 +458,7 @@ struct executor {
         stats.commands = q.core.commands; stats.drains = q.core.drains;
         if (q.pending || q.control_pending || q.core.failed || q.core.live_scale_slots ||
             q.readable[0] || q.readable[1]) throw issue_error{POTAL_ERR_BUSY, "final_state"};
-        call(scope::close, "close", [&] { return potal_paired_resident_close(&session); });
+        call(scope::close, "close", [&] { return close(); });
         for (size_t row = 0; row < req.rows; ++row)
             std::copy_n(main_result.data() + row * req.n, req.n, req.c_main + row * req.ldc_main);
         for (size_t row = 0; row < report.tile.residual_lane_rows; ++row)
@@ -457,11 +474,11 @@ struct executor {
         if (q.state == POTAL_RESIDENT_WS_FAILED) {
             const auto cleanup = potal_paired_session_cleanup(session);
             if (cleanup == POTAL_OK) {
-                const auto closed = potal_paired_resident_close(&session);
+                const auto closed = close();
                 report.cleaned = session == nullptr && closed == q.core.error;
             }
         } else if (q.state == POTAL_RESIDENT_WS_NEW && !q.pending && !q.control_pending) {
-            (void)potal_paired_resident_close(&session);
+            (void)close();
         }
         // A quarantined or otherwise refused close retains the C11-owned DMA
         // pools and exclusion. Never retry a Fence or invent healthy ownership.
@@ -533,7 +550,13 @@ status run(const gp::potal_paired_request & req, const potal_resident_ws_options
                 std::chrono::steady_clock::now() - start).count();
             i.calls = 1;
         }
-        ex.call(scope::prepare, "open", [&] { return potal_paired_resident_open(transport, &ex.session); });
+        ex.call(scope::prepare, "open", [&] {
+#if defined(GGML_POTAL_PROTOCOL)
+            return gp::production_resident_open(transport, &ex.session);
+#else
+            return potal_paired_resident_open(transport, &ex.session);
+#endif
+        });
         stats.software_only = potal_paired_resident_query(ex.session).software_only != 0;
         report.issued = true; // Real or explicitly software-only capability commands.
         ex.execute();

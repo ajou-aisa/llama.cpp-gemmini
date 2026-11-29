@@ -13,10 +13,10 @@ extern "C" {
 // (activations, ne = {K, M}), 2-D and in host memory, in two forms:
 //   - src0 and src1 GGML_TYPE_I8, contiguous, M = N = 16, K = 16 or 32: one
 //     validated GEMM, every scale carrier x1; dst gets the exact INT32 sums.
-//   - src0 GGML_TYPE_Q8_HP1 and src1 GGML_TYPE_F32, both contiguous (no
+//   - src0 GGML_TYPE_MXINT8 and src1 GGML_TYPE_F32, both contiguous (no
 //     row gaps), any M, N and K % 32 == 0: INT8 activation quantization by the
 //     configured Gemmini algorithm (GGML_GEMMINI_ACTIVATION_QUANT = EXSIA,
-//     TENSOR, TOKEN, BLOCK or STRIPE), HP1 exponents as SCU carriers,
+//     TENSOR, TOKEN, BLOCK or STRIPE), MXINT exponents as SCU carriers,
 //     Gemmini-compatible tiling (potal_tiled_matmul_auto) on the route of the
 //     activation metadata ("<activation>+block"), F32 reconstruction and, with
 //     GGML_GEMMINI_ENABLE_RMD, the cpu_direct residual correction (FULL mode).
@@ -32,6 +32,14 @@ extern "C" {
 // Static registration only (GGML_BACKEND_DL=OFF).
 
 GGML_BACKEND_API ggml_backend_t ggml_backend_potal_init(void);
+// NPU_PROTOCOL builds require an explicitly supplied, already-open client.
+// Set once before the first compute. The backend borrows the client, transport,
+// registry and memory service until its final compute returns; the caller owns
+// OPEN/CLOSE and must not concurrently use or destroy those objects.
+// Returns false when protocol support is absent or compute already started.
+struct potal_protocol_client;
+GGML_BACKEND_API bool ggml_backend_potal_set_protocol(ggml_backend_t backend,
+                                                     struct potal_protocol_client *client);
 
 GGML_BACKEND_API bool ggml_backend_is_potal(ggml_backend_t backend);
 
@@ -51,7 +59,7 @@ enum ggml_potal_reject {
 
 GGML_BACKEND_API const char * ggml_potal_reject_name(enum ggml_potal_reject reason);
 
-// Route of an F32 x Q8_HP1 MUL_MAT: activation metadata x HP1 block-scaled weight.
+// Route of an F32 x MXINT8 MUL_MAT: activation metadata x MXINT block-scaled weight.
 enum ggml_potal_route {
     GGML_POTAL_ROUTE_TENSOR_BLOCK = 0, // one activation scale
     GGML_POTAL_ROUTE_TOKEN_BLOCK,      // one scale per row
@@ -90,14 +98,14 @@ struct ggml_backend_potal_stats {
     int      issuer_cpu;      // Linux CPU whose /proc/cpuinfo hart is 0, -1 if not ready
     long     issuer_tid;      // -1 if not ready
 
-    // Q8_HP1 x F32 path (hw_requests, scale_s, issue_s, fence_s and
+    // MXINT8 x F32 path (hw_requests, scale_s, issue_s, fence_s and
     // last_status above include it).
-    uint64_t hp1_nodes;          // HP1 MUL_MAT nodes accepted by graph_compute
-    uint64_t hp1_completed;      // dst reconstructed from fenced hardware C (and compensated, if ON)
-    uint64_t hp1_failed;         // dst set to NaN
-    uint64_t prefill_shaped_nodes; // HP1 nodes with M > 1
-    uint64_t decode_shaped_nodes;  // HP1 nodes with M == 1
-    uint64_t route_completed[GGML_POTAL_ROUTE_COUNT]; // completed HP1 nodes per route
+    uint64_t mxint_nodes;          // MXINT MUL_MAT nodes accepted by graph_compute
+    uint64_t mxint_completed;      // dst reconstructed from fenced hardware C (and compensated, if ON)
+    uint64_t mxint_failed;         // dst set to NaN
+    uint64_t prefill_shaped_nodes; // MXINT nodes with M > 1
+    uint64_t decode_shaped_nodes;  // MXINT nodes with M == 1
+    uint64_t route_completed[GGML_POTAL_ROUTE_COUNT]; // completed MXINT nodes per route
     uint64_t tiled_jobs;         // potal_tiled_matmul_auto calls (Block+block: one per K group)
     uint64_t tiled_invocations;  // LOOP_WS invocations issued
     uint64_t tiled_validated;    // of which through the validated potal_gemm_ws_issue()
@@ -105,14 +113,14 @@ struct ggml_backend_potal_stats {
     uint64_t scale_writes;       // SCALE_WRITE == POTAL_OK
     uint64_t scale_releases;     // SCALE_RELEASE == POTAL_OK
     uint64_t tlb_flushes;        // TLB FLUSH + FENCE before each tiled job's first DMA
-    uint64_t zero_carriers;      // HP1 blocks with m = INT16_MIN
-    uint64_t shift_carriers;     // HP1 blocks with m > 0 (the SCU shifts, not x1)
+    uint64_t zero_carriers;      // MXINT blocks with m = INT16_MIN
+    uint64_t shift_carriers;     // MXINT blocks with m > 0 (the SCU shifts, not x1)
     uint64_t residual_payloads;      // residual payloads the quantizers captured (0 with compensation OFF)
     uint64_t compensation_executed;  // residual corrections computed and merged into dst
     uint64_t residual_events;        // residual entries those corrections consumed
     uint64_t compensation_failed;    // nodes failed in the compensation step
     double   act_quant_s;        // activation quantization (configured algorithm)
-    double   weight_pack_s;      // HP1 validation and B/carrier/scale unpacking, only for nodes
+    double   weight_pack_s;      // MXINT validation and B/carrier/scale unpacking, only for nodes
                                  // that prepared their weight (cache miss/bypass/uncached);
                                  // a cache hit adds nothing (see weight_cache_* below)
     double   route_wall_s;       // caller wall time of the route: submission, issuer wait,
@@ -124,7 +132,7 @@ struct ggml_backend_potal_stats {
     // node, and where a rejected node runs is the scheduler's decision.
     uint64_t supports_mul_mat_rejected;
 
-    // Prepared HP1 weights of this backend (matmul/weight_cache.hpp). Scheduler
+    // Prepared MXINT weights of this backend (matmul/weight_cache.hpp). Scheduler
     // reservations before the first graph_compute prepare assigned static
     // WEIGHTS-buffer operands without executing the graph. Initialization
     // preparation changes live entries/bytes/budget, not the inference counters
@@ -140,7 +148,7 @@ struct ggml_backend_potal_stats {
     uint64_t weight_cache_entries;   // cached weights now
     uint64_t weight_cache_bytes;     // their B + carrier + channel_scale buffers
     uint64_t weight_cache_budget;    // bytes
-    uint64_t weight_validations;     // full HP1 validations run (= weight preparations started)
+    uint64_t weight_validations;     // full MXINT validations run (= weight preparations started)
     uint64_t weight_packs;           // complete B/carrier/scale unpackings
     uint64_t weight_pack_bytes;      // B + carrier + channel_scale bytes those unpackings wrote
     double   weight_alloc_s;         // zeroed weight buffer allocation of those preparations
@@ -150,8 +158,8 @@ struct ggml_backend_potal_stats {
     // ExSIA stripes handed to the issuer as soon as their folding commits, Main
     // and Residual GEMMs on PoTal, reconstruction and merge on the CPU. Their
     // GEMMs are also in hw_requests, tiled_*, scale_*, tlb_flushes above;
-    // hp1_completed still counts nodes. Merged per node after its run ended.
-    uint64_t stripe_pipeline_nodes;       // HP1 nodes run as a stripe pipeline
+    // mxint_completed still counts nodes. Merged per node after its run ended.
+    uint64_t stripe_pipeline_nodes;       // MXINT nodes run as a stripe pipeline
     uint64_t stripe_pipeline_failed;      // of which failed (dst set to NaN)
     uint64_t stripes_accepted;            // stripes submitted and accepted
     uint64_t stripes_semantic_completed;  // Main + Residual + reconstruction/merge done
@@ -203,7 +211,7 @@ struct ggml_backend_potal_stats {
     uint64_t paired_residual_staging_bytes, paired_residual_pitch_padding_bytes;
     uint64_t paired_residual_valid_bytes, paired_residual_load_bytes_declared;
 
-    // Tagged QK/PV attention, separate from Q8_HP1 weighted MatMul and CPU ops.
+    // Tagged QK/PV attention, separate from MXINT8 weighted MatMul and CPU ops.
     // All MatMul partials use PoTal WS; Host preparation/reconstruction is not
     // counted as a hardware completion. Softmax and KV-cache ops remain CPU.
     uint64_t attention_qk_nodes;

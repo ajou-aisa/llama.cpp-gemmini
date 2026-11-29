@@ -18,11 +18,11 @@ constexpr size_t kBlocksPerRow = 4;
 constexpr size_t kLogicalK = kBlocksPerRow * kBlockSize;
 
 #if GGML_GEMMINI_WEIGHT_BITS == 4
-using Hp1Block = block_q4_hp1;
+using MxintBlock = block_mxint4;
 #elif GGML_GEMMINI_WEIGHT_BITS == 8
-using Hp1Block = block_q8_hp1;
+using MxintBlock = block_mxint8;
 #else
-using Hp1Block = block_q16_hp1;
+#error "Unsupported Gemmini weight width"
 #endif
 
 bool check(bool condition, const char *message) {
@@ -35,12 +35,10 @@ int32_t source_code(size_t column, size_t original_block, size_t local_k) {
     return static_cast<int32_t>((column * 5 + original_block * 3 + local_k) % 15) - 7;
 #elif GGML_GEMMINI_WEIGHT_BITS == 8
     return static_cast<int32_t>(column * 31 + original_block * 7 + local_k) - 40;
-#else
-    return static_cast<int32_t>(column * 1000 + original_block * 100 + local_k) - 700;
 #endif
 }
 
-void set_code(Hp1Block &block, size_t local_k, int32_t code) {
+void set_code(MxintBlock &block, size_t local_k, int32_t code) {
 #if GGML_GEMMINI_WEIGHT_BITS == 4
     const size_t byte = local_k % (kBlockSize / 2);
     const uint8_t nibble = static_cast<uint8_t>(code + 8);
@@ -64,10 +62,10 @@ int main() {
     args.block_size_k = kBlockSize;
     args.native_blocks_per_row = kBlocksPerRow;
 
-    std::vector<Hp1Block> source(kColumns * kBlocksPerRow);
+    std::vector<MxintBlock> source(kColumns * kBlocksPerRow);
     for (size_t column = 0; column < kColumns; ++column) {
         for (size_t block = 0; block < kBlocksPerRow; ++block) {
-            Hp1Block &value = source[column * kBlocksPerRow + block];
+            MxintBlock &value = source[column * kBlocksPerRow + block];
             value.m = static_cast<int16_t>(1 + column * kBlocksPerRow + block);
             value.channel_scale = 0.125f * static_cast<float>(column + 1);
             for (size_t k = 0; k < kBlockSize; ++k)
@@ -76,16 +74,13 @@ int main() {
     }
 
 #if GGML_GEMMINI_WEIGHT_BITS == 4
-    args.weight_format = ggml_gemmini_args_t::weight_format_t::q4_hp1;
-    args.q4_hp1_blocks = source.data();
+    args.weight_format = ggml_gemmini_args_t::weight_format_t::mxint4;
+    args.mxint4_blocks = source.data();
 #elif GGML_GEMMINI_WEIGHT_BITS == 8
-    args.weight_format = ggml_gemmini_args_t::weight_format_t::q8_hp1;
-    args.q8_hp1_blocks = source.data();
-    args.q8_hp1_block_count = source.size();
-    args.q8_hp1_blocks_per_row = kBlocksPerRow;
-#else
-    args.weight_format = ggml_gemmini_args_t::weight_format_t::q16_hp1;
-    args.q16_hp1_blocks = source.data();
+    args.weight_format = ggml_gemmini_args_t::weight_format_t::mxint8;
+    args.mxint8_blocks = source.data();
+    args.mxint8_block_count = source.size();
+    args.mxint8_blocks_per_row = kBlocksPerRow;
 #endif
     args.native_block_count = source.size();
     args.native_weight_bytes = source.size() * sizeof(source.front());

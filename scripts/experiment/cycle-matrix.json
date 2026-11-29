@@ -1,7 +1,7 @@
 {
   "version": 1,
   "bits": [4, 8, 16],
-  "families": ["0", "H1", "HP1"],
+  "families": ["0", "H1", "MXINT"],
   "models": [
     {
       "name": "gpt2",

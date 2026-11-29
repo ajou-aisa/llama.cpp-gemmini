@@ -148,7 +148,7 @@ uint32_t paired_residual_request::original_k(const paired_fragment & f, size_t x
     return f.block_id * (uint32_t) paired_block_k + runs[f.run].local_k[f.local_begin + x];
 }
 
-prmd::RmdStatus build_paired_residual_request(const prmd::StripePacket & packet, const hp1_weight & w,
+prmd::RmdStatus build_paired_residual_request(const prmd::StripePacket & packet, const prepared_weight & w,
                                               size_t group_rows, paired_residual_request & out) try {
     out = paired_residual_request{};
     if (group_rows == 0) {

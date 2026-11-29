@@ -35,7 +35,7 @@ struct WeightScaleResult {
     }
 };
 
-struct Hp1CarrierResult {
+struct MxintCarrierResult {
     WeightReaderStatus status       = WeightReaderStatus::UnsupportedFormat;
     uint32_t           carrier      = 0;
     float              column_scale = 1.0f;
@@ -44,9 +44,9 @@ struct Hp1CarrierResult {
     }
 };
 
-// Original q4/q8/q16 HP1 block metadata, never integer-factor -> log2.
+// Original q4/q8 MXINT block metadata, never integer-factor -> log2.
 // The plan must have validated immutable storage; metadata is checked here.
-Hp1CarrierResult read_hp1_carrier_validated(const npu_matmul_args &,
+MxintCarrierResult read_mxint_carrier_validated(const npu_matmul_args &,
                                             const wroute::WeightRoutePlan &,
                                             size_t column,
                                             size_t original_block);
@@ -80,7 +80,7 @@ WeightCodeResult read_code_validated(const npu_matmul_args &     args,
                                      size_t                          k);
 
 // Same plan lifetime as read_code_validated. Values are NPU_D-by-NPU_D caller
-// scratch; native H1/HP1 resolves one block per column, others use checked
+// scratch; native H1/MXINT resolves one block per column, others use checked
 // reads.
 WeightReaderStatus read_code_tile_validated(const npu_matmul_args &     args,
                                             const wroute::WeightRoutePlan & plan,

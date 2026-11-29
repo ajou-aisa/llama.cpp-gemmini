@@ -2086,12 +2086,11 @@ class GGMLQuantizationType(IntEnum):
     TQ2_0   = 35
     Q8_H2   = 40
     MXINT8  = 41
-    Q8_HP2  = 42
+    # 42 (Q8_HP2) is retired; do not reuse.
     Q8_CHANNEL = 43
     MXINT4  = 45
-    Q16_0   = 46
-    Q16_H1  = 47
-    Q16_HP1 = 48
+    # 46 (Q16_0) is retired; do not reuse.
+    # 47 (Q16_H1) and 48 (Q16_HP1) are retired; do not reuse.
     COUNT   = 49
 
 
@@ -2146,12 +2145,11 @@ class LlamaFileType(IntEnum):
     MOSTLY_TQ2_0         = 37  # except 1d tensors
     MOSTLY_Q8_H2         = 39  # except 1d tensors
     MOSTLY_MXINT8        = 40
-    MOSTLY_Q8_HP2        = 41
+    # 41 (MOSTLY_Q8_HP2) is retired; do not reuse.
     MOSTLY_Q8_CHANNEL    = 42
     MOSTLY_MXINT4        = 44
-    MOSTLY_Q16_0         = 45
-    MOSTLY_Q16_H1        = 46
-    MOSTLY_Q16_HP1       = 47
+    # 45 (MOSTLY_Q16_0) is retired; do not reuse.
+    # 46 (MOSTLY_Q16_H1) and 47 (MOSTLY_Q16_HP1) are retired; do not reuse.
 
     GUESSED              = 1024  # not specified in the model file
 
@@ -2215,12 +2213,8 @@ GGML_QUANT_SIZES: dict[GGMLQuantizationType, tuple[int, int]] = {
     GGMLQuantizationType.Q8_1:    (32, 4 + 4 + 32),
     GGMLQuantizationType.Q8_H2:   (32, 40),
     GGMLQuantizationType.MXINT8:  (32, 40),
-    GGMLQuantizationType.Q8_HP2:  (32, 40),
     GGMLQuantizationType.Q8_CHANNEL: (1, 1),
     GGMLQuantizationType.MXINT4:  (32, 24),
-    GGMLQuantizationType.Q16_0:   (32, 66),
-    GGMLQuantizationType.Q16_H1:  (32, 76),
-    GGMLQuantizationType.Q16_HP1: (32, 72),
     GGMLQuantizationType.Q2_K:    (256, 2 + 2 + QK_K // 16 + QK_K // 4),
     GGMLQuantizationType.Q3_K:    (256, 2 + QK_K // 4 + QK_K // 8 + 12),
     GGMLQuantizationType.Q4_K:    (256, 2 + 2 + QK_K // 2 + 12),

@@ -391,14 +391,14 @@ extern "C" {
         // 39 is retired; do not reuse.
         GGML_TYPE_Q8_H2   = 40,
         GGML_TYPE_MXINT8  = 41,
-        GGML_TYPE_Q8_HP1  = GGML_TYPE_MXINT8, // PoTal name of the same type (same block_q8_hp1 layout)
-        GGML_TYPE_Q8_HP2  = 42,
+        // GGML_TYPE_Q8_HP1 alias retired; use MXINT8 (ID 41 remains active).
+        // 42 (Q8_HP2) is retired; do not reuse.
         GGML_TYPE_Q8_CHANNEL = 43,
         // 44 is retired; do not reuse.
         GGML_TYPE_MXINT4     = 45,
-        GGML_TYPE_Q16_0      = 46,
-        GGML_TYPE_Q16_H1     = 47,
-        GGML_TYPE_Q16_HP1    = 48,
+        // 46 (Q16_0) is retired; do not reuse.
+        // 47 (Q16_H1) is retired; do not reuse.
+        // 48 (Q16_HP1) is retired; do not reuse.
         GGML_TYPE_COUNT      = 49,
     };
 

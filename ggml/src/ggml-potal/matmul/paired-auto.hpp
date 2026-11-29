@@ -44,8 +44,8 @@
 // Residual numerics: a fragment is at most DIM consecutive compact K of one run
 // (one original weight block), the DIM partial the serialized K32 lowering also
 // forms; the SCU applies the run's block carrier to it and Sat32 accumulates in
-// run order. Lane rows stay separate A rows (radix 256^lane is applied by the
-// existing INT64 reconstruction on the CPU); nothing is collapsed into one INT8 row.
+// run order. Lane rows stay separate A rows; the packet digit width determines
+// their radix factors in checked CPU INT64 reconstruction, independently of packing.
 
 #include "tiling.hpp"
 
@@ -72,7 +72,7 @@ struct potal_paired_geometry {
     size_t index_entries = 0; // POTAL_HW_INDEX_ENTRIES
     size_t scale_entries = 0; // POTAL_HW_SCALE_ENTRIES
     size_t work_ids      = 0; // output tiles one LOOP_WS may own (WorkIdsPerLoop)
-    size_t block_k       = 0; // K elements of one SCU scale block (HP1: 32)
+    size_t block_k       = 0; // K elements of one SCU scale block (MXINT: 32)
 };
 
 potal_paired_geometry potal_paired_hw_geometry();
@@ -394,7 +394,7 @@ struct potal_paired_execution_plan {
     potal_paired_tile_plan                    tile;
     std::vector<residual::lane_row>           residual_rows; // Residual A / C row i = (lane, source row): provenance
     std::vector<potal_paired_op>              ops;
-    std::vector<potal_paired_index_entry>     index_entries;
+    std::vector<potal_paired_index_entry>     index_entries; // different ops may reference the same entry range
     std::vector<potal_paired_scale_window>    scale_windows;
     std::vector<potal_paired_residency>       residencies;
     std::vector<potal_paired_pair_transition> transitions;
@@ -501,9 +501,9 @@ struct potal_paired_request {
 
     size_t                  rows = 0, n = 0, k = 0; // stripe rows, columns, original K
     const potal_tile_plan * main_plan = nullptr;    // the frozen Main plan (tile_I / tile_J / tile_K)
-    const int8_t *          a         = nullptr;    // Main A8 codes [rows][lda], DIM-byte aligned
+    const int8_t *          a         = nullptr;    // Main [rows][lda elements]; INT4 packed/64-byte aligned, INT8 DIM-aligned
     size_t                  lda       = 0;
-    const hp1_weight *      weight    = nullptr;    // prepared, immutable, outlives the call
+    const prepared_weight *      weight    = nullptr;    // prepared, immutable, outlives the call
     const residual::decoded_packet * residual = nullptr; // decode_packet output with digits; nullptr: none
     int32_t *               c_main    = nullptr;    // [rows][ldc_main] INT32, DIM*4-byte aligned, DMA-reachable
     size_t                  ldc_main  = 0;
@@ -525,9 +525,9 @@ struct potal_paired_request {
     // consecutive-original-block Residual windows read their live Main Scale
     // allocation; their logical release becomes a checked global Fence.
     bool                    ktile_scale_reuse = false;
-    // Opt-in, also by GGML_POTAL_WINDOW_SCALE_ISSUE: Scale windows go through the
-    // window calls of potal.h. The command stream does not change.
-    bool                    window_scale_issue = false;
+    // Scale windows use the checked window calls by default. false or
+    // GGML_POTAL_WINDOW_SCALE_ISSUE=OFF/0 selects the per-column baseline.
+    bool                    window_scale_issue = true;
     bool                    next_k_prefetch = false; // explicit managed-H2 load admission; publication still requires global drain
     bool                    early_k_prefetch = false; // capability-gated original LdB, Main then admission then extra Fence
     potal_observation_counter_fn early_counter = nullptr; // software sink only; hardware reads COUNTER directly
@@ -585,8 +585,8 @@ struct potal_paired_report {
     potal_paired_execution_plan plan;
 };
 
-// The Residual A staging of one stripe: per Index Window one DMA-ready int8 matrix
-// [lane rows][lda] whose column s holds the digits of the window's Index slot s
+// Residual A staging: one DMA-ready matrix per Index Window, with digits of
+// Index slot s in column s. Rows use lda bytes for INT8 and lda/2 for packed INT4.
 // (filler slots and the pad_k tail zero), shared by every J group.
 class potal_paired_staging {
   public:
@@ -608,6 +608,7 @@ class potal_paired_staging {
     size_t         bytes() const { return bytes_; }
 
     std::vector<window> windows; // plan order (panel-major)
+    std::vector<size_t> op_windows; // op id -> staged window; no_index for other ops
     size_t              rows = 0;
 
   private:
@@ -631,6 +632,10 @@ struct potal_paired_prepared {
     std::vector<uint32_t>       queue_entries;  // resident_k of every plan Index entry, slot order
     size_t                      index_windows = 0; // index_program ops: the Queue allocations needed
     std::vector<size_t>         scale_owner;    // K-tile Scale reuse only
+    std::vector<potal_paired_loop_ws> loops;    // immutable fields by op id; generation/alias bound at issue
+    const int8_t *              main_a = nullptr;
+    size_t                     main_lda = 0;
+    const prepared_weight *         weight = nullptr; // descriptor operands must remain the prepared operands
 };
 
 // req.plan must be given (the plan made to choose the route); it is moved into `out`

@@ -74,7 +74,7 @@ enum class stage : uint16_t {
     gc_total                 = 56,  // caller: potal_graph_compute (inclusive; contains node.total)
     gc_setup                 = 57,  // caller: node validation and trace-id capture
     gc_node_setup            = 58,  // caller: per-node semantic/trace context
-    mm_prep                  = 59,  // caller: mul_mat_hp1 prologue through weight-cache lookup
+    mm_prep                  = 59,  // caller: mul_mat_mxint prologue through weight-cache lookup
     pipe_options             = 60,  // caller: paired option parsing and pipeline config
     pipe_prenode             = 61,  // caller: run_stripe_pipeline checks before node.total
     role_cpu_map             = 62,  // caller: find_role_cpus (/proc/cpuinfo), inside 61

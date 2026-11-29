@@ -6,8 +6,9 @@
  *
  * Encoding: ".insn r CUSTOM_<POTAL_HW_XCUSTOM>, funct3, funct7, rd, rs1, rs2"
  * with funct3 = {xd, xs1, xs2}. Scale-control commands set xd and return the
- * hardware status; CONFIG/legacy LOOP_WS commands use xd = 0 (no response).
- * Resident-view and extended LOOP_WS return status; COUNTER returns uint64_t.
+ * hardware status; CONFIG commands use xd = 0 (no response). INT8 legacy
+ * LOOP_WS has no response; resident-view and extended forms return status.
+ * All INT4 LOOP_WS forms return admission status. COUNTER returns uint64_t.
  * Every command carries a compiler "memory" clobber. That orders compiler
  * accesses only; it is neither a CPU memory fence nor an accelerator
  * completion signal (use potal_fence()).
@@ -102,11 +103,21 @@ static inline void potal_rocc_loop_ws_strides_dc(uint64_t rs1, uint64_t rs2) {
     POTAL_ROCC_0_R_R(POTAL_FUNCT_LOOP_WS_CONFIG_STRIDES_DC, rs1, rs2);
 }
 
+#if defined(POTAL_W4A4)
+static inline uint64_t potal_rocc_loop_ws(uint64_t rs1, uint64_t rs2) {
+    uint64_t rd;
+    POTAL_ROCC_R_R_R(POTAL_FUNCT_LOOP_WS, rd, rs1, rs2);
+    return rd;
+}
+
+/* Opt-in resident run (rs1 bit3), the same checked form as potal_rocc_loop_ws. */
+#else
 static inline void potal_rocc_loop_ws(uint64_t rs1, uint64_t rs2) {
     POTAL_ROCC_0_R_R(POTAL_FUNCT_LOOP_WS, rs1, rs2);
 }
 
 /* Opt-in resident run (rs1 bit3), unlike legacy LOOP_WS, returns status. */
+#endif
 static inline uint64_t potal_rocc_resident_loop_ws(uint64_t rs1, uint64_t rs2) {
     uint64_t rd;
     POTAL_ROCC_R_R_R(POTAL_FUNCT_LOOP_WS, rd, rs1, rs2);

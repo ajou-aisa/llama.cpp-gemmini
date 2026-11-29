@@ -9,7 +9,7 @@
 //                    then row), every column n: runs in packet (block) order,
 //                    each run's compact K in fragments of at most NPU_D,
 //                      p   = exact INT8 dot of the fragment
-//                      q   = Sat32(HP1 shift of p by the run's carrier)
+//                      q   = Sat32(MXINT shift of p by the run's carrier)
 //                      acc = q for the first fragment, then Sat32(acc + q)
 //   compose_golden   R[row][n] = sum C[lane, row][n] * 256^lane in __int128, INT64 range
 //   main_golden      float(double(C) * double(2^theta) * double(channel_scale))
@@ -23,7 +23,7 @@
 #include "matmul/dense.hpp"
 #include "potal_hw_params.h"
 #include "../../../ggml-npu-common/quantization/activation/exsia/types.hpp"
-#include "../../../ggml-npu-common/quantization/common/hp1_scu.hpp"
+#include "../../../ggml-npu-common/quantization/common/mxint_scu.hpp"
 #include "../../../ggml-npu-common/residual/rmd/rmd-builder.hpp"
 #include "../../../ggml-npu-common/residual/rmd/rmd-types.hpp"
 
@@ -50,7 +50,7 @@ struct golden_lane_row {
 template <class Code, class Carrier>
 bool residual_golden(const grmd::StripePacket & p, size_t n, size_t dim, Code code, Carrier carrier,
                      std::vector<golden_lane_row> & out) {
-    namespace hp1 = ggml::npu::quants::hp1;
+    namespace mxint = ggml::npu::quants::mxint;
     out.clear();
     for (uint8_t lane = 0; lane < p.lane_capacity; ++lane) {
         for (size_t row = 0; row < p.row_count; ++row) {
@@ -93,8 +93,8 @@ bool residual_golden(const grmd::StripePacket & p, size_t n, size_t dim, Code co
                                 (size_t) b.block_id * grmd::kBlockSize + p.k_indices[b.k_index_offset + k];
                             partial += (int64_t) digits[r][k] * code(original_k, col);
                         }
-                        const int32_t q = hp1::apply_validated((int32_t) partial, car);
-                        acc             = first ? q : hp1::accumulate(acc, q);
+                        const int32_t q = mxint::apply_validated((int32_t) partial, car);
+                        acc             = first ? q : mxint::accumulate(acc, q);
                         first           = false;
                     }
                 }
@@ -147,7 +147,7 @@ struct pipeline_golden_counts {
 // One node's pipeline result from FULL-style ExSIA output: args after
 // quantize_activations (ExSIA metadata and packets), o its staged codes and
 // prepared weight. false if anything is missing or a value leaves INT64.
-inline bool pipeline_golden(const npu_matmul_args & args, const ggml::potal::hp1_operands & o,
+inline bool pipeline_golden(const npu_matmul_args & args, const ggml::potal::matmul_operands & o,
                             std::vector<float> & want, pipeline_golden_counts * counts = nullptr) {
     namespace exsia = ggml::npu::quants::act::exsia;
     const auto * meta = std::get_if<exsia::Meta>(&args.act_quant.storage());

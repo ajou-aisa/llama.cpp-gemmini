@@ -20,6 +20,13 @@ uint64_t extent(uint64_t rows, uint64_t cols, uint64_t ld, uint64_t elem_size) {
         return 0;
     }
     return ((rows - 1) * ld + cols) * elem_size;
+#if defined(POTAL_W4A4)
+}
+
+uint64_t packed_extent(uint64_t rows, uint64_t cols, uint64_t ld) {
+    if (ld & 1) return 0;
+    return extent(rows, cols / 2 + cols % 2, ld / 2, 1);
+#endif
 }
 
 bool operand_ok(const void * p, uint64_t bytes, uint64_t align) {
@@ -79,6 +86,15 @@ potal_status run_prepared(potal_ws_session & ws, const prepared_stripe_gemm & g,
     ws.report.status                      = POTAL_OK;
     ws.report.stage                       = nullptr;
     const potal_scale_operand scales      = { d.carriers, d.carrier_stride, d.scale_block_k };
+#if defined(POTAL_W4A4)
+    // Serial LOOP_WS has no paired residual bit. Its existing work_kind is
+    // accounting metadata only; restore the issuer scope on every exit.
+    struct counter_scope {
+        uint32_t previous;
+        explicit counter_scope(uint32_t value) : previous(potal_issue_counters_class(value)) {}
+        ~counter_scope() { potal_issue_counters_class(previous); }
+    } scope(d.work_kind == POTAL_STRIPE_WORK_RESIDUAL ? POTAL_ISSUE_LINEAR_RESIDUAL : POTAL_ISSUE_LINEAR);
+#endif
     report.status = potal_tiled_matmul(d.m, d.n, d.k,
                                        d.a, d.b, nullptr, d.c,
                                        d.lda, d.ldb, 0, d.ldc,
@@ -117,7 +133,12 @@ potal_status prepare_stripe_gemm(const potal_stripe_gemm_desc & d, prepared_stri
     at = "request";
     if (d.work_kind > POTAL_STRIPE_WORK_RESIDUAL || d.m == 0 || d.n == 0 || d.k == 0 || d.a == nullptr ||
         d.b == nullptr || d.c == nullptr || d.carriers == nullptr || d.lda < d.k || d.ldb < d.n || d.ldc < d.n ||
+#if defined(POTAL_W4A4)
+        d.carrier_stride < d.n || d.lda / 2 > UINT32_MAX || d.ldb / 2 > UINT32_MAX ||
+        d.ldc > UINT32_MAX / sizeof(int32_t) || d.scale_block_k == 0 ||
+#else
         d.carrier_stride < d.n || d.ldc > UINT32_MAX / sizeof(int32_t) || d.scale_block_k == 0 ||
+#endif
         d.scale_block_k % DIM != 0 || d.k % d.scale_block_k != 0) {
         return POTAL_ERR_INVALID_ARGUMENT;
     }
@@ -131,10 +152,19 @@ potal_status prepare_stripe_gemm(const potal_stripe_gemm_desc & d, prepared_stri
     }
 
     at = "operands";
+#if defined(POTAL_W4A4)
+    const uint64_t a_bytes = packed_extent(d.m, d.k, d.lda);
+    const uint64_t b_bytes = packed_extent(d.k, d.n, d.ldb);
+#else
     const uint64_t a_bytes = extent(d.m, d.k, d.lda, sizeof(int8_t));
     const uint64_t b_bytes = extent(d.k, d.n, d.ldb, sizeof(int8_t));
+#endif
     const uint64_t c_bytes = extent(d.m, d.n, d.ldc, sizeof(int32_t));
+#if defined(POTAL_W4A4)
+    if (!operand_ok(d.a, a_bytes, POTAL_HW_MAX_BYTES) || !operand_ok(d.b, b_bytes, POTAL_HW_MAX_BYTES) ||
+#else
     if (!operand_ok(d.a, a_bytes, DIM * sizeof(int8_t)) || !operand_ok(d.b, b_bytes, DIM * sizeof(int8_t)) ||
+#endif
         !operand_ok(d.c, c_bytes, DIM * sizeof(int32_t)) || overlap(d.c, c_bytes, d.a, a_bytes) ||
         overlap(d.c, c_bytes, d.b, b_bytes)) {
         return POTAL_ERR_INVALID_ARGUMENT;

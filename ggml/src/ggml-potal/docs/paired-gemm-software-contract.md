@@ -39,8 +39,8 @@ the caller's output untouched. A failure during execution, reconstruction or mer
 
 ### Main
 
-`A` = Main A8 codes `[m][lda]` (ExSIA codes after folding), `B` = the prepared Q8_HP1 weight (`hp1_weight`:
-`b [k][ldb]`, `carriers [k/32][cstride]`, `scale [n]`). One HP1 scale block = K32 = one carrier per
+`A` = Main A8 codes `[m][lda]` (ExSIA codes after folding), `B` = the prepared MXINT8 weight (`prepared_weight`:
+`b [k][ldb]`, `carriers [k/32][cstride]`, `scale [n]`). One MXINT scale block = K32 = one carrier per
 `(block, column)`; `passes_per_block = 32 / DIM` (2 at DIM16).
 
 ### Residual (one stripe)
@@ -184,8 +184,8 @@ A fragment whose digits are all zero for a group is not issued (`skipped_zero_fr
 
 ```text
 partial[r][c] = sum_{kk < DIM} A_sp[r][kk] * W_stationary[kk][c]       (exact INT32)
-q             = SCU(partial, carrier[scale_slot][c])                    (hp1::apply_validated)
-acc[r][c]     = first ? q : Sat32(acc[r][c] + q)                        (hp1::accumulate)
+q             = SCU(partial, carrier[scale_slot][c])                    (mxint::apply_validated)
+acc[r][c]     = first ? q : Sat32(acc[r][c] + q)                        (mxint::accumulate)
 ```
 
 ## D. ACC lifecycle
@@ -213,7 +213,7 @@ acc[r][c]     = first ? q : Sat32(acc[r][c] + q)                        (hp1::ac
 
 * Radix INT64: `R[row][n] = sum C_r[(lane, row)][n] * 256^lane`, checked `__int128`, INT64 range
   (`residual::reconstruct_rows`, shared with `reconstruct`). Overflow fails; it is never wrapped or saturated.
-* `LEGACY_F32` (default): `reconstruct_row` (Main F32 with `float(2^theta)`) + `merge_prepared_hp1` — bitwise
+* `LEGACY_F32` (default): `reconstruct_row` (Main F32 with `float(2^theta)`) + `merge_prepared_mxint` — bitwise
   the STRIPE_PIPELINE output.
 * `INT64`: `Y = check64(C_main + R)`, `out = float(double(Y) * (double(channel_scale[n]) * double(2^theta)))`,
   non-finite values fail. It may differ from LEGACY_F32 (one rounding instead of two); the tests compare each

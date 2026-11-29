@@ -23,6 +23,19 @@
 #include "potal.h"
 #include "potal_hw_params.h"
 
+/* Fixture storage only: LOOP_WS strides remain logical elements, while DMA
+ * addresses and stream source strides count physical bytes. Odd columns use
+ * a final half-filled byte in the packed ABI. */
+#if defined(POTAL_W4A4)
+#define AB_BYTES(elements) (((elements) + 1) / 2)
+#define AB_ELEMENTS(bytes) ((bytes) * 2)
+#define LOOP_WS_XD 1u
+#else
+#define AB_BYTES(elements) (elements)
+#define AB_ELEMENTS(bytes) (bytes)
+#define LOOP_WS_XD 0u
+#endif
+
 static int failures;
 
 static void check_u64(const char *name, uint64_t actual, uint64_t expected) {
@@ -207,8 +220,13 @@ static void test_gemm_encode_d16(void) {
     /* CONFIG_LD block stride 32 @16, repeats 1 @8, state @3. */
     check_u64("d32 config_ld_a rs1", p.config_ld_a.rs1, 0x0000000000200101ull);
     check_u64("d32 config_ld_b rs1", p.config_ld_b.rs1, 0x0000000000200109ull);
+#if defined(POTAL_W4A4)
+    check_u64("d32 config_ld_a rs2", p.config_ld_a.rs2, 32);
+    check_u64("d32 config_ld_b rs2", p.config_ld_b.rs2, 16);
+#else
     check_u64("d32 config_ld_a rs2", p.config_ld_a.rs2, 64);
     check_u64("d32 config_ld_b rs2", p.config_ld_b.rs2, 32);
+#endif
     check_u64("d32 config_ex rs1", p.config_ex.rs1, 0x0000000000010004ull);
     check_u64("d32 config_ex rs2", p.config_ex.rs2, 0x0001000000000000ull);
     check_u64("d32 config_st rs1", p.config_st.rs1, 2);
@@ -359,9 +377,21 @@ static void test_loop_ws(void) {
     check_u64("loop loop_ws ppb", (p.loop_ws.rs1 >> 45) & 0xFFFF, 2);
 
     /* Last-tile padding goes to BOUNDS rs1 [15:0]/[31:16]/[47:32]. */
-    l.pad_i = 3; l.pad_j = d - 1; l.pad_k = 5; l.ldb = 3 * d - (d - 1); l.ldc = l.ldb;
+    l.pad_i = 3; l.pad_j = d - 1; l.pad_k = 5;
+    l.ldc = 3 * d - (d - 1);
+    l.ldb = AB_ELEMENTS(AB_BYTES(l.ldc));
     check_status("loop padded ok", potal_loop_ws_encode(&l, &p), POTAL_OK);
     check_u64("loop bounds rs1 pads", p.bounds.rs1, (5ull << 32) | ((uint64_t)(d - 1) << 16) | 3ull);
+#if defined(POTAL_W4A4)
+    check_u64("loop odd-column packed B row bytes", p.config_ld_b.rs2, 33);
+    check_u64("loop odd-column logical B stride", p.strides_ab.rs2, 66);
+    l.ldb--;
+    check_status("loop packed odd B stride rejected", potal_loop_ws_check(&l), POTAL_ERR_INVALID_ARGUMENT);
+    l = two_by_three_loop(); l.lda++;
+    check_status("loop packed odd A stride rejected", potal_loop_ws_check(&l), POTAL_ERR_INVALID_ARGUMENT);
+    l = two_by_three_loop(); l.a = (const int8_t *)(uintptr_t)0x10010;
+    check_status("loop packed A half-DIM byte alignment", potal_loop_ws_check(&l), POTAL_OK);
+#endif
     l = two_by_three_loop(); l.pad_j = d;
     check_status("loop pad_j == DIM", potal_loop_ws_check(&l), POTAL_ERR_INVALID_ARGUMENT);
     l = two_by_three_loop(); l.pad_k = 1; l.lda = 4 * d - 2;
@@ -622,7 +652,8 @@ static void test_paired_loop_ws(void) {
     l = h2_main(0); l.loop.pad_k = d;
     check_status("paired pad_k == DIM", potal_paired_loop_ws_check(&l), POTAL_ERR_INVALID_ARGUMENT);
     /* Last-tile padding of a Main panel: pad_i / pad_j go to BOUNDS rs1. */
-    l = h2_main(0); l.loop.pad_i = 3; l.loop.pad_j = d - 1; l.loop.ldb = H2_JTILES * d - (d - 1);
+    l = h2_main(0); l.loop.pad_i = 3; l.loop.pad_j = d - 1;
+    l.loop.ldb = AB_ELEMENTS(AB_BYTES(H2_JTILES * d - (d - 1)));
     check_status("paired main padded encode", potal_paired_loop_ws_encode(&l, &p), POTAL_OK);
     check_u64("paired main pads", p.bounds.rs1, ((uint64_t)(d - 1) << 16) | 3ull);
 
@@ -748,7 +779,7 @@ static void test_paired_session(void) {
     const uint32_t d = POTAL_HW_DIM;
     sink_state sink_st;
     memset(&sink_st, 0, sizeof(sink_st));
-    const potal_paired_sink sink = { sink_cmd, &sink_st };
+    const potal_paired_sink sink = { .cmd = sink_cmd, .ctx = &sink_st };
     potal_paired_session *s = NULL;
     potal_paired_session_status q;
 
@@ -1023,7 +1054,7 @@ static void test_paired_host_no_hardware_before_sessions(void) {
 static potal_h2_weight managed_weight(void) {
     const size_t d = POTAL_HW_DIM;
     const potal_h2_weight w = {FAKE_B, 5 * d, 3 * d - 5, 4 * d,
-        (5 * d - 1) * 4 * d + 3 * d - 5};
+        (5 * d - 1) * AB_BYTES(4 * d) + AB_BYTES(3 * d - 5)};
     return w;
 }
 
@@ -1127,7 +1158,7 @@ static potal_h2_panel managed_panel(uint32_t pair, uint32_t readers) {
 
 static potal_paired_loop_ws managed_main(const potal_h2_panel *p) {
     potal_paired_loop_ws l = h2_main(p->pair);
-    l.loop.b = (const int8_t *)((uintptr_t)FAKE_B + p->k_begin * 4 * POTAL_HW_DIM + p->j_begin);
+    l.loop.b = (const int8_t *)((uintptr_t)FAKE_B + p->k_begin * AB_BYTES(4 * POTAL_HW_DIM) + AB_BYTES(p->j_begin));
     l.loop.ldb = 4 * POTAL_HW_DIM;
     l.loop.k_tiles = p->k_tiles;
     l.loop.passes_per_block = p->k_tiles;
@@ -1173,7 +1204,7 @@ static potal_index_config managed_index(const potal_h2_panel *p) {
 
 static void managed_open(managed_sink_state *st, potal_paired_session **s) {
     memset(st, 0, sizeof(*st));
-    const potal_paired_sink sink = {managed_sink, st};
+    const potal_paired_sink sink = {.cmd = managed_sink, .ctx = st};
     const potal_h2_weight w = managed_weight();
     check_status("managed session open", potal_paired_session_open(&sink, s), POTAL_OK);
     st->session = *s;
@@ -1188,7 +1219,7 @@ static void managed_program_equal(const sink_state *trace, uint32_t start,
     check_u64("managed ordinary program has ten commands", trace->count - start, 10);
     for (uint32_t i = 0; i < 10; ++i) {
         const potal_paired_cmd_record *got = &trace->records[start + i];
-        check_u64("managed only B address differs", got->funct == functs[i] && got->xd == 0 &&
+        check_u64("managed only B address differs", got->funct == functs[i] && got->xd == (i == 9 ? LOOP_WS_XD : 0) &&
             got->rs1 == expected[i].rs1 && got->rs2 == (suppress && i == 5 ? 0 : expected[i].rs2), 1);
     }
 }
@@ -1197,7 +1228,7 @@ static void test_managed_completion(void) {
     managed_sink_state st;
     potal_paired_session *s = NULL;
     memset(&st, 0, sizeof(st));
-    const potal_paired_sink sink = {managed_sink, &st};
+    const potal_paired_sink sink = {.cmd = managed_sink, .ctx = &st};
     const potal_h2_weight weight = managed_weight();
     check_status("completion session open", potal_paired_session_open(&sink, &s), POTAL_OK);
     st.session = s;
@@ -1347,11 +1378,11 @@ static void test_managed_h2(void) {
     check_status("managed prepared prefetch with peer readers in flight", potal_paired_h2_panel_prefetch(s, r1), POTAL_OK);
     check_u64("managed prefetch CONFIG plus four tiles", st.trace.count - start, 5);
     check_u64("managed CONFIG state0 identity block32", st.trace.records[start].rs1, UINT64_C(0x00200101));
-    check_u64("managed CONFIG original stride", st.trace.records[start].rs2, 128);
+    check_u64("managed CONFIG original stride", st.trace.records[start].rs2, AB_BYTES(128));
     for (uint32_t k = 0; k < 2; ++k) for (uint32_t j = 0; j < 2; ++j) {
         const potal_paired_cmd_record *rec = &st.trace.records[start + 1 + k * 2 + j];
         check_u64("managed MVIN exact source from original matrix", rec->rs1,
-            UINT64_C(0x20000) + (96 + k * 32) * 128 + 32 + j * 32);
+            UINT64_C(0x20000) + (96 + k * 32) * AB_BYTES(128) + AB_BYTES(32 + j * 32));
         check_u64("managed MVIN rear pair1 row and J tail", rec->rs2,
             (UINT64_C(32) << 48) | ((uint64_t)(j ? 27 : 32) << 32) |
             (4 * POTAL_HW_BANK_ROWS - 128 + (k * 2 + j) * 32));
@@ -1429,7 +1460,7 @@ static void test_managed_h2(void) {
         const potal_paired_cmd_record *rec = &st.trace.records[1 + k * 2 + j];
         check_u64("managed pair0 rear layout", rec->rs2 & UINT64_C(0xffffffff),
             2 * POTAL_HW_BANK_ROWS - 192 + (k * 2 + j) * 32);
-        check_u64("managed pair0 source stride", rec->rs1, UINT64_C(0x20000) + k * 32 * 128 + 32 + j * 32);
+        check_u64("managed pair0 source stride", rec->rs1, UINT64_C(0x20000) + k * 32 * AB_BYTES(128) + AB_BYTES(32 + j * 32));
     }
     check_status("managed stale get refused", potal_paired_h2_panel_get(s, stale), POTAL_ERR_INVALID_ARGUMENT);
     check_status("managed stale retirement refused", potal_paired_h2_panel_retire(s, stale), POTAL_ERR_INVALID_ARGUMENT);
@@ -1581,7 +1612,7 @@ static void managed_fatal_case(uint32_t kind) {
     check_u64("managed quarantine retains opaque handle", s != NULL, 1);
     check_u64("managed quarantine has no new commands", st.trace.count, start);
     potal_paired_session *other = NULL;
-    const potal_paired_sink sink = {managed_sink, &st};
+    const potal_paired_sink sink = {.cmd = managed_sink, .ctx = &st};
     check_status("managed quarantine retains global owner", potal_paired_session_open(&sink, &other), POTAL_ERR_BUSY);
 }
 
@@ -1614,7 +1645,7 @@ static void early_prepare(managed_sink_state *st, potal_paired_session **s, uint
     uint32_t readers, potal_h2_panel *current, potal_h2_panel *next,
     potal_h2_ref *current_ref, potal_h2_ref *next_ref) {
     managed_open(st, s);
-    st->early_capability = UINT64_C(0x504f4c4401200001);
+    st->early_capability = POTAL_LDB_ONLY_CAPABILITY;
     check_status("early exact capability enables",
         potal_paired_h2_early_enable(*s, managed_early_counter), POTAL_OK);
     *current = managed_panel(0, readers);
@@ -1664,10 +1695,19 @@ static void test_early_trace(void) {
 
 static void test_early_capability(void) {
     check_u64("early exact tag", POTAL_LDB_ONLY_TAG, UINT64_C(0x504f4c4400000000));
+#if defined(POTAL_W4A4)
+    check_u64("early exact capability", POTAL_LDB_ONLY_CAPABILITY, UINT64_C(0x504f4c4402200401));
+#else
     check_u64("early exact capability", POTAL_LDB_ONLY_CAPABILITY, UINT64_C(0x504f4c4401200001));
+#endif
     check_u64("early exact opcode", POTAL_FUNCT_LDB_ONLY, 29);
     const uint64_t refused[] = {0, POTAL_RESIDENT_WS_CAPABILITY, POTAL_PREFETCH_OBSERVATION_CAPABILITY,
-        UINT64_C(0x504f4c4401200000), UINT64_C(0x504f4c4401100001), UINT64_C(0x504f4c4401200003)};
+        UINT64_C(0x504f4c4401200000), UINT64_C(0x504f4c4401100001), UINT64_C(0x504f4c4401200003),
+#if defined(POTAL_W4A4)
+        UINT64_C(0x504f4c4401200001)}; /* W8 image cannot admit packed W4. */
+#else
+        UINT64_C(0x504f4c4402200401)}; /* Packed W4 image cannot admit W8. */
+#endif
     for (uint32_t i = 0; i < sizeof(refused) / sizeof(refused[0]); ++i) {
         managed_sink_state st;
         potal_paired_session *s = NULL;
@@ -1716,7 +1756,7 @@ static void test_early_h2(void) {
         check_u64("early all six callbacks owned", st.early_words, 0);
         const potal_paired_cmd_record expected[] = {
             {9, 0, UINT64_C(5) << 16, UINT64_C(0x0000000200020001)},
-            {10, 0, 0, UINT64_C(0x20000) + UINT64_C(96) * 128 + 32},
+            {10, 0, 0, UINT64_C(0x20000) + UINT64_C(96) * AB_BYTES(128) + AB_BYTES(32)},
             {11, 0, 0, 0}, {12, 0, 0, 128}, {13, 0, 0, 0},
             {29, 1, UINT64_C(0x10) | target, 0},
         };
@@ -1906,7 +1946,7 @@ static void early_fatal_case(uint32_t kind) {
     check_status("early quarantine cannot retire B", potal_paired_h2_panel_retire(s, nr), first);
     check_status("early quarantine cannot close", potal_paired_h2_close(&s), first);
     check_u64("early quarantine retains session without effects", s != NULL && st.trace.count == before, 1);
-    const potal_paired_sink sink = {managed_sink, &st};
+    const potal_paired_sink sink = {.cmd = managed_sink, .ctx = &st};
     potal_paired_session *other = NULL;
     check_status("early quarantine retains global owner", potal_paired_session_open(&sink, &other), POTAL_ERR_BUSY);
 }
@@ -1940,7 +1980,7 @@ static void test_early_quarantine(void) {
 static void test_managed_admission(void) {
     sink_state st;
     memset(&st, 0, sizeof(st));
-    const potal_paired_sink sink = {sink_cmd, &st};
+    const potal_paired_sink sink = {.cmd = sink_cmd, .ctx = &st};
     potal_paired_session *s = NULL;
     check_status("managed admission session", potal_paired_session_open(&sink, &s), POTAL_OK);
     potal_h2_weight w = managed_weight();
@@ -2027,7 +2067,7 @@ static potal_status observation_test_counter(void *ctx, const potal_paired_cmd_r
 
 static void test_observation(void) {
     observation_test_state st = {0};
-    const potal_paired_sink sink = {sink_cmd, &st};
+    const potal_paired_sink sink = {.cmd = sink_cmd, .ctx = &st};
     potal_paired_session *s = NULL;
     check_status("observation session", potal_paired_session_open(&sink, &s), POTAL_OK);
     st.session = s;
@@ -2117,9 +2157,9 @@ static potal_status stream_counter(void *ctx, const potal_paired_cmd_record *rec
 
 static potal_stream_config stream_config(void) {
     const potal_stream_config c = {
-        .weight = {FAKE_B, 160, 91, 128, 20443},
-        .main = {FAKE_A, 16384, H2_KTILES * POTAL_HW_DIM},
-        .residual = {(const int8_t *)(uintptr_t)0x40000, 16384, 2 * POTAL_HW_DIM},
+        .weight = {FAKE_B, 160, 91, 128, 159 * AB_BYTES(128) + AB_BYTES(91)},
+        .main = {FAKE_A, 16384, AB_BYTES(H2_KTILES * POTAL_HW_DIM)},
+        .residual = {(const int8_t *)(uintptr_t)0x40000, 16384, AB_BYTES(2 * POTAL_HW_DIM)},
         .counter = stream_counter,
     };
     return c;
@@ -2139,7 +2179,7 @@ static potal_status stream_release_scales(potal_paired_session *s, potal_h2_ref 
 
 static void test_stream(uint32_t continuous) {
     stream_sink_state st = {0};
-    const potal_paired_sink sink = {stream_sink, &st};
+    const potal_paired_sink sink = {.cmd = stream_sink, .ctx = &st};
     potal_paired_session *s = NULL;
     potal_stream_config config = stream_config();
     config.continuous = continuous;
@@ -2182,8 +2222,8 @@ static void test_stream(uint32_t continuous) {
     check_u64("stream Main load state0", st.trace.records[4].rs1, UINT64_C(0x200101));
     check_u64("stream B load state1", st.trace.records[5].rs1, UINT64_C(0x200109));
     check_u64("stream residual load state2", st.trace.records[6].rs1, UINT64_C(0x200111));
-    check_u64("stream real B pitch", st.trace.records[5].rs2, 128);
-    check_u64("stream fixed residual pitch", st.trace.records[6].rs2, 64);
+    check_u64("stream real B pitch", st.trace.records[5].rs2, AB_BYTES(128));
+    check_u64("stream fixed residual pitch", st.trace.records[6].rs2, AB_BYTES(64));
     uint64_t observed[POTAL_STREAM_COUNTER_FIELDS] = {0};
     check_status("stream diagnostic counter setup", potal_paired_stream_counters_begin(s), POTAL_OK);
     const uint64_t counter_words[] = {0xa008, 0x13018, 0x14028, 0x29038, 0x1b048, 0x1d058, 0x1f068, 1};
@@ -2228,7 +2268,11 @@ static void test_stream(uint32_t continuous) {
         check_u64("stream exact command sequence", st.trace.records[before + i].funct == functs[i] &&
             st.trace.records[before + i].xd == (i == 5), 1);
     check_u64("stream bounds independent", st.trace.records[before].rs2, UINT64_C(0x300020001));
+#if defined(POTAL_W4A4)
+    check_u64("stream real B retained", st.trace.records[before + 1].rs2, UINT64_C(0x20010));
+#else
     check_u64("stream real B retained", st.trace.records[before + 1].rs2, UINT64_C(0x20020));
+#endif
     check_u64("stream full Main LOOP independent", st.trace.records[before + 5].rs1,
         (UINT64_C(1) << 61) | (UINT64_C(3) << 45) | (UINT64_C(7) << 37) | UINT64_C(0x150002));
     check_u64("stream Main LOOP offset zero", st.trace.records[before + 5].rs2, 0);
@@ -2254,7 +2298,7 @@ static void test_stream(uint32_t continuous) {
     check_u64("stream local Release not global", potal_paired_stream_query(s).core.outstanding_loops, 1);
     potal_paired_loop_ws residual = managed_residual(&p0);
     residual.loop.a = config.residual.base;
-    residual.loop.lda = config.residual.stride;
+    residual.loop.lda = AB_ELEMENTS(config.residual.stride);
     residual.loop.scale_base = m0.loop.scale_base;
     residual.loop.scale_generation = m0.loop.scale_generation;
     check_status("stream Residual", potal_paired_stream_loop_issue(s, r0, 1, &residual), POTAL_OK);
@@ -2322,7 +2366,7 @@ static void test_stream(uint32_t continuous) {
     config.residual = (potal_stream_source){0};
     check_status("stream zero residual open", potal_paired_session_open(&sink, &s), POTAL_OK);
     check_status("stream absent residual begin", potal_paired_stream_begin(s, &config), POTAL_OK);
-    check_u64("stream absent residual harmless pitch", st.trace.records[6].rs2, 32);
+    check_u64("stream absent residual harmless pitch", st.trace.records[6].rs2, AB_BYTES(32));
     p0.readers = 1;
     check_status("stream absent residual declare", potal_paired_stream_panel_begin(s, &p0, &r0), POTAL_OK);
     check_status("stream absent residual scales", managed_scales(s, &m0, 0), POTAL_OK);
@@ -2343,7 +2387,7 @@ static void test_stream_early(uint32_t with_residual, uint32_t global_completion
     stream_sink_state st = {0};
     st.capability = POTAL_STREAM_CAPABILITY;
     potal_paired_session *s = NULL;
-    const potal_paired_sink sink = {stream_sink, &st};
+    const potal_paired_sink sink = {.cmd = stream_sink, .ctx = &st};
     potal_stream_config config = stream_config();
     config.continuous = 1;
     config.early_b_only = 1;
@@ -2408,7 +2452,7 @@ static void test_stream_early(uint32_t with_residual, uint32_t global_completion
     check_u64("stream Early refusals have no effects", st.trace.count, before);
     potal_paired_loop_ws residual = managed_residual(&p0);
     residual.loop.a = config.residual.base;
-    residual.loop.lda = config.residual.stride;
+    residual.loop.lda = AB_ELEMENTS(config.residual.stride);
     residual.loop.scale_base = m0.loop.scale_base;
     residual.loop.scale_generation = m0.loop.scale_generation;
     if (with_residual) {
@@ -2475,7 +2519,7 @@ static void test_stream_early_geometry(void) {
         stream_sink_state st = {0};
         st.capability = POTAL_STREAM_CAPABILITY;
         st.early_capability = POTAL_STREAM_EARLY_CAPABILITY;
-        const potal_paired_sink sink = {stream_sink, &st};
+        const potal_paired_sink sink = {.cmd = stream_sink, .ctx = &st};
         potal_paired_session *s = NULL;
         potal_stream_config config = stream_config();
         config.continuous = 1; config.early_b_only = 1;
@@ -2522,7 +2566,7 @@ static void stream_early_failure_case(uint32_t stage) {
     stream_sink_state st = {0};
     st.capability = POTAL_STREAM_CAPABILITY;
     st.early_capability = POTAL_STREAM_EARLY_CAPABILITY;
-    const potal_paired_sink sink = {stream_sink, &st};
+    const potal_paired_sink sink = {.cmd = stream_sink, .ctx = &st};
     potal_paired_session *s = NULL, *other = NULL;
     potal_stream_config config = stream_config();
     config.continuous = 1; config.early_b_only = 1;
@@ -2576,7 +2620,7 @@ static void stream_failure_case(uint32_t stage) {
     stream_sink_state st = {0};
     st.capability = POTAL_STREAM_CAPABILITY;
     potal_paired_session *s = NULL, *other = NULL;
-    const potal_paired_sink sink = {stream_sink, &st};
+    const potal_paired_sink sink = {.cmd = stream_sink, .ctx = &st};
     const potal_stream_config config = stream_config();
     check_status("stream failure open", potal_paired_session_open(&sink, &s), POTAL_OK);
     st.session = s;

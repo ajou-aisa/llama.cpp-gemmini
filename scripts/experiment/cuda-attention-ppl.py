@@ -112,7 +112,7 @@ def verify(log: Path, job: Job, chunks: int) -> Result:
     pv = layers * count if job["attention_scope"] in ("pv", "both") else 0
     floating = 2 * layers * count - qk - pv
     dense = (7 * layers + 1) * count
-    p, s, a = proof("CUDA_CPU_EXACT_PROOF"), proof("HP1_SCU_PROOF"), proof("POTAL_ATTENTION_PROOF")
+    p, s, a = proof("CUDA_CPU_EXACT_PROOF"), proof("MXINT_SCU_PROOF"), proof("POTAL_ATTENTION_PROOF")
     expected: Proof = dict(schema="cuda-cpu-exact-ppl", version=3, complete=True,
                            graph="cpu_main_equivalent_cuda", compute="INT", activation="EXSIA",
                            bits=job["bits"], dim=32, scored_tokens=tokens, activation_fp16=False,
@@ -127,7 +127,7 @@ def verify(log: Path, job: Job, chunks: int) -> Result:
                                      verified_nodes=qk + pv)
     queue.require(a == expected_attention, "Wrong quantized attention scope, anchor or execution")
     queue.require(p["integer_gpu_launches"] > 0 and p["residual_gpu_launches"] > 0
-                  and s.get("schema") == "hp1-scu-v1" and s.get("dim") == 32
+                  and s.get("schema") == "mxint-scu-v1" and s.get("dim") == 32
                   and s.get("final_merge") == "legacy_fp32_main_plus_residual"
                   and s.get("main_launches") == p["integer_gpu_launches"]
                   and s.get("residual_launches") == p["residual_gpu_launches"], "Missing dense main/residual SCU work")

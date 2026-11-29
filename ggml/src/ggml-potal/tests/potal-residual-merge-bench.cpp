@@ -1,5 +1,5 @@
 // Benchmark (host and target, not a test): one stripe's residual merge with
-// the prepared HP1 merge (residual::merge_prepared_hp1) against the Gemmini
+// the prepared MXINT merge (residual::merge_prepared_mxint) against the Gemmini
 // checked merge the pipeline ran before it (support/gemmini-merge.hpp), on the
 // same real correction: ExSIA (RMD ON) quantizes the activation rows, the
 // first stripe's packet goes through build_request, the Residual GEMM on the
@@ -81,7 +81,7 @@ bool run_shape(size_t N, size_t K, size_t M, int reps) {
     if (!ctx) {
         return fail("no memory for the tensors");
     }
-    ggml_tensor * w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_HP1, (int64_t) K, (int64_t) N);
+    ggml_tensor * w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_MXINT8, (int64_t) K, (int64_t) N);
     ggml_tensor * x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, (int64_t) K, (int64_t) M);
     ggml_tensor * y = ggml_mul_mat(ctx.get(), w, x);
     {
@@ -94,7 +94,7 @@ bool run_shape(size_t N, size_t K, size_t M, int reps) {
                 wf[n * K + k] = nd(rng) * mag[(k / 32 + n) % 4];
             }
         }
-        ggml_quantize_chunk(GGML_TYPE_Q8_HP1, wf.data(), w->data, 0, (int64_t) N, (int64_t) K, nullptr);
+        ggml_quantize_chunk(GGML_TYPE_MXINT8, wf.data(), w->data, 0, (int64_t) N, (int64_t) K, nullptr);
         float * v = static_cast<float *>(x->data);
         for (size_t m = 0; m < M; ++m) {
             for (size_t k = 0; k < K; ++k) {
@@ -105,15 +105,15 @@ bool run_shape(size_t N, size_t K, size_t M, int reps) {
             }
         }
     }
-    const hp1_shape     s = { (int64_t) M, (int64_t) N, (int64_t) K };
+    const matmul_shape     s = { (int64_t) M, (int64_t) N, (int64_t) K };
     potal_tile_plan     plan;
     npu_matmul_args args;
-    hp1_weight          weight;
-    hp1_operands        ops;
+    prepared_weight          weight;
+    matmul_operands        ops;
     if (potal_tile_select(M, N, K, 32 / D, &plan) != POTAL_OK ||
         !init_args(w, y, s, "gpt2", "merge-bench", ggml::npu::residual::ResidualRoute::ws_packet, plan, args) ||
         !weight.allocate((int64_t) N, (int64_t) K) ||
-        prepare_weight(args, weight) != quants::weight::hp1::status::ok || !ops.allocate(s, weight) ||
+        prepare_weight(args, weight) != quants::weight::mxint::status::ok || !ops.allocate(s, weight) ||
         !quantize_activations(x, args, ops)) {
         return fail("weight preparation or ExSIA quantization failed");
     }
@@ -174,7 +174,7 @@ bool run_shape(size_t N, size_t K, size_t M, int reps) {
                                                                 snap, std::move(copy), &nz_before);
     const size_t validations_before = wreader::test_weight_reader_storage_validations();
     wreader::test_reset_weight_reader_counters();
-    const grmd::RmdStatus st_after = residual::merge_prepared_hp1(weight, row_begin, row_end, snap, correction,
+    const grmd::RmdStatus st_after = residual::merge_prepared_mxint(weight, row_begin, row_end, snap, correction,
                                                                   after.data(), M, N, 1, &nz_after);
     const size_t validations_after = wreader::test_weight_reader_storage_validations();
     const bool   bitwise = st_before == grmd::RmdStatus::success && st_after == st_before && nz_after == nz_before &&
@@ -194,12 +194,12 @@ bool run_shape(size_t N, size_t K, size_t M, int reps) {
         t_before.push_back(ms_since(t0));
         out           = base;
         const auto t1 = std::chrono::steady_clock::now();
-        (void) residual::merge_prepared_hp1(weight, row_begin, row_end, snap, correction, out.data(), M, N, 1, &nz);
+        (void) residual::merge_prepared_mxint(weight, row_begin, row_end, snap, correction, out.data(), M, N, 1, &nz);
         t_after.push_back(ms_since(t1));
     }
     const stats  b             = summarize(t_before);
     const stats  a             = summarize(t_after);
-    const size_t weight_bytes  = ggml_row_size(GGML_TYPE_Q8_HP1, (int64_t) K) * N; // the GGUF blocks
+    const size_t weight_bytes  = ggml_row_size(GGML_TYPE_MXINT8, (int64_t) K) * N; // the GGUF blocks
     std::printf("shape=%zux%zu stripe=%zu rows=%zu..%zu packet_blocks=%zu residual_lane_rows=%zu "
                 "correction_nonzero=%zu reps=%d merge_before_ms=%.3f (mean %.3f) merge_after_ms=%.3f (mean %.3f) "
                 "speedup=%.1fx weight_validation_calls_before=%zu weight_validation_calls_after=%zu "

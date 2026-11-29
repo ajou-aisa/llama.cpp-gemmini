@@ -1,4 +1,4 @@
-// H3-8I-25P pipeline bench: one F32 x Q8_HP1 MUL_MAT (Linear) through the POTAL backend, repeated
+// H3-8I-25P pipeline bench: one F32 x MXINT8 MUL_MAT (Linear) through the POTAL backend, repeated
 // under several in-process modes. Every run is compared bitwise with the CPU golden built from the
 // same ExSIA codes (support/stripe-golden.hpp, as in potal-stripe-smoke), and with the first mode's
 // output. Wall time is CLOCK_MONOTONIC around ggml_backend_graph_compute only.
@@ -41,7 +41,7 @@
 #include <vector>
 
 using namespace ggml::potal;
-namespace hp1 = ggml::potal::quants::weight::hp1;
+namespace mxint = ggml::potal::quants::weight::mxint;
 
 namespace {
 
@@ -57,8 +57,8 @@ ggml_backend_potal_stats stats_of(ggml_backend_t potal) {
     return st;
 }
 
-ggml_tensor * hp1_weight_tensor(ggml_context * ctx, int64_t K, int64_t N, std::mt19937 & rng) {
-    ggml_tensor *                   w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_HP1, K, N);
+ggml_tensor * mxint_weight_tensor(ggml_context * ctx, int64_t K, int64_t N, std::mt19937 & rng) {
+    ggml_tensor *                   w = ggml_new_tensor_2d(ctx, GGML_TYPE_MXINT8, K, N);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     std::vector<float>              f(N * K);
     for (int64_t n = 0; n < N; ++n) {
@@ -67,7 +67,7 @@ ggml_tensor * hp1_weight_tensor(ggml_context * ctx, int64_t K, int64_t N, std::m
             f[n * K + k]      = nd(rng) * 0.02f * mag[(k / 32 + n) % 4];
         }
     }
-    ggml_quantize_chunk(GGML_TYPE_Q8_HP1, f.data(), w->data, 0, N, K, nullptr);
+    ggml_quantize_chunk(GGML_TYPE_MXINT8, f.data(), w->data, 0, N, K, nullptr);
     return w;
 }
 
@@ -88,19 +88,19 @@ ggml_tensor * activations(ggml_context * ctx, int64_t K, int64_t M, std::mt19937
 }
 
 bool golden(const ggml_tensor * w, const ggml_tensor * x, ggml_tensor * expected, size_t & stripes) {
-    const hp1_shape     s = { x->ne[1], w->ne[1], w->ne[0] };
+    const matmul_shape     s = { x->ne[1], w->ne[1], w->ne[0] };
     potal_tile_plan     plan;
-    hp1_operands        o;
+    matmul_operands        o;
     npu_matmul_args args;
-    hp1::stats          ws;
+    mxint::stats          ws;
     std::vector<float>  want;
     potal_test::pipeline_golden_counts counts;
-    const bool ok = potal_tile_select((size_t) s.m, (size_t) s.n, (size_t) s.k, hp1::block_k / POTAL_HW_DIM, &plan) ==
+    const bool ok = potal_tile_select((size_t) s.m, (size_t) s.n, (size_t) s.k, mxint::block_k / POTAL_HW_DIM, &plan) ==
                         POTAL_OK &&
                     o.allocate(s) &&
                     init_args(w, expected, s, "", "golden", ggml::npu::residual::ResidualRoute::ws_packet, plan,
                               args) &&
-                    unpack_weights(args, o, &ws) == hp1::status::ok && quantize_activations(x, args, o) &&
+                    unpack_weights(args, o, &ws) == mxint::status::ok && quantize_activations(x, args, o) &&
                     potal_test::pipeline_golden(args, o, want, &counts);
     if (ok) {
         std::memcpy(expected->data, want.data(), want.size() * sizeof(float));
@@ -267,7 +267,7 @@ int main(int argc, char ** argv) {
     std::mt19937     rng(seed);
     ggml_init_params ip = { (size_t) (4 * (N * K + 2 * M * N + M * K) + 64 * 1024 * 1024), nullptr, false };
     ggml_context_ptr ctx(ggml_init(ip));
-    ggml_tensor *    w        = hp1_weight_tensor(ctx.get(), K, N, rng);
+    ggml_tensor *    w        = mxint_weight_tensor(ctx.get(), K, N, rng);
     ggml_tensor *    x        = activations(ctx.get(), K, M, rng, outlier, blocks);
     ggml_tensor *    y        = ggml_mul_mat(ctx.get(), w, x);
     ggml_tensor *    expected = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, N, M);

@@ -88,7 +88,7 @@ struct DirectExecutionMetrics {
 };
 
 // Computes one immutable direct payload into a staged row-major [row_count, J]
-// correction. H1/HP1 return integer-block-scaled values; H0 returns values with
+// correction. H1/MXINT return integer-block-scaled values; H0 returns values with
 // floating block scales already applied in double. The caller's output is
 // replaced only after complete success.
 rmd::RmdStatus execute_direct_stripe(const npu_matmul_args & args,

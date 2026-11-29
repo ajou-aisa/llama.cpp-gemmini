@@ -21,7 +21,7 @@ python3 scripts/eval/run_measurement.py metric activation \
 - Builds: fresh `activation` build in `<output>/build` (`GGML_GEMMINI_ACT_METRICS=1`, the other two metric sinks 0); `--prepared-build DIR` reuses a verified `build_measurement.sh` build.
 - Measures: activation quantization and outlier statistics per layer and in aggregate (signed-row BK32 2-sigma reference, selection overlap, requantization ratio).
 - Does not run: TTFT/TPOT, NPU cycle replay, scheduling, timeline; the other two metric sinks.
-- Inputs: HP1 GGUF model (`--model gpt2|llama3.2-1B` or `--model-path`), WikiText-2 test text (`--dataset-manifest`), internal Gemmini SDK.
+- Inputs: MXINT GGUF model (`--model gpt2|llama3.2-1B` or `--model-path`), WikiText-2 test text (`--dataset-manifest`), internal Gemmini SDK.
 - Cache / reuse: `--prepared-build`, `--evaluation-manifest`, `--workload-manifest` (same native chunks across metrics).
 - Outputs (default `runs/metrics/activation/<utc>-<model>-<precision>-d<dim>`): manifest.json, request.json, evaluation_manifest.json, dataset_manifest.json, build/, collection/activation-quant-metrics.jsonl, raw.jsonl, activation_metrics.json (= summary.json), layer_activation_metrics.json (= layers.json), SHA256SUMS.
 
@@ -35,7 +35,7 @@ python3 scripts/eval/run_measurement.py metric residual \
 - Builds: fresh `residual` build in `<output>/build` (`GGML_GEMMINI_RESIDUAL_METRICS=1`, the other two metric sinks 0); `--prepared-build DIR` reuses a verified `build_measurement.sh` build.
 - Measures: residual / error-compensation path statistics (main, radix and compact stripes, zero-limb pruning, inactive-K compaction).
 - Does not run: TTFT/TPOT, NPU cycle replay, scheduling, timeline; the other two metric sinks.
-- Inputs: HP1 GGUF model (`--model gpt2|llama3.2-1B` or `--model-path`), WikiText-2 test text (`--dataset-manifest`), internal Gemmini SDK.
+- Inputs: MXINT GGUF model (`--model gpt2|llama3.2-1B` or `--model-path`), WikiText-2 test text (`--dataset-manifest`), internal Gemmini SDK.
 - Cache / reuse: `--prepared-build`, `--evaluation-manifest`, `--workload-manifest` (same native chunks across metrics).
 - Outputs (default `runs/metrics/residual/<utc>-<model>-<precision>-d<dim>`): manifest.json, request.json, evaluation_manifest.json, dataset_manifest.json, build/, collection/residual-path-metrics.jsonl, raw.jsonl, residual_metrics.json (= summary.json), layer_residual_metrics.json (= layers.json), compact-shape-summary.json, SHA256SUMS.
 
@@ -47,9 +47,9 @@ python3 scripts/eval/run_measurement.py metric scu \
 ```
 
 - Builds: fresh `scu` build in `<output>/build` (`GGML_GEMMINI_SCALE_METRICS=1`, the other two metric sinks 0); `--prepared-build DIR` reuses a verified `build_measurement.sh` build.
-- Measures: scale / block alignment statistics of the SCU path (HP1 block-PoT to channel-anchor shifts, partial-sum update fraction).
+- Measures: scale / block alignment statistics of the SCU path (MXINT block-PoT to channel-anchor shifts, partial-sum update fraction).
 - Does not run: TTFT/TPOT, NPU cycle replay, scheduling, timeline; the other two metric sinks.
-- Inputs: HP1 GGUF model (`--model gpt2|llama3.2-1B` or `--model-path`), WikiText-2 test text (`--dataset-manifest`), internal Gemmini SDK.
+- Inputs: MXINT GGUF model (`--model gpt2|llama3.2-1B` or `--model-path`), WikiText-2 test text (`--dataset-manifest`), internal Gemmini SDK.
 - Cache / reuse: `--prepared-build`, `--evaluation-manifest`, `--workload-manifest` (same native chunks across metrics).
 - Outputs (default `runs/metrics/scu/<utc>-<model>-<precision>-d<dim>`): manifest.json, request.json, evaluation_manifest.json, dataset_manifest.json, build/, collection/scale-alignment-metrics.jsonl.gz, raw.jsonl.gz, scale_alignment_metrics.json (= summary.json), layer_scale_metrics.json (= layers.json), with `--scu-mode aggregate`: collection/scale-alignment-aggregate.jsonl and raw.jsonl instead of the gzip observations, SHA256SUMS.
 <!-- END GENERATED commands -->

@@ -27,6 +27,20 @@ if (CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_options(gemmini-api PRIVATE -Wall -Wextra -Werror=implicit-function-declaration)
 endif()
 
+if (NPU_PROTOCOL)
+    add_library(gemmini-protocol STATIC
+        transport/protocol.c
+        transport/protocol-address.c
+        transport/protocol-memory.c)
+    target_link_libraries(gemmini-protocol PUBLIC gemmini-api npu-protocol)
+    set_target_properties(gemmini-protocol PROPERTIES
+        C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF
+        POSITION_INDEPENDENT_CODE ON)
+    if (CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+        target_compile_options(gemmini-protocol PRIVATE -Wall -Wextra -Wpedantic)
+    endif()
+endif()
+
 add_library(gemmini-tiled-api STATIC
     "${GEMMINI_BACKEND_DIR}/matmul/tiling.cpp"
     "${GEMMINI_BACKEND_DIR}/matmul/tiling.hpp")
@@ -48,6 +62,18 @@ if (NOT CMAKE_CROSSCOMPILING)
     target_include_directories(gemmini-tiling-test PRIVATE "${GEMMINI_API_TEST_DIR}/golden")
     add_test(NAME gemmini-tiling-test
              COMMAND gemmini-tiling-test "${GEMMINI_API_TEST_DIR}/golden")
+    if (NPU_PROTOCOL)
+        add_executable(gemmini-protocol-test "${GEMMINI_API_TEST_DIR}/gemmini-protocol-test.c")
+        target_link_libraries(gemmini-protocol-test PRIVATE gemmini-protocol)
+        set_target_properties(gemmini-protocol-test PROPERTIES
+            C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+        add_test(NAME gemmini-protocol-test COMMAND gemmini-protocol-test)
+        add_executable(gemmini-protocol-bench "${GEMMINI_API_TEST_DIR}/gemmini-protocol-bench.cpp")
+        target_link_libraries(gemmini-protocol-bench PRIVATE gemmini-protocol)
+        target_compile_features(gemmini-protocol-bench PRIVATE cxx_std_17)
+        target_link_libraries(gemmini-tiling-test PRIVATE gemmini-protocol)
+        target_compile_definitions(gemmini-tiling-test PRIVATE GEMMINI_PROTOCOL_TEST=1)
+    endif()
     get_filename_component(_npu_source_dir "${GEMMINI_BACKEND_DIR}/../../.." ABSOLUTE)
     add_test(NAME npu-config-test
              COMMAND "${CMAKE_COMMAND}" -DSOURCE_DIR=${_npu_source_dir}
@@ -61,4 +87,10 @@ if (CMAKE_SYSTEM_PROCESSOR MATCHES "^riscv64$")
     add_executable(gemmini-api-smoke "${GEMMINI_API_TEST_DIR}/gemmini-api-smoke.c")
     target_link_libraries(gemmini-api-smoke PRIVATE gemmini-api)
     set_target_properties(gemmini-api-smoke PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+    if (NPU_PROTOCOL)
+        add_executable(gemmini-protocol-smoke "${GEMMINI_API_TEST_DIR}/gemmini-protocol-test.c")
+        target_link_libraries(gemmini-protocol-smoke PRIVATE gemmini-protocol)
+        set_target_properties(gemmini-protocol-smoke PROPERTIES
+            C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+    endif()
 endif()

@@ -88,9 +88,9 @@ struct perplexity_cuda_cpu_exact_guard {
                 if (q6_head) ++guard.observed_q6_heads;
                 if (cpu_head) return true;
                 ++guard.observed;
-                const bool hp1 = std::strcmp(EVALUATION_EXACT_COMPUTE, "INT") == 0 &&
+                const bool mxint = std::strcmp(EVALUATION_EXACT_COMPUTE, "INT") == 0 &&
                                  std::strcmp(EVALUATION_EXACT_ACTIVATION, "EXSIA") == 0;
-                const ggml_type expected = hp1
+                const ggml_type expected = mxint
                     ? (EVALUATION_EXACT_BITS == 4 ? GGML_TYPE_MXINT4 : GGML_TYPE_MXINT8)
                     : (EVALUATION_EXACT_BITS == 4 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q8_0);
                 guard.failed = guard.failed || (!q6_head && tensor->src[0]->type != expected);
@@ -168,10 +168,10 @@ struct perplexity_cuda_cpu_exact_guard {
         }
 #endif
 #if defined(GGML_GEMMINI_CUDA_CPU_EXACT)
-        if (ggml_hp1_scu_enabled()) {
-            const auto s = ggml_cuda_hp1_scu_stats();
+        if (ggml_mxint_scu_enabled()) {
+            const auto s = ggml_cuda_mxint_scu_stats();
             std::fprintf(stderr,
-                "HP1_SCU_PROOF {\"schema\":\"hp1-scu-v1\",\"dim\":32,"
+                "MXINT_SCU_PROOF {\"schema\":\"mxint-scu-v1\",\"dim\":32,"
                 "\"final_merge\":\"legacy_fp32_main_plus_residual\","
                 "\"main_launches\":%llu,\"residual_launches\":%llu,"
                 "\"main_fragments\":%llu,\"residual_fragments\":%llu,"

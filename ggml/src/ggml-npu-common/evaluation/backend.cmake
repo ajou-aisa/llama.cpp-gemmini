@@ -19,7 +19,7 @@ if (GGML_GEMMINI_CUDA_CPU_EXACT)
     find_package(CUDAToolkit REQUIRED)
     add_library(ggml-gemmini-cuda-cpu-exact STATIC
         ${CMAKE_CURRENT_LIST_DIR}/cuda-exact/ggml-cuda-cpu-exact.cu
-        ${CMAKE_CURRENT_LIST_DIR}/cuda-exact/ggml-cuda-hp1-scu.cu
+        ${CMAKE_CURRENT_LIST_DIR}/cuda-exact/ggml-cuda-mxint-scu.cu
         ${CMAKE_CURRENT_LIST_DIR}/cuda-exact/ggml-cuda-potal-attention.cu)
     set_target_properties(ggml-gemmini-cuda-cpu-exact PROPERTIES
         POSITION_INDEPENDENT_CODE ON CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)

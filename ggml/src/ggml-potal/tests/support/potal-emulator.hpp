@@ -8,6 +8,9 @@
 
 #include "matmul/tiling.hpp"
 #include "potal.h"
+#ifdef POTAL_W4A4
+#include "potal-int4.h"
+#endif
 #include "potal_hw_params.h"
 
 #include <cstdint>
@@ -128,8 +131,16 @@ struct emulator {
                         for (uint32_t r = 0; r < rows; ++r) {
                             int32_t partial = 0;
                             for (uint32_t kk = 0; kk < k_valid; ++kk) {
+#ifdef POTAL_W4A4
+                                partial += (int32_t) potal_int4_get(
+                                    reinterpret_cast<const uint8_t *>(l.a) + (size_t) (i * EMU_DIM + r) * (l.lda / 2),
+                                    k * EMU_DIM + kk) * potal_int4_get(
+                                    reinterpret_cast<const uint8_t *>(l.b) + (size_t) (k * EMU_DIM + kk) * (l.ldb / 2),
+                                    j * EMU_DIM + c);
+#else
                                 partial += (int32_t) l.a[(size_t) (i * EMU_DIM + r) * l.lda + k * EMU_DIM + kk] *
                                            l.b[(size_t) (k * EMU_DIM + kk) * l.ldb + j * EMU_DIM + c];
+#endif
                             }
                             const int32_t v   = scu(partial, e->second.carrier);
                             int32_t &     out = a_cc[((size_t) (i * l.j_tiles + j) * EMU_DIM + r) * EMU_DIM + c];

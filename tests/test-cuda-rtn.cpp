@@ -23,11 +23,11 @@ static int code(const ggml_tensor * w, int row, int k) {
 static float scale(const ggml_tensor * w, int row, int block) {
     size_t b=size_t(row)*(w->ne[0]/32)+block;
     if (w->type==GGML_TYPE_MXINT4) {
-        const auto & value=static_cast<const block_q4_hp1 *>(w->data)[b];
+        const auto & value=static_cast<const block_mxint4 *>(w->data)[b];
         return value.m==INT16_MIN?0.0f:std::ldexp(value.channel_scale,value.m);
     }
     if (w->type==GGML_TYPE_MXINT8) {
-        const auto & value=static_cast<const block_q8_hp1 *>(w->data)[b];
+        const auto & value=static_cast<const block_mxint8 *>(w->data)[b];
         return value.m==INT16_MIN?0.0f:std::ldexp(value.channel_scale,value.m);
     }
     return ggml_fp16_to_fp32(w->type==GGML_TYPE_Q4_0 ? static_cast<const block_q4_0 *>(w->data)[b].d : static_cast<const block_q8_0 *>(w->data)[b].d);
@@ -46,13 +46,13 @@ static void dense(ggml_type type, int bits, int m, int n, int k) {
             for (int j=0;j<k;++j)
                 values[size_t(c)*k+j]=j<32?0.0f:std::ldexp(values[size_t(c)*k+j],(j/32+c)%7-3);
             if (type==GGML_TYPE_MXINT4) {
-                auto * blocks=static_cast<block_q4_hp1 *>(w->data)+size_t(c)*(k/32);
-                quantize_row_q4_hp1_ref(values.data()+size_t(c)*k,blocks,k);
-                dequantize_row_q4_hp1(blocks,values.data()+size_t(c)*k,k);
+                auto * blocks=static_cast<block_mxint4 *>(w->data)+size_t(c)*(k/32);
+                quantize_row_mxint4_ref(values.data()+size_t(c)*k,blocks,k);
+                dequantize_row_mxint4(blocks,values.data()+size_t(c)*k,k);
             } else {
-                auto * blocks=static_cast<block_q8_hp1 *>(w->data)+size_t(c)*(k/32);
-                quantize_row_q8_hp1_ref(values.data()+size_t(c)*k,blocks,k);
-                dequantize_row_q8_hp1(blocks,values.data()+size_t(c)*k,k);
+                auto * blocks=static_cast<block_mxint8 *>(w->data)+size_t(c)*(k/32);
+                quantize_row_mxint8_ref(values.data()+size_t(c)*k,blocks,k);
+                dequantize_row_mxint8(blocks,values.data()+size_t(c)*k,k);
             }
         }
     } else
@@ -145,9 +145,9 @@ static void mxint_ties_away(int bits, int requested_bits) {
     auto * x=ggml_new_tensor_2d(ctx,GGML_TYPE_F32,32,10);
     std::memset(w->data,0,ggml_nbytes(w)); std::memset(x->data,0,ggml_nbytes(x));
     if (bits==4) {
-        auto & block=*static_cast<block_q4_hp1 *>(w->data);
+        auto & block=*static_cast<block_mxint4 *>(w->data);
         std::memset(block.qs,0x88,sizeof(block.qs)); block.qs[0]=0x89; block.channel_scale=1;
-    } else { auto & block=*static_cast<block_q8_hp1 *>(w->data); block.qs[0]=1; block.channel_scale=1; }
+    } else { auto & block=*static_cast<block_mxint8 *>(w->data); block.qs[0]=1; block.channel_scale=1; }
     const float below=std::nextafter(.5f,0.0f), above=std::nextafter(.5f,1.0f);
     const float ties[]{.5f,1.5f,2.5f,-.5f,-1.5f,-2.5f,below,above,-below,-above};
     const int expected[]{1,2,3,-1,-2,-3,0,1,0,-1};

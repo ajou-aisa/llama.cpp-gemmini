@@ -1,6 +1,6 @@
 #pragma once
 
-// Stripe pipeline of one F32 x Q8_HP1 MUL_MAT (GGML_GEMMINI_DEFAULT_MATMUL_MODE
+// Stripe pipeline of one F32 x MXINT8 MUL_MAT (GGML_GEMMINI_DEFAULT_MATMUL_MODE
 // or GEMMINI_MATMUL_MODE = STRIPE_PIPELINE, ExSIA activations), after the
 // Stripe pipeline contract:
 //
@@ -321,7 +321,7 @@ class stripe_run {
     // args: the node's arguments (init_args) after nothing but allocation: the
     // run reads I/J/K, the stripe geometry and the weight view from it, now.
     // w and plan are borrowed and must outlive the consumer.
-    stripe_run(const pipeline_config & cfg, const npu_matmul_args & args, const hp1_weight & w,
+    stripe_run(const pipeline_config & cfg, const npu_matmul_args & args, const prepared_weight & w,
                const potal_tile_plan & plan);
     ~stripe_run();
     stripe_run(const stripe_run &)             = delete;
@@ -387,7 +387,7 @@ class stripe_run {
     void         emit(const stripe_event & ev);
 
     const pipeline_config cfg_;
-    const hp1_weight &    w_;
+    const prepared_weight &    w_;
     const potal_tile_plan plan_;
     const size_t          m_, n_, k_;
     const size_t          stripe_rows_;
@@ -435,7 +435,7 @@ class stripe_run {
 // activation_rows_per_stripe is plan.tile_I * NPU_D). The output is written
 // only when the report is ok; a fatal report means the run abandoned its
 // buffers and w must be abandoned by its owner.
-pipeline_report run_stripe_pipeline(const ggml_tensor * src1, npu_matmul_args & args, const hp1_weight & w,
+pipeline_report run_stripe_pipeline(const ggml_tensor * src1, npu_matmul_args & args, const prepared_weight & w,
                                     const potal_tile_plan & plan, const pipeline_config & cfg, stripe_owner & owner);
 
 } // namespace ggml::potal

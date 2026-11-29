@@ -1,9 +1,19 @@
 #include "attention.hpp"
+#if defined(POTAL_W4A4)
+#include "attention-residual.hpp"
+#endif
 
 #include "dense.hpp"
+#if defined(POTAL_W4A4)
+#include "paired-auto.hpp"
+#include "potal-int4.h"
+#include "../../ggml-npu-common/residual/rmd/rmd-bitmap-builder.hpp"
+#endif
 #include "ggml-gemmini.h"
 #include "../../ggml-npu-common/quantization/activation/exsia/local.hpp"
+#if !defined(POTAL_W4A4)
 #include "../../ggml-npu-common/quantization/activation/exsia/exsia_float.hpp"
+#endif
 #include "../../ggml-npu-common/quantization/activation/exsia/exsia_shift.hpp"
 #include "../../ggml-npu-common/quantization/common/math.hpp"
 
@@ -34,7 +44,13 @@ namespace {
 
 namespace exsia = ggml::npu::quants::act::exsia;
 constexpr int16_t zero_exp = std::numeric_limits<int16_t>::min();
+#if defined(POTAL_W4A4)
+constexpr int bits = 4, code_bits = 8, radix = 16, bias = 8, rho = 6;
+static_assert(POTAL_HW_DIM == 32 && block_k == POTAL_HW_DIM, "W4 attention requires DIM32/K32");
+namespace rmd = ggml::npu::rmd;
+#else
 constexpr int bits = 8, radix = 256, bias = 128, rho = 14;
+#endif
 
 void require(bool condition, potal_status status = POTAL_ERR_INVALID_ARGUMENT) {
     if (!condition) {
@@ -141,6 +157,10 @@ int32_t scu(int32_t partial, uint32_t carrier, unsigned offset) {
 }
 
 void reconstruct(int64_t & accumulator, int64_t part, size_t limb, unsigned digit_bits = bits) {
+#if defined(POTAL_W4A4)
+    if (!part) return;
+    require(digit_bits * limb <= 63, POTAL_ERR_CAPACITY);
+#endif
     const __int128_t value = static_cast<__int128_t>(accumulator) +
                              static_cast<__int128_t>(part) * (static_cast<__int128_t>(1) << (digit_bits * limb));
     require(value >= INT64_MIN && value <= INT64_MAX, POTAL_ERR_CAPACITY);
@@ -238,8 +258,13 @@ void prepare_weight(const ggml_tensor & tensor, size_t head, size_t batch, role 
             base = std::min(base, theta[block]);
             quantizer.quantize_block(values.data(), valid, theta[block], codes);
             for (size_t k = 0; k < valid; ++k) {
+#if defined(POTAL_W4A4)
+                const int32_t code = std::clamp(codes[k], operation == role::qk ? -128 : -8,
+                                               operation == role::qk ? 119 : 7);
+#else
                 const int32_t code = std::clamp(codes[k], operation == role::qk ? -32768 : -128,
                                                operation == role::qk ? 32639 : 127);
+#endif
                 const size_t index = (block * block_k + k) * out.n + j;
                 const int32_t low = operation == role::qk ? ggml::npu::lowdigit(code, bits) : code;
                 out.limbs[0][index] = static_cast<int8_t>(low);
@@ -251,7 +276,11 @@ void prepare_weight(const ggml_tensor & tensor, size_t head, size_t batch, role 
         out.base[j] = base == INT16_MAX ? 0 : base;
         for (size_t block = 0; block < blocks; ++block) {
             const int difference = int(theta[block]) - int(out.base[j]);
+#if defined(POTAL_W4A4)
+            require(theta[block] == zero_exp || (difference >= 0 && difference <= int(POTAL_CARRIER_MAX_SHIFT)));
+#else
             require(theta[block] == zero_exp || (difference >= 0 && difference <= int(POTAL_CARRIER_MAX_SHIFT) - bits));
+#endif
             out.carriers[block * out.n + j] =
                 theta[block] == zero_exp ? POTAL_CARRIER_ZERO : static_cast<uint32_t>(difference);
         }
@@ -263,14 +292,25 @@ void prepare_weight(const ggml_tensor & tensor, size_t head, size_t batch, role 
 // local stage per block) and fold (stripe-wide: QK anchor and shift, P scale and quantization,
 // radix limbs). prepare_activation runs the same three steps on one thread.
 struct activation_parts {
+#if !defined(POTAL_W4A4)
     const std::vector<int> * shifts = nullptr;
     std::vector<uint32_t> selected;
+#endif
     std::vector<float>   values;    // [rows][kp], zero padding
     std::vector<int16_t> exponents; // QK: [rows][kp / 32] local block exponents
+#if defined(POTAL_W4A4)
+    bool main_only = false;
+    const std::vector<int> * shifts = nullptr;
+    std::vector<uint32_t> selected; // One mask per K32 block, disjoint across Local workers.
+#endif
 };
 
 void init_activation(const ggml_tensor & tensor, size_t head, size_t batch, size_t begin, size_t rows,
+#if defined(POTAL_W4A4)
+                     role operation, stream & out, activation_parts & parts, bool main_only = false,
+#else
                      role operation, stream & out, activation_parts & parts,
+#endif
                      const std::vector<int> * shifts = nullptr) {
     input_tensor(tensor, head, batch);
     require(operation == role::qk || operation == role::pv);
@@ -284,8 +324,14 @@ void init_activation(const ggml_tensor & tensor, size_t head, size_t batch, size
     const size_t count = product(rows, out.kp);
     parts.values.assign(count, 0.0f);
     out.codes.assign(count, 0);
+#if defined(POTAL_W4A4)
+    parts.main_only = main_only;
+    for (size_t limb = 0; limb < out.limbs.size(); ++limb) {
+        out.limbs[limb].assign(!main_only || limb == 0 ? count : 0, 0);
+#else
     for (auto & limb : out.limbs) {
         limb.assign(count, 0);
+#endif
     }
     parts.exponents.assign(operation == role::qk ? product(rows, out.kp / block_k) : 0, 0);
     parts.selected.assign(shifts ? parts.exponents.size() : 0, 0);
@@ -358,31 +404,63 @@ void fold_activation(role operation, stream & out, activation_parts & parts) {
                     out.codes[i * out.kp + k], e == zero_exp ? 0 : int16_t(e - anchor));
                 if (parts.shifts && e <= anchor &&
                     !(parts.selected[i * blocks + k / block_k] & (uint32_t{1} << (k % block_k)))) {
+#if defined(POTAL_W4A4)
+                    out.codes[i * out.kp + k] = std::clamp(out.codes[i * out.kp + k], -8, 7);
+#else
                     out.codes[i * out.kp + k] = std::clamp(out.codes[i * out.kp + k], -128, 127);
+#endif
                 }
             }
         }
     } else {
         const float maximum = *std::max_element(parts.values.begin(), parts.values.end());
+#if defined(POTAL_W4A4)
+        out.scale = (maximum > 0 ? int(scanner.unbiased_exp(maximum)) : 0) - (code_bits - 1);
+        exsia::WideQuantizer quantizer;
+        quantizer.quantize_block(parts.values.data(), parts.values.size(), int16_t(out.scale), out.codes);
+#else
         out.scale = (maximum > 0 ? int(scanner.unbiased_exp(maximum)) : 0) - 15;
+#endif
     }
     for (size_t i = 0; i < out.rows; ++i) {
         for (size_t k = 0; k < out.k; ++k) {
             const size_t index = i * out.kp + k;
             if (operation == role::pv) {
+#if defined(POTAL_W4A4)
+                out.codes[index] = std::clamp(out.codes[index], 0, (1 << code_bits) - 1);
+            }
+            const int64_t code = int64_t(out.codes[index]) - (operation == role::pv ? bias : 0);
+            if (parts.main_only) {
+                // The paired runner decomposes the upper residual once in stage_job.
+                out.limbs[0][index] = int8_t(ggml::npu::lowdigit(uint64_t(code), bits));
+                out.limb_count = 1;
+            } else {
+                split(out, index, code);
+            }
+#else
                 out.codes[index] = std::clamp(
                     exsia::detail::quantize_f32_pot(parts.values[index], int16_t(out.scale)), 0, 65535);
             }
             split(out, index, int64_t(out.codes[index]) -
                   (operation == role::pv && out.algorithm == pv_algorithm::legacy ? bias : 0));
+#endif
         }
     }
 }
 
 void prepare_activation(const ggml_tensor & tensor, size_t head, size_t batch, size_t begin,
+#if defined(POTAL_W4A4)
+                         size_t rows, role operation, stream & out, bool main_only = false,
+                         const std::vector<int> * shifts = nullptr) {
+#else
                          size_t rows, role operation, stream & out, const std::vector<int> * shifts = nullptr) {
+#endif
     activation_parts parts;
+#if defined(POTAL_W4A4)
+    init_activation(tensor, head, batch, begin, rows, operation, out, parts, main_only, shifts);
+#else
     init_activation(tensor, head, batch, begin, rows, operation, out, parts, shifts);
+#endif
     local_activation(tensor, head, batch, begin, 0, rows, operation, out, parts);
     fold_activation(operation, out, parts);
 }
@@ -405,6 +483,34 @@ void validate_prepared(const stream & activation, const stationary & weight, rol
     }
 }
 
+#if defined(POTAL_W4A4)
+void make_colsum(const stationary & weight, std::vector<int64_t> & out) {
+    require(weight.k && weight.n && weight.k <= weight.kp && weight.kp % block_k == 0 &&
+            weight.limbs[0].size() == product(weight.kp, weight.n) &&
+            weight.carriers.size() == product(weight.kp / block_k, weight.n));
+    out.assign(weight.n, 0);
+    for (size_t block = 0; block < weight.kp / block_k; ++block) {
+        for (size_t j = 0; j < weight.n; ++j) {
+            const uint32_t carrier = weight.carriers[block * weight.n + j];
+            require(potal_carrier_is_valid(carrier));
+            if (carrier == POTAL_CARRIER_ZERO) continue;
+            int64_t sum = 0;
+            for (size_t k = block * block_k; k < (block + 1) * block_k; ++k)
+                sum += weight.limbs[0][k * weight.n + j];
+            reconstruct(out[j], sum, carrier, 1);
+        }
+    }
+}
+
+void add_bias(const stationary & weight, size_t rows, std::vector<int64_t> & out) {
+    std::vector<int64_t> colsum;
+    make_colsum(weight, colsum);
+    for (size_t i = 0; i < rows; ++i)
+        for (size_t j = 0; j < weight.n; ++j)
+            reconstruct(out[i * weight.n + j], colsum[j], bits - 1, 1);
+}
+
+#else
 void make_bias(const stationary & weight, std::vector<int32_t> & out) {
     require(weight.k && weight.n && weight.k <= weight.kp && weight.kp % block_k == 0 &&
             weight.limbs[0].size() == product(weight.kp, weight.n) &&
@@ -547,10 +653,18 @@ unsigned pv_bitplanes(const stream & activation, const stationary & weight,
     return planes;
 }
 
+#endif
 void integer_reference(const stream & activation, const stationary & weight, role operation,
                         std::vector<int64_t> & out) {
     validate_prepared(activation, weight, operation);
     out.assign(product(activation.rows, weight.n), 0);
+#if defined(POTAL_W4A4)
+    // Gemmini scaled_add order: stationary pass, main, then original upper lanes.
+    for (size_t pass = 0; pass < (operation == role::qk ? 2u : 1u); ++pass) {
+        for (size_t limb = 0; limb < activation.limb_count; ++limb) {
+            for (size_t i = 0; i < activation.rows; ++i) {
+                for (size_t j = 0; j < weight.n; ++j) {
+#else
     std::vector<int32_t> correction;
     unsigned planes = 0;
     if (operation == role::pv && activation.algorithm == pv_algorithm::legacy) {
@@ -561,9 +675,29 @@ void integer_reference(const stream & activation, const stationary & weight, rol
             for (size_t j = 0; j < weight.n; ++j) {
                 int64_t stationary_sum = 0;
                 for (size_t pass = 0; pass < (operation == role::qk ? 2u : 1u); ++pass) {
+#endif
                     int32_t acc = 0;
+#if defined(POTAL_W4A4)
+                    for (size_t begin = 0; begin < activation.kp; begin += block_k) {
+#else
                     for (size_t begin = 0; begin < activation.kp; begin += POTAL_HW_DIM) {
+#endif
                         int32_t partial = 0;
+#if defined(POTAL_W4A4)
+                        for (size_t k = begin; k < begin + block_k; ++k)
+                            partial += int32_t(activation.limbs[limb][i * activation.kp + k]) *
+                                       weight.limbs[pass][k * weight.n + j];
+                        acc = sat32(int64_t(acc) + scu(partial, weight.carriers[(begin / block_k) * weight.n + j], 0));
+                    }
+                    reconstruct(out[i * weight.n + j], acc, limb + pass);
+                }
+            }
+        }
+    }
+    if (operation == role::pv) add_bias(weight, activation.rows, out);
+}
+
+#else
                         for (size_t k = begin; k < begin + POTAL_HW_DIM && k < activation.k; ++k) {
                             const size_t index = i * activation.kp + k;
                             const int32_t digit = planes ? int32_t((uint32_t(activation.codes[index]) >> limb) & 1u) :
@@ -625,7 +759,7 @@ void execute_stripe(const stream & activation, const stationary & weight, role o
         const size_t selection_k = product(activation.kp, passes);
         require(activation.rows <= UINT32_MAX && weight.n <= UINT32_MAX && selection_k <= UINT32_MAX,
                 POTAL_ERR_CAPACITY);
-        hp1_operands operands;
+        matmul_operands operands;
         require(operands.allocate({ int64_t(activation.rows), int64_t(weight.n), int64_t(k_total) }),
                 POTAL_ERR_CAPACITY);
         std::unique_ptr<void, decltype(&std::free)> bias_dma(nullptr, std::free);
@@ -745,27 +879,61 @@ void execute_stripe(const stream & activation, const stationary & weight, role o
 //                   F32 values into the staged output
 // Operands, plans, issue order and reconstruction order equal execute(): bitwise identical output.
 
+#endif
 struct strict_task {
     size_t ab = 0, ah = 0, batch = 0, head = 0, begin = 0, rows = 0;
 };
 
 struct gemm_item {
-    std::unique_ptr<hp1_operands> ops;
+#if defined(POTAL_W4A4)
+    matmul_operands ops;
+    size_t row_begin = 0, rows = 0, pass = 0;
+    std::shared_ptr<const residual::decoded_packet> upper;
+    potal_tile_plan main;
+    potal_paired_prepared prepared;
+    potal_paired_request request;
+    std::unique_ptr<void, decltype(&std::free)> upper_c{nullptr, std::free};
+
+    void abandon() {
+        ops.abandon();
+        (void) upper_c.release();
+        prepared.staging.abandon();
+    }
+};
+
+#else
+    std::unique_ptr<matmul_operands> ops;
     potal_stripe_gemm_desc         desc{};
     size_t                         limb = 0, pass = 0;
 };
 
-using packed_stationary = std::array<std::shared_ptr<hp1_weight>, 2>;
+using packed_stationary = std::array<std::shared_ptr<prepared_weight>, 2>;
 
+#endif
 struct strict_job {
-    size_t                            task = 0;
-    size_t                            rows = 0;
-    int                               scale = 0;
+    size_t task = 0, rows = 0;
+    int scale = 0;
     std::shared_ptr<const stationary> weight;
+#if defined(POTAL_W4A4)
+    std::array<std::shared_ptr<prepared_weight>, 2> packed_weights;
+    std::vector<std::unique_ptr<gemm_item>> gemms; // stationary pass, then disjoint source-row slices
+#else
     packed_stationary               packed_weights;
     std::vector<gemm_item>            gemms; // limb-major, pass-minor: execute_stripe's issue order
+#endif
 
     void abandon() {
+#if defined(POTAL_W4A4)
+        for (auto & g : gemms) g->abandon();
+        for (auto & w : packed_weights) if (w) w->abandon();
+    }
+};
+
+struct preparation_workspace {
+    std::array<std::shared_ptr<prepared_weight>, 2> weights;
+};
+
+#else
         for (auto & g : gemms) {
             if (g.ops) {
                 g.ops->abandon(); // unknown DMA completion: keep every operand alive
@@ -777,18 +945,35 @@ struct strict_job {
     }
 };
 
+#endif
 std::unique_ptr<strict_job> stage_job(size_t task, const stream & activation,
+#if defined(POTAL_W4A4)
+                                    const std::shared_ptr<const stationary> & weight, role operation,
+                                    preparation_workspace * workspace = nullptr) {
+#else
                                       const std::shared_ptr<const stationary> & weight, role operation,
                                       packed_stationary & cached) {
+#endif
     validate_prepared(activation, *weight, operation);
+#if defined(POTAL_W4A4)
+    preparation_workspace local;
+    auto & prep = workspace ? *workspace : local;
+#else
     const size_t passes = operation == role::qk ? 2 : 1;
     require(activation.rows <= UINT32_MAX && weight->n <= UINT32_MAX &&
             product(activation.kp, passes) <= UINT32_MAX, POTAL_ERR_CAPACITY);
+#endif
     auto job = std::make_unique<strict_job>();
     job->task = task;
     job->rows = activation.rows;
     job->scale = activation.scale;
     job->weight = weight;
+#if defined(POTAL_W4A4)
+    const size_t slices = (activation.rows + POTAL_HW_DIM - 1) / POTAL_HW_DIM;
+    for (size_t pass = 0; pass < (operation == role::qk ? 2u : 1u); ++pass) {
+        if (!prep.weights[pass]) {
+            auto packed = std::make_shared<prepared_weight>();
+#else
     // Sharing pays for multiple limbs; a single limb retains its original allocations.
     const bool share = activation.limb_count > 1;
     if (share) {
@@ -798,11 +983,75 @@ std::unique_ptr<strict_job> stage_job(size_t task, const stream & activation,
                 packed = cached[pass];
                 continue;
             }
-            packed = std::make_shared<hp1_weight>();
+            packed = std::make_shared<prepared_weight>();
+#endif
             require(packed->allocate(int64_t(weight->n), int64_t(activation.kp)), POTAL_ERR_CAPACITY);
+#if defined(POTAL_W4A4)
+            require(potal_int4_pack_rows(reinterpret_cast<uint8_t *>(packed->b),
+                        product(weight->kp, packed->ldb / 2), packed->ldb / 2,
+                        weight->limbs[pass].data(), weight->n, weight->kp, weight->n) == POTAL_OK);
+#endif
             for (size_t block = 0; block < weight->kp / block_k; ++block)
                 std::copy_n(weight->carriers.data() + block * weight->n, weight->n,
                             packed->carriers + block * packed->cstride);
+#if defined(POTAL_W4A4)
+            prep.weights[pass] = std::move(packed);
+        }
+        job->packed_weights[pass] = prep.weights[pass];
+        // Only execution is sliced; quantization and the stripe anchor are unchanged.
+        for (size_t row_begin = 0; row_begin < activation.rows; row_begin += POTAL_HW_DIM) {
+            auto item = std::make_unique<gemm_item>();
+            auto & g = *item;
+            g.row_begin = row_begin;
+            g.rows = std::min(size_t(POTAL_HW_DIM), activation.rows - row_begin);
+            g.pass = pass;
+            auto & operands = g.ops;
+            const auto & packed = *job->packed_weights[pass];
+            const matmul_shape shape{int64_t(g.rows), int64_t(weight->n), int64_t(activation.kp)};
+            if (pass == 0) {
+                require(operands.allocate(shape, packed), POTAL_ERR_CAPACITY);
+                require(potal_int4_pack_rows(reinterpret_cast<uint8_t *>(operands.a),
+                            product(operands.m_pad, operands.lda / 2), operands.lda / 2,
+                            activation.limbs[0].data() + row_begin * activation.kp, activation.kp,
+                            g.rows, activation.kp) == POTAL_OK);
+                g.upper = detail::decode_upper(activation, row_begin, g.rows, operation);
+            } else {
+                require(job->gemms.size() >= slices, POTAL_ERR_BAD_RESPONSE);
+                const auto & first = *job->gemms[row_begin / POTAL_HW_DIM];
+                require(first.row_begin == row_begin &&
+                        first.rows == g.rows, POTAL_ERR_BAD_RESPONSE);
+                require(operands.allocate(shape, packed, first.ops), POTAL_ERR_CAPACITY);
+                g.upper = first.upper;
+            }
+            if (!g.upper->rows.empty()) {
+                const size_t padded_rows = (g.upper->rows.size() + POTAL_HW_DIM - 1) / POTAL_HW_DIM * POTAL_HW_DIM;
+                g.upper_c.reset(dma_alloc(product(product(padded_rows, operands.ldc), sizeof(int32_t))));
+                require(bool(g.upper_c), POTAL_ERR_CAPACITY);
+            }
+            potal_tile_plan selected_plan;
+            require(potal_tile_select(g.rows, weight->n, activation.kp, 1, &selected_plan) == POTAL_OK,
+                    POTAL_ERR_CAPACITY);
+            require(potal_frozen_plan(g.rows, weight->n, activation.kp, 1, 1, selected_plan.tile_K, 1,
+                                      &g.main) == POTAL_OK, POTAL_ERR_CAPACITY);
+            auto & req = g.request;
+            req.stripe_id = task;
+            req.rows = g.rows; req.n = weight->n; req.k = activation.kp;
+            req.main_plan = &g.main;
+            req.a = operands.a; req.lda = operands.lda;
+            req.weight = &packed;
+            req.c_main = operands.c; req.ldc_main = operands.ldc;
+            req.residual = g.upper->rows.empty() ? nullptr : g.upper.get();
+            req.c_residual = static_cast<int32_t *>(g.upper_c.get()); req.ldc_residual = operands.ldc;
+            potal_paired_tile_plan tile;
+            potal_paired_execution_plan plan;
+            std::string why;
+            require(potal_paired_plan_stripe(g.main, g.rows, weight->n, activation.kp, req.residual,
+                                             tile, plan, &why) == potal_paired_status::ok, POTAL_ERR_CAPACITY);
+            const char * stage = nullptr;
+            require(potal_paired_prepare(req, std::move(plan), g.prepared, &stage, &why) == potal_paired_status::ok,
+                    POTAL_ERR_CAPACITY);
+            req.prepared = &g.prepared;
+#else
             for (size_t k = 0; k < weight->kp; ++k)
                 std::copy_n(weight->limbs[pass].data() + k * weight->n, weight->n,
                             packed->b + k * packed->ldb);
@@ -811,14 +1060,14 @@ std::unique_ptr<strict_job> stage_job(size_t task, const stream & activation,
     }
     for (size_t limb = 0; limb < activation.limb_count; ++limb) {
         const potal_tile_plan plan = limb_plan(activation, *weight, operation, limb);
-        const hp1_operands * shared_activation = nullptr;
+        const matmul_operands * shared_activation = nullptr;
         for (size_t pass = 0; pass < passes; ++pass) {
             gemm_item item;
             item.limb = limb;
             item.pass = pass;
-            item.ops = std::make_unique<hp1_operands>();
-            hp1_operands & operands = *item.ops;
-            const hp1_shape shape{int64_t(activation.rows), int64_t(weight->n), int64_t(activation.kp)};
+            item.ops = std::make_unique<matmul_operands>();
+            matmul_operands & operands = *item.ops;
+            const matmul_shape shape{int64_t(activation.rows), int64_t(weight->n), int64_t(activation.kp)};
             const bool allocated = !share ? operands.allocate(shape) : shared_activation
                 ? operands.allocate(shape, *job->packed_weights[pass], *shared_activation)
                 : operands.allocate(shape, *job->packed_weights[pass]);
@@ -857,12 +1106,37 @@ std::unique_ptr<strict_job> stage_job(size_t task, const stream & activation,
             descriptor.tile_j = uint32_t(plan.tile_J);
             descriptor.tile_k = uint32_t(plan.tile_K);
             if (share && pass == 0) shared_activation = &operands;
+#endif
             job->gemms.push_back(std::move(item));
         }
     }
     return job;
 }
 
+#if defined(POTAL_W4A4)
+void issue_job(strict_job & job, role operation, const paired_runner & run, result & report) {
+    require(bool(run), POTAL_ERR_UNSUPPORTED);
+    // The existing paired executor must retain scalar Index commands in this lane.
+    const char * queue = std::getenv("GGML_POTAL_INDEX_QUEUE");
+    require(!queue || std::strcmp(queue, "ON") != 0, POTAL_ERR_UNSUPPORTED);
+    for (auto & item : job.gemms) {
+        // The existing role is known here, not in LOOP_WS. Keep the synchronous
+        // issuer's accounting exclusive, including partial issues on failure.
+        struct counter_scope {
+            uint32_t previous;
+            explicit counter_scope(uint32_t value) : previous(potal_issue_counters_class(value)) {}
+            ~counter_scope() { potal_issue_counters_class(previous); }
+        } scope(operation == role::qk ? POTAL_ISSUE_ATTN_QK : POTAL_ISSUE_ATTN_PV);
+        potal_paired_report completed;
+        const auto status = run(item->request, completed);
+        const auto & work = completed.counts;
+        if (work.main_loop_ws)
+            potal_issue_counters_digit_job(operation == role::qk ? POTAL_ISSUE_ATTN_QK : POTAL_ISSUE_ATTN_PV);
+        report.jobs += work.main_loop_ws != 0;
+        report.residual_jobs += work.residual_loop_ws != 0;
+        report.qk_limb_jobs += operation == role::qk && work.main_loop_ws != 0;
+        report.loops += work.main_loop_ws + work.residual_loop_ws;
+#else
 // Hart 0: the job's GEMMs in order; the checks and counters of execute_stripe.
 void issue_job(strict_job & job, role operation, const planned_runner & run, result & report) {
     for (auto & g : job.gemms) {
@@ -870,15 +1144,61 @@ void issue_job(strict_job & job, role operation, const planned_runner & run, res
         const auto & work = completed.report;
         report.jobs += work.loop_ws != 0;
         report.loops += work.loop_ws;
+#endif
         report.fences += work.fences;
         report.scale_writes += work.scale_writes;
         report.scale_releases += work.scale_releases;
+#if defined(POTAL_W4A4)
+        report.tlb_flushes += work.tlb_flushes;
+        report.scale_s += work.scale_s; report.issue_s += work.issue_s; report.fence_s += work.fence_s;
+        if (status != potal_paired_status::ok || completed.hw_status != POTAL_OK) {
+#else
         report.tlb_flushes += completed.tlb_flushes;
         report.scale_s += work.scale_s;
         report.issue_s += work.issue_s;
         report.fence_s += work.fence_s;
         if (!completed.ok) {
+#endif
             report.fatal = completed.fatal;
+#if defined(POTAL_W4A4)
+            report.stage = completed.stage ? completed.stage : "attention_indexed";
+            if (completed.fatal) job.abandon();
+            require(false, completed.hw_status != POTAL_OK ? completed.hw_status : POTAL_ERR_BAD_RESPONSE);
+        }
+        require(work.main_loop_ws && work.fences && work.scale_writes == work.scale_releases,
+                POTAL_ERR_BAD_RESPONSE);
+    }
+}
+
+void merge_job(const strict_job & job, role operation, std::vector<int64_t> & out) {
+    const size_t n = job.weight->n;
+    out.assign(product(job.rows, n), 0);
+    for (const auto & item : job.gemms) {
+        const auto & g = *item;
+        for (size_t i = 0; i < g.rows; ++i)
+            for (size_t j = 0; j < n; ++j)
+                reconstruct(out[(g.row_begin + i) * n + j], g.ops.c[i * g.ops.ldc + j], g.pass);
+        const auto * c = static_cast<const int32_t *>(g.upper_c.get());
+        for (size_t i = 0; i < g.upper->rows.size(); ++i) {
+            const auto & row = g.upper->rows[i];
+            for (size_t j = 0; j < n; ++j)
+                reconstruct(out[(g.row_begin + row.source_row) * n + j], c[i * g.ops.ldc + j],
+                            size_t(row.lane) + 1 + g.pass);
+        }
+    }
+    if (operation == role::pv) add_bias(*job.weight, job.rows, out);
+}
+
+void execute_stripe(const stream & activation, const stationary & weight, role operation,
+                    const paired_runner & run, result & report, std::vector<int64_t> & out) {
+    auto job = stage_job(0, activation, std::make_shared<stationary>(weight), operation);
+    issue_job(*job, operation, run, report);
+    const auto start = std::chrono::steady_clock::now();
+    merge_job(*job, operation, out);
+    report.reconstruct_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+}
+
+#else
             report.stage = completed.stage ? completed.stage : "attention_ws";
             if (completed.fatal) {
                 job.abandon();
@@ -893,10 +1213,15 @@ void issue_job(strict_job & job, role operation, const planned_runner & run, res
 }
 
 // Hart 4: execute_stripe's reconstruction order, then execute()'s F32 conversion.
+#endif
 void reconstruct_job(const strict_job & job, role operation, const strict_task & task, size_t heads,
                      size_t rows_total, std::vector<float> & staged, double & reconstruct_s) {
     const stationary & weight = *job.weight;
+#if defined(POTAL_W4A4)
+    const size_t n = weight.n;
+#else
     const size_t n = weight.n, passes = operation == role::qk ? 2 : 1;
+#endif
     const auto start = std::chrono::steady_clock::now();
     std::vector<double> scales;
     ::potal::timeline::scoped_span scale_span(::potal::timeline::stage::attn_output_scales);
@@ -904,7 +1229,7 @@ void reconstruct_job(const strict_job & job, role operation, const strict_task &
         scales.resize(n);
         for (size_t j = 0; j < n; ++j) {
             const int exponent = job.scale + int(weight.base[j]);
-            // Exact power-of-two multiplication, with room for any INT64 input.
+            // Apply the power-of-two scale after integer reconstruction.
             scales[j] = exponent >= -1022 && exponent <= 960 ? std::ldexp(1.0, exponent) : 0;
         }
     }
@@ -919,13 +1244,57 @@ void reconstruct_job(const strict_job & job, role operation, const strict_task &
     };
     if (operation == role::qk) {
         ::potal::timeline::scoped_span measured(::potal::timeline::stage::attn_qk_recon_dequant);
+#if defined(POTAL_W4A4)
+        // One row's ordered terms replace the full stripe INT64 intermediate.
+        struct term { const int32_t * values; size_t limb; };
+        std::vector<term> terms;
+        terms.reserve(2 * (size_t(rmd::balanced_radix_contract(bits).lane_capacity) + 1));
+#else
         require(job.gemms.size() % passes == 0, POTAL_ERR_BAD_RESPONSE);
         for (size_t index = 0; index < job.gemms.size(); index += passes) {
             require(job.gemms[index].pass == 0 && job.gemms[index + 1].pass == 1 &&
                     job.gemms[index].limb == job.gemms[index + 1].limb, POTAL_ERR_BAD_RESPONSE);
         }
+#endif
         for (size_t i = 0; i < job.rows; ++i) {
+#if defined(POTAL_W4A4)
+            terms.clear();
+            for (const auto & item : job.gemms) {
+                const auto & g = *item;
+                if (i < g.row_begin || i - g.row_begin >= g.rows) continue;
+                const size_t row = i - g.row_begin;
+                terms.push_back({g.ops.c + row * g.ops.ldc, g.pass});
+                const auto * c = static_cast<const int32_t *>(g.upper_c.get());
+                for (size_t r = 0; r < g.upper->rows.size(); ++r)
+                    if (g.upper->rows[r].source_row == row)
+                        terms.push_back({c + r * g.ops.ldc, size_t(g.upper->rows[r].lane) + 1 + g.pass});
+            }
+#endif
             for (size_t j = 0; j < n; ++j) {
+#if defined(POTAL_W4A4)
+                int64_t code = 0;
+                for (const auto & t : terms) reconstruct(code, t.values[j], t.limb);
+                store(i, j, code);
+            }
+        }
+    } else {
+        std::vector<int64_t> out;
+        ::potal::timeline::scoped_span int_span(::potal::timeline::stage::attn_pv_reconstruct);
+        merge_job(job, operation, out);
+        int_span.close();
+        ::potal::timeline::scoped_span dequant_span(::potal::timeline::stage::attn_pv_dequant_store);
+        if (job.rows == 1) {
+            for (size_t j = 0; j < n; ++j) {
+                const float value = static_cast<float>(std::ldexp(static_cast<double>(out[j]),
+                                                                  job.scale + int(weight.base[j])));
+                require(std::isfinite(value), POTAL_ERR_CAPACITY);
+                staged[((task.batch * heads + task.head) * rows_total + task.begin) * n + j] = value;
+            }
+        } else {
+            for (size_t i = 0; i < job.rows; ++i)
+                for (size_t j = 0; j < n; ++j) store(i, j, out[i * n + j]);
+        }
+#else
                 int64_t out = 0;
                 for (size_t index = 0; index < job.gemms.size(); index += passes) {
                     int64_t stationary_sum = 0;
@@ -970,6 +1339,7 @@ void reconstruct_job(const strict_job & job, role operation, const strict_task &
         for (size_t i = 0; i < job.rows; ++i)
             for (size_t j = 0; j < n; ++j)
                 store(i, j, out[i * n + j]);
+#endif
     }
     reconstruct_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
@@ -1051,9 +1421,16 @@ potal_status prepare_stream(const ggml_tensor & tensor, size_t head, size_t batc
                             const std::vector<int> * qk_shifts) {
     return checked([&] {
         nearest_rounding rounding;
+#if defined(POTAL_W4A4)
+        require(operation != role::pv || algorithm == default_pv_algorithm, POTAL_ERR_UNSUPPORTED);
+#endif
         stream prepared;
         prepared.algorithm = operation == role::pv ? algorithm : pv_algorithm::legacy;
+#if defined(POTAL_W4A4)
+        prepare_activation(tensor, head, batch, begin, rows, operation, prepared, false, qk_shifts);
+#else
         prepare_activation(tensor, head, batch, begin, rows, operation, prepared, qk_shifts);
+#endif
         out = std::move(prepared);
     });
 }
@@ -1076,17 +1453,39 @@ potal_status reference(const stream & activation, const stationary & weight,
     });
 }
 
+#if defined(POTAL_W4A4)
+potal_status column_bias(const stationary & weight, std::vector<int64_t> & out) {
+#else
 potal_status column_bias(const stationary & weight, std::vector<int32_t> & out) {
+#endif
     return checked([&] {
+#if defined(POTAL_W4A4)
+        std::vector<int64_t> staged;
+        make_colsum(weight, staged);
+        for (auto & value : staged) {
+            int64_t biased = 0;
+            reconstruct(biased, value, bits - 1, 1);
+            value = biased;
+        }
+#else
         std::vector<int32_t> staged;
         make_bias(weight, staged);
+#endif
         out = std::move(staged);
     });
 }
 
+#if defined(POTAL_W4A4)
+result execute(ggml_tensor * op, const paired_runner & paired, pv_algorithm algorithm) {
+#else
 result execute(ggml_tensor * op, const planned_runner & run, const corrected_runner & corrected, pv_algorithm algorithm) {
+#endif
     result report;
+#if defined(POTAL_W4A4)
+    if (check(op, true) != GGML_POTAL_REJECT_NONE || !paired || algorithm != default_pv_algorithm) {
+#else
     if (check(op, true) != GGML_POTAL_REJECT_NONE || !run) {
+#endif
         report.status = POTAL_ERR_INVALID_ARGUMENT;
         report.stage = "attention_contract";
         return report;
@@ -1120,9 +1519,17 @@ result execute(ggml_tensor * op, const planned_runner & run, const corrected_run
                             stream activation;
                             activation.algorithm = operation == role::pv ? algorithm : pv_algorithm::legacy;
                             prepare_activation(b, head, batch, begin, std::min(stripe_rows, rows - begin),
+#if defined(POTAL_W4A4)
+                                               operation, activation, true, residual ? &shifts : nullptr);
+#else
                                                operation, activation, residual ? &shifts : nullptr);
+#endif
                             std::vector<int64_t> integers;
+#if defined(POTAL_W4A4)
+                            execute_stripe(activation, weight, operation, paired, report, integers);
+#else
                             execute_stripe(activation, weight, operation, run, corrected, report, integers);
+#endif
                             for (size_t i = 0; i < activation.rows; ++i) {
                                 for (size_t j = 0; j < n; ++j) {
                                     const float value = static_cast<float>(std::ldexp(
@@ -1160,6 +1567,7 @@ result execute(ggml_tensor * op, const planned_runner & run, const corrected_run
     return report;
 }
 
+#if !defined(POTAL_W4A4)
 result execute_hardware(ggml_tensor * op) {
     result report;
     issuer_owner owner;
@@ -1180,27 +1588,34 @@ result execute_hardware(ggml_tensor * op) {
     return report;
 }
 
+#endif
 result execute_strict(ggml_tensor * op, stripe_owner & owner, const std::array<int, 5> & role_cpus, bool pin,
                       pv_algorithm algorithm) {
     result report;
+#if defined(POTAL_W4A4)
+    if (check(op, true) != GGML_POTAL_REJECT_NONE || algorithm != default_pv_algorithm) {
+#else
     if (check(op, true) != GGML_POTAL_REJECT_NONE) {
+#endif
         report.status = POTAL_ERR_INVALID_ARGUMENT;
         report.stage = "attention_contract";
         return report;
     }
     const role operation = get_role(op);
+#if !defined(POTAL_W4A4)
     if (operation == role::pv && algorithm == pv_algorithm::legacy) {
         report.status = POTAL_ERR_UNSUPPORTED; // the corrected bias runner is not a strict pipeline route
         report.stage = "attention_strict_legacy_pv";
         return report;
     }
+#endif
     const auto & a = *op->src[0];
     const auto & b = *op->src[1];
     const size_t rows = size_t(b.ne[1]), n = size_t(a.ne[1]), heads = size_t(b.ne[2]);
     std::vector<strict_task> tasks;
     std::vector<float> staged;
     qk_policy policy = qk_policy::legacy;
-    // Plans publish with Local worker 0's stripe initialization and remain immutable.
+    // Local worker 0 publishes immutable plans before either Local worker uses them.
     std::vector<std::vector<int>> shifts;
     report.status = checked([&] {
         policy = operation == role::qk ? selected_qk_policy() : qk_policy::legacy;
@@ -1307,7 +1722,11 @@ result execute_strict(ggml_tensor * op, stripe_owner & owner, const std::array<i
                     tl::scoped_span span(tl::active(), tl::stage::attn_issue, run_id, layer, uint32_t(job->task),
                                          tl::no_id);
                     span.work = job->gemms.size();
+#if defined(POTAL_W4A4)
+                    issue_job(*job, operation, runners.paired, issue_report);
+#else
                     issue_job(*job, operation, runners.planned, issue_report);
+#endif
                 }
                 std::lock_guard<std::mutex> lock(st.m);
                 st.done.push_back(std::move(job));
@@ -1390,7 +1809,11 @@ result execute_strict(ggml_tensor * op, stripe_owner & owner, const std::array<i
                         plan = &current;
                     }
                     init_activation(b, task.head, task.batch, task.begin, task.rows, operation, st.streams[slot],
+#if defined(POTAL_W4A4)
+                                    st.parts[slot], true, plan);
+#else
                                     st.parts[slot], plan);
+#endif
                     std::lock_guard<std::mutex> lock(st.m);
                     st.stage_done[i] = 1;
                     st.cv.notify_all();
@@ -1406,7 +1829,11 @@ result execute_strict(ggml_tensor * op, stripe_owner & owner, const std::array<i
     };
     const auto fold_body = [&] {
         std::shared_ptr<const stationary> weight;
+#if defined(POTAL_W4A4)
+        preparation_workspace workspace;
+#else
         packed_stationary packed;
+#endif
         size_t current_ab = SIZE_MAX, current_ah = SIZE_MAX;
         for (size_t i = 0; i < T; ++i) {
             const strict_task & task = tasks[i];
@@ -1422,9 +1849,13 @@ result execute_strict(ggml_tensor * op, stripe_owner & owner, const std::array<i
                 auto prepared = std::make_shared<stationary>();
                 prepare_weight(a, task.ah, task.ab, operation, *prepared, st.parts[slot].shifts);
                 weight = std::move(prepared);
+#if defined(POTAL_W4A4)
+                workspace.weights = {};
+#else
                 // A new KV head/batch has different bytes. Pending jobs keep their
                 // own shared owners until completion, including fatal abandonment.
                 packed = {};
+#endif
                 current_ab = task.ab;
                 current_ah = task.ah;
             }
@@ -1433,7 +1864,11 @@ result execute_strict(ggml_tensor * op, stripe_owner & owner, const std::array<i
                 tl::scoped_span span(tl::active(), tl::stage::attn_fold, run_id, layer, uint32_t(i), tl::no_id);
                 fold_activation(operation, st.streams[slot], st.parts[slot]);
                 tl::scoped_span plan_span(tl::stage::attn_plan_staging);
+#if defined(POTAL_W4A4)
+                job = stage_job(i, st.streams[slot], weight, operation, &workspace);
+#else
                 job = stage_job(i, st.streams[slot], weight, operation, packed);
+#endif
                 span.work = job->gemms.size();
             }
             std::lock_guard<std::mutex> lock(st.m);

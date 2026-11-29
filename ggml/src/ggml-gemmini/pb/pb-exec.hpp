@@ -30,7 +30,7 @@ Status execute_linear_q8_0(const ggml_tensor & node, const char * layer);
 // Weight buffers call this when their contents or lifetime change.
 void reset_validated_weights();
 
-// Five-core mode, opt-in. Without start_runtime() every call runs single-threaded on the calling thread.
+// Multicore mode, opt-in. Without start_runtime() every call runs single-threaded on the calling thread.
 // With it, one issuer thread pinned to the Linux CPU of hart 0 runs every Gemmini command (flush and
 // tiled_matmul_auto), and the CPU stages are split over lanes: lane 0 is the thread that calls into PB
 // (the coordinator, which must not run on the issuer CPU), lanes 1..N are helper threads pinned to

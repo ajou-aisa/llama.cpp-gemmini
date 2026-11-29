@@ -102,7 +102,7 @@ potal_status paired_tiled_matmul_auto(const paired_gemm_desc & desc, paired_outp
     report.execution_backend = paired_execution_backend::paired_emulated;
 
     // 1. Request.
-    const hp1_weight * w = desc.weight;
+    const prepared_weight * w = desc.weight;
     if (desc.m == 0 || desc.n == 0 || desc.k == 0 || desc.k % paired_block_k != 0 || desc.a == nullptr ||
         desc.lda < desc.k || w == nullptr || w->b == nullptr || w->carriers == nullptr || w->scale == nullptr ||
         w->n != desc.n || w->k != desc.k || w->ldb < desc.n || w->cstride < desc.n) {
@@ -246,7 +246,7 @@ potal_status paired_tiled_matmul_auto(const paired_gemm_desc & desc, paired_outp
                 prmd::BlockScaledInt64Correction c;
                 c.values                     = corr;
                 size_t                nonzero = 0;
-                const prmd::RmdStatus merged  = residual::merge_prepared_hp1(
+                const prmd::RmdStatus merged  = residual::merge_prepared_mxint(
                     *w, row_begin, row_begin + rows, snap, c, staged.out.data(), desc.m, desc.n, 1, &nonzero);
                 if (merged != prmd::RmdStatus::success) {
                     return fail(POTAL_ERR_INVALID_ARGUMENT, "merge",

@@ -301,8 +301,7 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs, ggml_type new_t
             }
             else if (new_type != GGML_TYPE_MXINT4 &&
                      new_type != GGML_TYPE_Q8_0 && new_type != GGML_TYPE_Q8_H2 &&
-                     new_type != GGML_TYPE_MXINT8 && new_type != GGML_TYPE_Q8_HP2 && new_type != GGML_TYPE_Q8_CHANNEL &&
-                     new_type != GGML_TYPE_Q16_0 && new_type != GGML_TYPE_Q16_H1 && new_type != GGML_TYPE_Q16_HP1) {
+                     new_type != GGML_TYPE_MXINT8 && new_type != GGML_TYPE_Q8_CHANNEL) {
                 new_type = GGML_TYPE_Q6_K;
             }
         }
@@ -550,9 +549,7 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs, ggml_type new_t
 
 static size_t llama_tensor_quantize_impl(enum ggml_type new_type, const float * f32_data, void * new_data, const int64_t chunk_size, int64_t nrows, int64_t n_per_row, const float * imatrix, std::vector<std::thread> & workers, const int nthread) {
     const bool is_hp = new_type == GGML_TYPE_MXINT4 ||
-                       new_type == GGML_TYPE_MXINT8 ||
-                       new_type == GGML_TYPE_Q8_HP2 ||
-                       new_type == GGML_TYPE_Q16_HP1;
+                        new_type == GGML_TYPE_MXINT8;
     const size_t expected_size = (size_t) nrows * ggml_row_size(new_type, n_per_row);
 
     if (nthread < 2) {
@@ -627,11 +624,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         case LLAMA_FTYPE_MOSTLY_Q8_0: default_type = GGML_TYPE_Q8_0; break;
         case LLAMA_FTYPE_MOSTLY_Q8_H2: default_type = GGML_TYPE_Q8_H2; break;
         case LLAMA_FTYPE_MOSTLY_MXINT8: default_type = GGML_TYPE_MXINT8; break;
-        case LLAMA_FTYPE_MOSTLY_Q8_HP2: default_type = GGML_TYPE_Q8_HP2; break;
         case LLAMA_FTYPE_MOSTLY_Q8_CHANNEL: default_type = llama_quantize_default_type_for_ftype(ftype); break;
-        case LLAMA_FTYPE_MOSTLY_Q16_0: default_type = GGML_TYPE_Q16_0; break;
-        case LLAMA_FTYPE_MOSTLY_Q16_H1: default_type = GGML_TYPE_Q16_H1; break;
-        case LLAMA_FTYPE_MOSTLY_Q16_HP1: default_type = GGML_TYPE_Q16_HP1; break;
         case LLAMA_FTYPE_MOSTLY_F16:  default_type = GGML_TYPE_F16;  break;
         case LLAMA_FTYPE_MOSTLY_BF16: default_type = GGML_TYPE_BF16; break;
         case LLAMA_FTYPE_ALL_F32:     default_type = GGML_TYPE_F32;  break;
@@ -1056,9 +1049,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
             const int64_t n_per_row = tensor->ne[0];
             if (new_type == GGML_TYPE_MXINT4 ||
-                new_type == GGML_TYPE_MXINT8 ||
-                new_type == GGML_TYPE_Q8_HP2 ||
-                new_type == GGML_TYPE_Q16_HP1) {
+                new_type == GGML_TYPE_MXINT8) {
                 const int64_t block_size = ggml_blck_size(new_type);
                 if (n_per_row % block_size != 0) {
                     throw std::runtime_error(format("%s requires tensor %s width %" PRId64 " to be divisible by %" PRId64,
@@ -1067,17 +1058,14 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
                 const int64_t nrows_total = nelements / n_per_row;
                 for (int64_t row = 0; row < nrows_total; ++row) {
-                    float row_amax = 0.0f;
                     for (int64_t column = 0; column < n_per_row; ++column) {
                         const float value = f32_data[row*n_per_row + column];
                         if (!std::isfinite(value)) {
                             throw std::runtime_error(format("Q8_HP source tensor %s contains non-finite data", tensor->name));
                         }
-                        row_amax = std::max(row_amax, std::fabs(value));
                     }
-                    if (new_type != GGML_TYPE_Q8_HP2) {
-                        const int rho = new_type == GGML_TYPE_MXINT4 ? 2 :
-                                        new_type == GGML_TYPE_MXINT8 ? 6 : 14;
+                    {
+                        const int rho = new_type == GGML_TYPE_MXINT4 ? 2 : 6;
                         for (int64_t block = 0; block < n_per_row; block += block_size) {
                             float block_amax = 0.0f;
                             for (int64_t column = 0; column < block_size; ++column) {
@@ -1088,8 +1076,6 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
                                             ggml_type_name(new_type), tensor->name));
                             }
                         }
-                    } else if (row_amax > 0.0f && std::ldexp(1.0f, std::ilogb(row_amax) - 14) == 0.0f) {
-                        throw std::runtime_error(format("Q8_HP2 source tensor %s has an underflowing row scale", tensor->name));
                     }
                 }
             }

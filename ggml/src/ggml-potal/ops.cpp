@@ -39,7 +39,7 @@ namespace {
 using clock_type = std::chrono::steady_clock;
 namespace glog   = ggml::npu::log;
 namespace gcycle = ggml::npu::cycle;
-namespace hp1    = quants::weight::hp1;
+namespace mxint    = quants::weight::mxint;
 
 double seconds_since(clock_type::time_point t0) {
     if (t0 == clock_type::time_point{}) return 0;
@@ -55,8 +55,12 @@ bool in_host_memory(const ggml_tensor * t) {
     return base->buffer == nullptr || ggml_backend_buffer_is_host(base->buffer);
 }
 
-bool is_hp1_mul_mat(const ggml_tensor * op) {
-    return op->op == GGML_OP_MUL_MAT && op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_Q8_HP1;
+bool is_mxint_mul_mat(const ggml_tensor * op) {
+#if defined(POTAL_W4A4)
+    return op->op == GGML_OP_MUL_MAT && op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_MXINT4;
+#else
+    return op->op == GGML_OP_MUL_MAT && op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_MXINT8;
+#endif
 }
 
 // One stage interval in the cycle log (target cycles under LOG_CYCLE; 0 otherwise).
@@ -146,9 +150,19 @@ ggml_status mul_mat_attention(backend_state & state, ggml_tensor * node) {
     // GGML_POTAL_HART_ROLES + GGML_POTAL_STRICT_ISSUER: QK/PV on the strict five-hart pipeline
     // (H3-8I-25V); otherwise the existing single-task route on the issuer.
     bool roles_invalid = false, strict_invalid = false;
+#if defined(POTAL_W4A4)
+    const bool roles = hart_roles_requested(roles_invalid);
+    const bool strict_request = strict_issuer_requested(strict_invalid);
+    const bool strict = roles && strict_request;
+#else
     const bool strict = hart_roles_requested(roles_invalid) && strict_issuer_requested(strict_invalid);
+#endif
     attention::result result;
+#if defined(POTAL_W4A4)
+    if (roles_invalid || strict_invalid || (strict_request && !roles)) {
+#else
     if (roles_invalid || strict_invalid) {
+#endif
         result.status = POTAL_ERR_INVALID_ARGUMENT;
         result.stage = "attention_options";
     } else {
@@ -202,7 +216,7 @@ ggml_status mul_mat_attention(backend_state & state, ggml_tensor * node) {
     return GGML_STATUS_SUCCESS;
 }
 
-// ---- F32 x Q8_HP1 routed, tiled GEMM ---------------------------------------
+// ---- F32 x MXINT routed, tiled GEMM ---------------------------------------
 
 } // namespace
 
@@ -298,9 +312,9 @@ potal_paired_stream_mode options::paired_stream_requested(bool * invalid) {
 
 namespace {
 
-ggml_status hp1_fail(ggml_backend_potal_stats & st, ggml_tensor * node, const std::string & layer, const char * stage,
+ggml_status mxint_fail(ggml_backend_potal_stats & st, ggml_tensor * node, const std::string & layer, const char * stage,
                      const char * detail) {
-    st.hp1_failed++;
+    st.mxint_failed++;
     poison_dst(node);
     log::failure(layer.c_str(), "[POTAL] node=%s layer=%s dispatch=FAILED stage=%s %s; dst set to NaN", node->name,
                  layer.c_str(), stage, detail);
@@ -310,11 +324,11 @@ ggml_status hp1_fail(ggml_backend_potal_stats & st, ggml_tensor * node, const st
 // STRIPE_PIPELINE (matmul/stripe.hpp): ExSIA hands every folding-committed
 // stripe to the hart-0 issuer at once; Main and Residual GEMMs on PoTal,
 // reconstruction and merge on the CPU, dst written once on success.
-ggml_status mul_mat_hp1_pipeline(backend_state & state, ggml_tensor * node, const std::string & layer,
+ggml_status mul_mat_mxint_pipeline(backend_state & state, ggml_tensor * node, const std::string & layer,
                                  npu_matmul_args & args, weight_lookup & wl, const potal_tile_plan & plan,
                                  size_t job_capacity) {
     ggml_backend_potal_stats & st     = state.stats;
-    const hp1_weight &         weight = *wl.weight;
+    const prepared_weight &         weight = *wl.weight;
     ::potal::timeline::scoped_span pipe_options(::potal::timeline::active(), ::potal::timeline::stage::pipe_options,
                                                 0, 0, ::potal::timeline::no_id, ::potal::timeline::no_id);
 
@@ -331,27 +345,27 @@ ggml_status mul_mat_hp1_pipeline(backend_state & state, ggml_tensor * node, cons
     const bool early          = options::paired_early_prefetch_requested(&early_invalid);
     const auto stream         = options::paired_stream_requested(&stream_invalid);
     if (paired_invalid) {
-        return hp1_fail(st, node, layer, "options", "GGML_POTAL_PAIRED_AUTO must be ON, OFF, 1 or 0");
+        return mxint_fail(st, node, layer, "options", "GGML_POTAL_PAIRED_AUTO must be ON, OFF, 1 or 0");
     }
     if (fences_invalid) {
-        return hp1_fail(st, node, layer, "options", "GGML_POTAL_PAIRED_FENCES must be RTL or CONSERVATIVE");
+        return mxint_fail(st, node, layer, "options", "GGML_POTAL_PAIRED_FENCES must be RTL or CONSERVATIVE");
     }
     if (ktile_invalid || (ktile && (!paired_request || !options::compensation || POTAL_HW_DIM != 32))) {
-        return hp1_fail(st, node, layer, "options",
+        return mxint_fail(st, node, layer, "options",
                         "GGML_POTAL_PAIRED_KTILE must be ON/OFF/1/0; ON requires DIM32 Paired compensation");
     }
     if (prefetch_invalid || (prefetch && !ktile)) {
-        return hp1_fail(st, node, layer, "options",
+        return mxint_fail(st, node, layer, "options",
                         "GGML_POTAL_PAIRED_PREFETCH must be ON/OFF/1/0; ON requires K-tile Scale reuse");
     }
     if (early_invalid || (early && !prefetch)) {
-        return hp1_fail(st, node, layer, "options",
+        return mxint_fail(st, node, layer, "options",
                         "GGML_POTAL_PAIRED_EARLY_PREFETCH must be ON/OFF/1/0; ON requires checked next-K prefetch");
     }
     if (stream_invalid || (stream != potal_paired_stream_mode::off &&
         (!paired_request || !options::compensation || POTAL_HW_DIM != 32 || !ktile ||
          prefetch || early || conservative))) {
-        return hp1_fail(st, node, layer, "options",
+        return mxint_fail(st, node, layer, "options",
                         "GGML_POTAL_PAIRED_STREAM must be OFF/BOUNDED/CONTINUOUS/CONTINUOUS_EARLY; stream requires DIM32 Paired K-tile "
                         "with RTL fences and without legacy prefetch");
     }
@@ -361,7 +375,7 @@ ggml_status mul_mat_hp1_pipeline(backend_state & state, ggml_tensor * node, cons
     bool roles_invalid = false;
     cfg.hart_roles = hart_roles_requested(roles_invalid);
     if (roles_invalid) {
-        return hp1_fail(st, node, layer, "options", "GGML_POTAL_HART_ROLES must be ON, OFF, 1 or 0");
+        return mxint_fail(st, node, layer, "options", "GGML_POTAL_HART_ROLES must be ON, OFF, 1 or 0");
     }
     cfg.job_capacity = job_capacity;
     cfg.residual     = options::compensation;
@@ -508,20 +522,20 @@ ggml_status mul_mat_hp1_pipeline(backend_state & state, ggml_tensor * node, cons
         const std::string detail = std::string("route=ExSIA+block matmul_mode=STRIPE_PIPELINE status=POTAL_") +
                                    potal_status_name(r.status) + (r.fatal ? " fatal=1" : " fatal=0") +
                                    " detail=" + (r.detail.empty() ? std::string("-") : r.detail);
-        return hp1_fail(st, node, layer, r.stage != nullptr ? r.stage : "stripe_pipeline", detail.c_str());
+        return mxint_fail(st, node, layer, r.stage != nullptr ? r.stage : "stripe_pipeline", detail.c_str());
     }
     st.route_completed[static_cast<int>(act_route::exsia)]++;
-    st.hp1_completed++;
+    st.mxint_completed++;
     record_unmeasured_npu();
 #if LOG_DEBUG
     log::debug(layer.c_str(), "[POTAL] node=%s route=ExSIA+block dispatch=HARDWARE matmul_mode=STRIPE_PIPELINE "
                               "fence=POTAL_OK completed=%llu",
-                node->name, (unsigned long long) st.hp1_completed);
+                node->name, (unsigned long long) st.mxint_completed);
 #endif
     return GGML_STATUS_SUCCESS;
 }
 
-ggml_status mul_mat_hp1(backend_state & state, ggml_tensor * node, int node_index, const hp1_shape & s) {
+ggml_status mul_mat_mxint(backend_state & state, ggml_tensor * node, int node_index, const matmul_shape & s) {
     ggml_backend_potal_stats & st = state.stats;
     const ggml_tensor *        w  = node->src[0];
     const ggml_tensor *        x  = node->src[1];
@@ -529,17 +543,17 @@ ggml_status mul_mat_hp1(backend_state & state, ggml_tensor * node, int node_inde
                                            ::potal::timeline::no_id, ::potal::timeline::no_id);
     ::potal::timeline::scoped_span mm_options(::potal::timeline::active(), ::potal::timeline::stage::mm_options, 0,
                                               0, ::potal::timeline::no_id, ::potal::timeline::no_id);
-    st.hp1_nodes++;
+    st.mxint_nodes++;
     (s.m == 1 ? st.decode_shaped_nodes : st.prefill_shaped_nodes)++;
     const std::string layer = ggml::npu::types::resolve_matmul_layer(state.model_arch, w->name, x->name,
                                                                          node->name);
-    ggml::npu::trace::CpuStage node_stage(layer.c_str(), "potal.mul_mat_hp1",
+    ggml::npu::trace::CpuStage node_stage(layer.c_str(), "potal.mul_mat_mxint",
                                               ggml::npu::trace::CpuStage::Scope::envelope);
 
     // 0. Matmul options as the Gemmini backend resolves them (build default, GEMMINI_* environment).
     const auto resolved = ggml::npu::resolve_matmul_options();
     if (!resolved.ok()) {
-        return hp1_fail(st, node, layer, "options",
+        return mxint_fail(st, node, layer, "options",
                         "invalid matmul options (GEMMINI_MATMUL_MODE / GEMMINI_RMD_BACKEND / "
                         "GEMMINI_STRIPE_JOB_CAPACITY)");
     }
@@ -549,18 +563,18 @@ ggml_status mul_mat_hp1(backend_state & state, ggml_tensor * node, int node_inde
     const bool roles = hart_roles_requested(roles_invalid);
     if (roles_invalid || (roles && (mode != options::MatmulInvocationMode::stripe_pipeline ||
                                     rmd_backend != ggml::npu::RmdBackend::npu_compact))) {
-        return hp1_fail(st, node, layer, "options",
+        return mxint_fail(st, node, layer, "options",
                         "GGML_POTAL_HART_ROLES must be ON/OFF/1/0; ON requires STRIPE_PIPELINE+WS");
     }
     bool stream_invalid = false;
     const auto stream = options::paired_stream_requested(&stream_invalid);
     if (stream_invalid || (stream != potal_paired_stream_mode::off &&
                            mode != options::MatmulInvocationMode::stripe_pipeline)) {
-        return hp1_fail(st, node, layer, "options",
+        return mxint_fail(st, node, layer, "options",
                         "explicit Paired stream requires STRIPE_PIPELINE and a valid stream mode");
     }
     if (const char * why = options::unsupported_combination(mode, rmd_backend, resolved.options.job_capacity)) {
-        return hp1_fail(st, node, layer, "options", why);
+        return mxint_fail(st, node, layer, "options", why);
     }
 #if LOG_DEBUG
     log::debug(layer.c_str(),
@@ -583,10 +597,10 @@ ggml_status mul_mat_hp1(backend_state & state, ggml_tensor * node, int node_inde
     // STRIPE_PIPELINE this is the frozen Main plan of every stripe.
     potal_tile_plan plan;
     const potal_status plan_status = potal_tile_select((size_t) s.m, (size_t) s.n, (size_t) s.k,
-                                                       quants::weight::hp1::block_k / POTAL_HW_DIM, &plan);
+                                                       quants::weight::mxint::block_k / POTAL_HW_DIM, &plan);
     if (plan_status != POTAL_OK) {
         const std::string why = std::string("potal_tile_select status=POTAL_") + potal_status_name(plan_status);
-        return hp1_fail(st, node, layer, "tile_select", why.c_str());
+        return mxint_fail(st, node, layer, "tile_select", why.c_str());
     }
 
     npu_matmul_args args;
@@ -597,12 +611,12 @@ ggml_status mul_mat_hp1(backend_state & state, ggml_tensor * node, int node_inde
     ::potal::timeline::scoped_span mm_init(::potal::timeline::active(), ::potal::timeline::stage::mm_init_args, 0, 0,
                                            ::potal::timeline::no_id, ::potal::timeline::no_id);
     if (!init_args(w, node, s, state.model_arch.c_str(), layer.c_str(), residual_route, plan, args)) {
-        return hp1_fail(st, node, layer, "alloc", "out of memory for the activation codes");
+        return mxint_fail(st, node, layer, "alloc", "out of memory for the activation codes");
     }
     mm_init.close();
 
     // 1. Weight: the prepared B / carriers / channel scales of w (weight_cache.hpp).
-    //    A hit reuses them; otherwise the HP1 blocks are validated and unpacked.
+    //    A hit reuses them; otherwise the MXINT blocks are validated and unpacked.
     const bool         measure = log::timing_enabled();
     uint64_t           c0     = measure ? gcycle::read() : 0;
     auto               t      = measure ? clock_type::now() : clock_type::time_point{};
@@ -618,7 +632,7 @@ ggml_status mul_mat_hp1(backend_state & state, ggml_tensor * node, int node_inde
         st.weight_cache_hits++;
         st.weight_lookup_s += wl_s;
     } else {
-        if (measure) cycle_stage(layer, "potal.weight_pack_hp1", c0, c1);
+        if (measure) cycle_stage(layer, "potal.weight_pack_mxint", c0, c1);
         st.weight_alloc_s += wl.alloc_s;
         st.weight_pack_s += wl.prepare_s;
         st.weight_validations += wl.alloc_failed ? 0 : 1;
@@ -627,19 +641,19 @@ ggml_status mul_mat_hp1(backend_state & state, ggml_tensor * node, int node_inde
         st.weight_cache_uncached += wl.outcome == weight_cache_outcome::uncached ? 1 : 0;
     }
     if (wl.alloc_failed) {
-        return hp1_fail(st, node, layer, "alloc", "out of memory for the weight operands");
+        return mxint_fail(st, node, layer, "alloc", "out of memory for the weight operands");
     }
-    if (wl.status != hp1::status::ok) {
-        const std::string why = std::string(hp1::status_name(wl.status)) + " reader=" +
+    if (wl.status != mxint::status::ok) {
+        const std::string why = std::string(mxint::status_name(wl.status)) + " reader=" +
                                 ggml::npu::quants::wreader::weight_reader_status_name(wl.reader);
-        return hp1_fail(st, node, layer, "weight_hp1", why.c_str());
+        return mxint_fail(st, node, layer, "weight_mxint", why.c_str());
     }
-    const hp1_weight & weight = *wl.weight;
+    const prepared_weight & weight = *wl.weight;
     if (!reused) {
         st.weight_packs++;
         st.weight_pack_bytes += weight.bytes();
     }
-    const hp1::stats & ws = weight.stats;
+    const mxint::stats & ws = weight.stats;
     st.zero_carriers += ws.zero_blocks;
     st.shift_carriers += ws.shift_blocks;
 #if LOG_DEBUG
@@ -654,13 +668,13 @@ ggml_status mul_mat_hp1(backend_state & state, ggml_tensor * node, int node_inde
 #endif
 
     if (mode == options::MatmulInvocationMode::stripe_pipeline) {
-        return mul_mat_hp1_pipeline(state, node, layer, args, wl, plan, resolved.options.job_capacity);
+        return mul_mat_mxint_pipeline(state, node, layer, args, wl, plan, resolved.options.job_capacity);
     }
 
     // Per-call operands: activation codes and the accumulator; B/carriers/scale point at `weight`.
-    hp1_operands ops;
+    matmul_operands ops;
     if (!ops.allocate(s, weight)) {
-        return hp1_fail(st, node, layer, "alloc", "out of memory for the DMA staging buffers");
+        return mxint_fail(st, node, layer, "alloc", "out of memory for the DMA staging buffers");
     }
 
     // 2. Activation: ggml::npu::quants::quantize_activation (configured algorithm).
@@ -671,16 +685,20 @@ ggml_status mul_mat_hp1(backend_state & state, ggml_tensor * node, int node_inde
     c1 = gcycle::read();
     cycle_stage(layer, "potal.act_quant", c0, c1);
     if (!aq) {
-        return hp1_fail(st, node, layer, "act_quant", "quantize_activation failed");
+        return mxint_fail(st, node, layer, "act_quant", "quantize_activation failed");
     }
     route_plan route;
     if (!select_route(args, route)) {
-        return hp1_fail(st, node, layer, "route", "no activation metadata after quantization");
+        return mxint_fail(st, node, layer, "route", "no activation metadata after quantization");
     }
 #if LOG_DEBUG
     const uint64_t nonzero = ws.blocks - ws.zero_blocks;
     log::debug(layer.c_str(),
-                "[POTAL] route=%s activation_meta=%s dispatcher=potal_tiled_matmul_auto weight_type=Q8_HP1 "
+#if defined(POTAL_W4A4)
+                "[POTAL] route=%s activation_meta=%s dispatcher=potal_tiled_matmul_auto weight_type=MXINT4 "
+#else
+                "[POTAL] route=%s activation_meta=%s dispatcher=potal_tiled_matmul_auto weight_type=MXINT8 "
+#endif
                 "blocks=%llu zero_carrier_count=%llu shift_carrier_count=%llu zero_rows=%llu exponent_min=%d "
                 "exponent_max=%d exponent_mean=%.3f channel_scale_min=%.9g channel_scale_max=%.9g",
                 route.name, act_route_name(route.activation), (unsigned long long) ws.blocks,
@@ -741,7 +759,7 @@ ggml_status mul_mat_hp1(backend_state & state, ggml_tensor * node, int node_inde
                                    (r.last.stage ? r.last.stage : (r.stage ? r.stage : "-")) +
                                    (r.fatal ? " fatal=1" : " fatal=0") +
                                    (r.last.detail ? std::string(" issuer=") + r.last.detail : std::string());
-        return hp1_fail(st, node, layer, r.stage ? r.stage : "potal_gemm", detail.c_str());
+        return mxint_fail(st, node, layer, r.stage ? r.stage : "potal_gemm", detail.c_str());
     }
     st.route_completed[static_cast<int>(route.activation)]++;
 
@@ -764,14 +782,14 @@ ggml_status mul_mat_hp1(backend_state & state, ggml_tensor * node, int node_inde
 #endif
     if (!comp.ok) {
         st.compensation_failed++;
-        return hp1_fail(st, node, layer, "compensation", comp.detail ? comp.detail : "residual correction failed");
+        return mxint_fail(st, node, layer, "compensation", comp.detail ? comp.detail : "residual correction failed");
     }
 
-    st.hp1_completed++;
+    st.mxint_completed++;
     record_unmeasured_npu();
 #if LOG_DEBUG
     log::debug(layer.c_str(), "[POTAL] node=%s route=%s dispatch=HARDWARE fence=POTAL_OK completed=%llu",
-                node->name, route.name, (unsigned long long) st.hp1_completed);
+                node->name, route.name, (unsigned long long) st.mxint_completed);
 #endif
     return GGML_STATUS_SUCCESS;
 }
@@ -797,7 +815,7 @@ ggml_potal_reject check_op(const ggml_tensor * op) {
     if (attention::get_role(op) != attention::role::none) {
         return attention::check(op, false);
     }
-    return is_hp1_mul_mat(op) ? check_mul_mat_hp1(op, false, nullptr) : check_mul_mat(op, false, nullptr);
+    return is_mxint_mul_mat(op) ? check_mul_mat_mxint(op, false, nullptr) : check_mul_mat(op, false, nullptr);
 }
 
 ggml_potal_reject check_compute(const ggml_tensor * node) {
@@ -810,17 +828,23 @@ ggml_potal_reject check_compute(const ggml_tensor * node) {
     if (attention::get_role(node) != attention::role::none) {
         return attention::check(node, true);
     }
-    return is_hp1_mul_mat(node) ? check_mul_mat_hp1(node, true, nullptr) : check_mul_mat(node, true, nullptr);
+    return is_mxint_mul_mat(node) ? check_mul_mat_mxint(node, true, nullptr) : check_mul_mat(node, true, nullptr);
 }
 
 ggml_status compute_mul_mat(backend_state & state, ggml_tensor * node, int node_index) {
+#if defined(POTAL_W4A4)
+    if (check_compute(node) != GGML_POTAL_REJECT_NONE) {
+        poison_dst(node);
+        return GGML_STATUS_FAILED;
+    }
+#endif
     if (attention::get_role(node) != attention::role::none) {
         return mul_mat_attention(state, node);
     }
-    if (is_hp1_mul_mat(node)) {
-        hp1_shape s = {};
-        check_mul_mat_hp1(node, true, &s); // passed check_compute
-        return mul_mat_hp1(state, node, node_index, s);
+    if (is_mxint_mul_mat(node)) {
+        matmul_shape s = {};
+        check_mul_mat_mxint(node, true, &s); // passed check_compute
+        return mul_mat_mxint(state, node, node_index, s);
     }
     mul_mat_shape s = {};
     check_mul_mat(node, true, &s);

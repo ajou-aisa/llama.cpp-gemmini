@@ -112,9 +112,9 @@ def run_campaign(args: argparse.Namespace) -> Path:
     output = (args.output or REPO.parent / ("evaluation-campaign-" + stamp) / args.kind).resolve()
     output.mkdir(parents=True, exist_ok=False)
     bits = 4 if args.precision == "a4w4" else 8
-    model = (args.model_path or REPO / "models" / args.model / f"{args.model}.Q{bits}_HP1.gguf").resolve(strict=True)
+    model = (args.model_path or REPO / "models" / args.model / f"{args.model}.Q{bits}_MXINT.gguf").resolve(strict=True)
     tokenizer, architecture, blocks, file_type = model_metadata(model)
-    require(file_type == (44 if bits == 4 else 40), "model is not matching HP1 precision")
+    require(file_type == (44 if bits == 4 else 40), "model is not matching MXINT precision")
     require((architecture, blocks) == (("gpt2", 12) if args.model == "gpt2" else ("llama", 16)),
             "model is not the requested GPT-2 124M or Llama-3.2-1B architecture")
     dataset = dataset_input(args.dataset_manifest, REPO / "wikitext-2-raw/wiki.test.raw", output / "dataset_manifest.json")

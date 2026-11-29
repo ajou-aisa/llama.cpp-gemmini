@@ -213,7 +213,7 @@ std::string compare_stripe(const paired_fixture & f, const paired_inputs & in, c
         if (corr.values != ref.correction[0]) {
             return "radix_int64";
         }
-        // Merge as stripe.cpp does: Main F32, then the checked HP1 merge.
+        // Merge as stripe.cpp does: Main F32, then the checked MXINT merge.
         std::vector<float> out(f.M * f.N, 0.0f);
         const double       act = (double) std::ldexp(1.0f, in.theta[0]);
         for (size_t m = 0; m < rows; ++m) {
@@ -221,7 +221,7 @@ std::string compare_stripe(const paired_fixture & f, const paired_inputs & in, c
         }
         ggml::npu::quants::act::exsia::StripeMetadataSnapshot snap;
         snap.theta = in.theta[0];
-        if (residual::merge_prepared_hp1(f.weight, 0, rows, snap, corr, out.data(), f.M, f.N, 1, nullptr) != grmd::RmdStatus::success) {
+        if (residual::merge_prepared_mxint(f.weight, 0, rows, snap, corr, out.data(), f.M, f.N, 1, nullptr) != grmd::RmdStatus::success) {
             return "merge";
         }
         for (size_t m = 0; m < rows; ++m) {
@@ -3610,7 +3610,7 @@ void test_close_keeps_owner_with_live_entries() {
 
 // ---- S: stripe pipeline integration -------------------------------------------------
 
-// One F32 x Q8_HP1 MUL_MAT for the pipeline: ggml-quantized weight, activations with
+// One F32 x MXINT8 MUL_MAT for the pipeline: ggml-quantized weight, activations with
 // outliers on every `outlier_step`-th row (ExSIA seals residual packets with RMD ON).
 struct pipe_node {
     size_t           M, N, K;
@@ -3618,16 +3618,16 @@ struct pipe_node {
     ggml_tensor *    w = nullptr;
     ggml_tensor *    x = nullptr;
     ggml_tensor *    y = nullptr;
-    hp1_shape        s;
+    matmul_shape        s;
     potal_tile_plan  plan;
-    hp1_weight       weight;
+    prepared_weight       weight;
     bool             ok = false;
 
     pipe_node(size_t M_, size_t N_, size_t K_, uint32_t seed, float outlier, size_t outlier_step, size_t outliers_per_row) :
         M(M_), N(N_), K(K_) {
         ggml_init_params ip = { (M * K + N * K) * 8 + 4 * 1024 * 1024, nullptr, false };
         ctx.reset(ggml_init(ip));
-        w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_HP1, (int64_t) K, (int64_t) N);
+        w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_MXINT8, (int64_t) K, (int64_t) N);
         x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, (int64_t) K, (int64_t) M);
         y = ggml_mul_mat(ctx.get(), w, x);
         std::mt19937                    rng(seed);
@@ -3639,7 +3639,7 @@ struct pipe_node {
                 wf[n * K + k] = nd(rng) * mag[(k / 32 + n) % 4];
             }
         }
-        ggml_quantize_chunk(GGML_TYPE_Q8_HP1, wf.data(), w->data, 0, (int64_t) N, (int64_t) K, nullptr);
+        ggml_quantize_chunk(GGML_TYPE_MXINT8, wf.data(), w->data, 0, (int64_t) N, (int64_t) K, nullptr);
         float * v = static_cast<float *>(x->data);
         for (size_t m = 0; m < M; ++m) {
             for (size_t k = 0; k < K; ++k) {
@@ -3655,7 +3655,7 @@ struct pipe_node {
         npu_matmul_args args;
         ok = potal_tile_select(M, N, K, 32 / PD, &plan) == POTAL_OK && args_for(args) &&
              weight.allocate((int64_t) N, (int64_t) K) &&
-             prepare_weight(args, weight) == quants::weight::hp1::status::ok;
+             prepare_weight(args, weight) == quants::weight::mxint::status::ok;
     }
 
     bool args_for(npu_matmul_args & args) const {
@@ -4341,7 +4341,7 @@ void test_auto_jk_execution() {
                 if (has_res) {
                     ggml::npu::quants::act::exsia::StripeMetadataSnapshot snap;
                     snap.theta = in.theta[0];
-                    numbers = residual::merge_prepared_hp1(f.weight, 0, f.M, snap, correction,
+                    numbers = residual::merge_prepared_mxint(f.weight, 0, f.M, snap, correction,
                         out.data(), f.M, f.N, 1, nullptr) == grmd::RmdStatus::success;
                 }
                 numbers = numbers && std::memcmp(out.data(), golden.legacy.data(), out.size() * sizeof(float)) == 0;

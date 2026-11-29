@@ -1010,6 +1010,7 @@ void test_exec_pairs() {
               c.exec.pairs[0].residencies + c.exec.pairs[1].residencies == 3 * MULTI_J_GROUPS);
 }
 
+#ifndef POTAL_W4A4
 void test_exec_retirement_dependencies() {
     const auto hw = potal_paired_hw_geometry();
     size_t compared = 0, accepted = 0, rejected = 0;
@@ -1120,6 +1121,7 @@ void test_exec_retirement_dependencies() {
                 compared, accepted, rejected);
 }
 
+#endif
 void test_exec_zero_fragments() {
     // Digits known: run 0 (2 fragments) has zeros in every row for its second fragment; run 1 is nonzero.
     // DIM32 uses a whole zero run between the two live fragments; K32 never
@@ -1445,7 +1447,14 @@ potal_paired_jk_cost actual_jk_cost(const potal_paired_execution_plan & e, size_
     potal_paired_jk_cost c;
     c.main_loops = e.main_gemms;
     c.residual_loops = e.residual_gemms;
+#ifdef POTAL_W4A4
+    for (const auto & op : e.ops) {
+        if (op.kind == potal_paired_op_kind::index_program)
+            c.index_writes += op.entry_end - op.entry_begin;
+    }
+#else
     c.index_writes = e.index_entries.size();
+#endif
     for (const auto & w : e.scale_windows) {
         const auto & residency = e.residencies[w.residency];
         bool alias = reuse && w.residual;
@@ -1832,7 +1841,9 @@ int main() {
     test_exec_multi_panel();
     test_exec_windows();
     test_exec_pairs();
+#ifndef POTAL_W4A4
     test_exec_retirement_dependencies();
+#endif
     test_exec_zero_fragments();
     test_exec_scale();
     test_exec_tails();

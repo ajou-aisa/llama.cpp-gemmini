@@ -616,15 +616,15 @@ struct node {
     ggml_tensor *    w = nullptr;
     ggml_tensor *    x = nullptr;
     ggml_tensor *    y = nullptr;
-    hp1_shape        s;
+    matmul_shape        s;
     potal_tile_plan  plan;
-    hp1_weight       weight;
+    prepared_weight       weight;
     bool             ok = false;
 
     node(size_t M_, size_t N_, size_t K_, uint32_t seed, float outlier, bool frozen) : M(M_), N(N_), K(K_) {
         ggml_init_params ip = {(M * K + N * K) * 8 + 4 * 1024 * 1024, nullptr, false};
         ctx.reset(ggml_init(ip));
-        w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_HP1, (int64_t) K, (int64_t) N);
+        w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_MXINT8, (int64_t) K, (int64_t) N);
         x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, (int64_t) K, (int64_t) M);
         y = ggml_mul_mat(ctx.get(), w, x);
         std::mt19937                    rng(seed);
@@ -633,7 +633,7 @@ struct node {
         const float                     mag[] = {0.02f, 0.08f, 0.3f, 0.01f};
         for (size_t n = 0; n < N; ++n)
             for (size_t k = 0; k < K; ++k) wf[n * K + k] = nd(rng) * mag[(k / 32 + n) % 4];
-        ggml_quantize_chunk(GGML_TYPE_Q8_HP1, wf.data(), w->data, 0, (int64_t) N, (int64_t) K, nullptr);
+        ggml_quantize_chunk(GGML_TYPE_MXINT8, wf.data(), w->data, 0, (int64_t) N, (int64_t) K, nullptr);
         std::mt19937 rng2(seed + 1);
         float *      v = static_cast<float *>(x->data);
         for (size_t m = 0; m < M; ++m) {
@@ -645,7 +645,7 @@ struct node {
         const bool planned = frozen ? potal_frozen_plan(M, N, K, 1, 1, 64 / D, 32 / D, &plan) == POTAL_OK
                                     : potal_tile_select(M, N, K, 32 / D, &plan) == POTAL_OK;
         ok = planned && args_for(args) && weight.allocate((int64_t) N, (int64_t) K) &&
-             prepare_weight(args, weight) == quants::weight::hp1::status::ok;
+             prepare_weight(args, weight) == quants::weight::mxint::status::ok;
     }
 
     bool args_for(npu_matmul_args & args) const {
@@ -657,7 +657,7 @@ struct node {
 
 bool golden_of(const node & nd, std::vector<float> & want) {
     npu_matmul_args args;
-    hp1_operands        o;
+    matmul_operands        o;
     return nd.args_for(args) && o.allocate(nd.s, nd.weight) && quantize_activations(nd.x, args, o) &&
            potal_test::pipeline_golden(args, o, want);
 }

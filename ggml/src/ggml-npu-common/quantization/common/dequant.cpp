@@ -36,12 +36,9 @@ bool finite_float_metadata(float value) {
 bool is_reader_family_format(const npu_matmul_args & args) {
     switch (args.weight_format) {
     case Format::q4_h0:
-    case Format::q4_hp1:
+    case Format::mxint4:
     case Format::q8_h0:
-    case Format::q8_hp1:
-    case Format::q16_h0:
-    case Format::q16_h1:
-    case Format::q16_hp1:
+    case Format::mxint8:
         return true;
     case Format::q8_0_unpacked_to_h1:
         return wroute::is_affine_weight_args(args);
@@ -53,17 +50,14 @@ bool is_reader_family_format(const npu_matmul_args & args) {
 size_t reader_family_blocks_per_row(const npu_matmul_args & args) {
     switch (args.weight_format) {
     case Format::q4_h0:
-    case Format::q4_hp1:
-    case Format::q16_h0:
-    case Format::q16_h1:
-    case Format::q16_hp1:
+    case Format::mxint4:
         return args.native_blocks_per_row;
     case Format::q8_h0:
         return args.blocks_K;
     case Format::q8_0_unpacked_to_h1:
         return args.blocks_per_row;
-    case Format::q8_hp1:
-        return args.q8_hp1_blocks_per_row;
+    case Format::mxint8:
+        return args.mxint8_blocks_per_row;
     default:
         return 0;
     }
@@ -215,7 +209,7 @@ wroute::WeightRouteKind classify_route(const npu_matmul_args & args,
     auto accept_family = [&](Route route, uint8_t bits, bool native_blocks) {
         const bool integer_domain =
             route == Route::H1 ||
-            (route == Route::HP1 && mode != wroute::WeightScaleInfoMode::CommonOutput);
+            (route == Route::MXINT && mode != wroute::WeightScaleInfoMode::CommonOutput);
         plan.status               = Status::Success;
         plan.weight_bits          = bits;
         plan.native_weight_blocks = native_blocks;
@@ -246,23 +240,14 @@ wroute::WeightRouteKind classify_route(const npu_matmul_args & args,
     case Format::q4_h0:
         return args.has_native_matched_width_contract() ? accept_family(Route::H0, 4, true)
                                                         : invalid("invalid q4_h0 contract");
-    case Format::q4_hp1:
-        return args.has_native_matched_width_contract() ? accept_family(Route::HP1, 4, true)
-                                                        : invalid("invalid q4_hp1 contract");
+    case Format::mxint4:
+        return args.has_native_matched_width_contract() ? accept_family(Route::MXINT, 4, true)
+                                                        : invalid("invalid mxint4 contract");
     case Format::q8_h0:
         return accept_family(Route::H0, 8, args.B_blocks != nullptr);
-    case Format::q8_hp1:
-        return wroute::has_q8_hp1_native_contract(args) ? accept_family(Route::HP1, 8, true)
-                                                        : invalid("invalid q8_hp1 contract");
-    case Format::q16_h0:
-        return args.has_native_matched_width_contract() ? accept_family(Route::H0, 16, true)
-                                                        : invalid("invalid q16_h0 contract");
-    case Format::q16_h1:
-        return args.has_native_matched_width_contract() ? accept_family(Route::H1, 16, true)
-                                                        : invalid("invalid q16_h1 contract");
-    case Format::q16_hp1:
-        return args.has_native_matched_width_contract() ? accept_family(Route::HP1, 16, true)
-                                                        : invalid("invalid q16_hp1 contract");
+    case Format::mxint8:
+        return wroute::has_mxint8_native_contract(args) ? accept_family(Route::MXINT, 8, true)
+                                                        : invalid("invalid mxint8 contract");
     case Format::q8_h2:
         if (mode != wroute::WeightScaleInfoMode::CommonOutput) {
             plan.reject_reason = "H2 residual weights are unsupported";
@@ -345,8 +330,8 @@ WeightRoutePlan resolve_weight_route_plan(const npu_matmul_args & args,
                                           WeightScaleInfoMode         mode) {
     WeightRoutePlan plan{};
     plan.route = classify_route(args, mode, plan);
-    plan.hp1_carriers =
-        mode == WeightScaleInfoMode::ResidualHp1Scu && plan.route == WeightRouteKind::HP1;
+    plan.mxint_carriers =
+        mode == WeightScaleInfoMode::ResidualMxintScu && plan.route == WeightRouteKind::MXINT;
     if (plan.route == WeightRouteKind::Unsupported)
         return plan;
 
@@ -355,7 +340,7 @@ WeightRoutePlan resolve_weight_route_plan(const npu_matmul_args & args,
                       : WeightLayout::JxK_ColMajor;
     plan.weight_stride =
         plan.native_weight_blocks || plan.route == WeightRouteKind::H0 ||
-                plan.route == WeightRouteKind::H1 || plan.route == WeightRouteKind::HP1
+                plan.route == WeightRouteKind::H1 || plan.route == WeightRouteKind::MXINT
             ? args.K
             : (args.sB ? args.sB : (plan.layout == WeightLayout::JxK_ColMajor ? args.K : args.J));
     plan.scales = build_weight_scale_info_impl(args, mode);
@@ -368,7 +353,7 @@ WeightRoutePlan resolve_weight_route_plan(const npu_matmul_args & args,
     const bool block_scales =
         !plan.scales.scalar_mode && !plan.scales.row_header_mode && !plan.scales.channel_mode;
     if ((plan.route == WeightRouteKind::H0 || plan.route == WeightRouteKind::H1 ||
-         plan.route == WeightRouteKind::HP1) &&
+         plan.route == WeightRouteKind::MXINT) &&
         !block_scales) {
         plan.status        = WeightRouteStatus::InvalidMetadata;
         plan.reject_reason = "hierarchical weight route requires block scales";
@@ -385,7 +370,7 @@ WeightRoutePlan resolve_weight_route_plan(const npu_matmul_args & args,
     }
 
     if (plan.route == WeightRouteKind::H0 || plan.route == WeightRouteKind::H1 ||
-        plan.route == WeightRouteKind::HP1) {
+        plan.route == WeightRouteKind::MXINT) {
         const wreader::WeightReaderStatus reader_status = wreader::validate(args, plan);
         if (reader_status != wreader::WeightReaderStatus::Success) {
             plan.status        = route_status_from_reader(reader_status);
@@ -438,8 +423,8 @@ const char * weight_route_kind_name(const WeightRoutePlan & plan) {
         return "h0";
     case WeightRouteKind::H1:
         return "h1";
-    case WeightRouteKind::HP1:
-        return "hp1";
+    case WeightRouteKind::MXINT:
+        return "mxint";
     case WeightRouteKind::Unsupported:
         return "unsupported";
     }
@@ -495,7 +480,7 @@ float route_weight_scale(const WeightRoutePlan &     plan,
     if (plan.scales.channel_mode)
         return plan.scales.data[j];
     if (plan.route == WeightRouteKind::H0 || plan.route == WeightRouteKind::H1 ||
-        plan.route == WeightRouteKind::HP1) {
+        plan.route == WeightRouteKind::MXINT) {
         const wreader::WeightScaleResult scale = wreader::read_scale(args, plan, j, block_index);
         if (!scale.ok())
             return std::numeric_limits<float>::quiet_NaN();
@@ -519,7 +504,7 @@ uint64_t route_block_scale(const WeightRoutePlan &     plan,
         return 0;
     if (plan.scales.row_header_mode || plan.scales.scalar_mode || plan.scales.channel_mode)
         return 1;
-    if (plan.route == WeightRouteKind::H1 || plan.route == WeightRouteKind::HP1) {
+    if (plan.route == WeightRouteKind::H1 || plan.route == WeightRouteKind::MXINT) {
         const wreader::WeightScaleResult scale = wreader::read_scale(args, plan, j, block_index);
         return scale.ok() ? scale.integer_block_scale : 0;
     }
@@ -533,11 +518,11 @@ float route_column_scale(const WeightRoutePlan & plan, const npu_matmul_args & a
         return plan.scales.scalar;
     if (plan.scales.channel_mode)
         return plan.scales.data[j];
-    if (plan.hp1_carriers) {
-        const auto metadata = wreader::read_hp1_carrier_validated(args, plan, j, 0);
+    if (plan.mxint_carriers) {
+        const auto metadata = wreader::read_mxint_carrier_validated(args, plan, j, 0);
         return metadata.ok() ? metadata.column_scale : std::numeric_limits<float>::quiet_NaN();
     }
-    if (plan.route == WeightRouteKind::H1 || plan.route == WeightRouteKind::HP1) {
+    if (plan.route == WeightRouteKind::H1 || plan.route == WeightRouteKind::MXINT) {
         const wreader::WeightScaleResult scale = wreader::read_scale(args, plan, j, 0);
         return scale.ok() ? scale.column_scale : 0.0f;
     }

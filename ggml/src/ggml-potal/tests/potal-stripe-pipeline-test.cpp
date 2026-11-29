@@ -84,7 +84,9 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#ifndef POTAL_W4A4
 #include <memory>
+#endif
 #include <mutex>
 #include <random>
 #include <set>
@@ -122,7 +124,7 @@ constexpr size_t D = POTAL_HW_DIM;
 
 // ---- fixtures ------------------------------------------------------------------
 
-// One F32 x Q8_HP1 MUL_MAT: weights quantized by ggml, activations with
+// One F32 x MXINT8 MUL_MAT: weights quantized by ggml, activations with
 // outliers on every other row (so ExSIA seals residual packets with RMD ON).
 struct node {
     size_t           M, N, K;
@@ -130,15 +132,24 @@ struct node {
     ggml_tensor *    w = nullptr;
     ggml_tensor *    x = nullptr;
     ggml_tensor *    y = nullptr;
-    hp1_shape        s;
+    matmul_shape        s;
     potal_tile_plan  plan;
-    hp1_weight       weight;
+    prepared_weight       weight;
     bool             ok = false;
 
+#ifdef POTAL_W4A4
+    node(size_t M_, size_t N_, size_t K_, uint32_t seed, float outlier,
+         ggml_type weight_type = GGML_TYPE_MXINT8) : M(M_), N(N_), K(K_) {
+#else
     node(size_t M_, size_t N_, size_t K_, uint32_t seed, float outlier) : M(M_), N(N_), K(K_) {
+#endif
         ggml_init_params ip = { (M * K + N * K) * 8 + 4 * 1024 * 1024, nullptr, false };
         ctx.reset(ggml_init(ip));
-        w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_HP1, (int64_t) K, (int64_t) N);
+#ifdef POTAL_W4A4
+        w = ggml_new_tensor_2d(ctx.get(), weight_type, (int64_t) K, (int64_t) N);
+#else
+        w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_MXINT8, (int64_t) K, (int64_t) N);
+#endif
         x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, (int64_t) K, (int64_t) M);
         y = ggml_mul_mat(ctx.get(), w, x);
         std::mt19937                    rng(seed);
@@ -150,13 +161,17 @@ struct node {
                 wf[n * K + k] = nd(rng) * mag[(k / 32 + n) % 4];
             }
         }
-        ggml_quantize_chunk(GGML_TYPE_Q8_HP1, wf.data(), w->data, 0, (int64_t) N, (int64_t) K, nullptr);
+#ifdef POTAL_W4A4
+        ggml_quantize_chunk(weight_type, wf.data(), w->data, 0, (int64_t) N, (int64_t) K, nullptr);
+#else
+        ggml_quantize_chunk(GGML_TYPE_MXINT8, wf.data(), w->data, 0, (int64_t) N, (int64_t) K, nullptr);
+#endif
         set_activations(seed + 1, outlier);
         s                       = { (int64_t) M, (int64_t) N, (int64_t) K };
         npu_matmul_args args;
         ok = potal_tile_select(M, N, K, 32 / D, &plan) == POTAL_OK && args_for(args) &&
              weight.allocate((int64_t) N, (int64_t) K) &&
-             prepare_weight(args, weight) == quants::weight::hp1::status::ok;
+             prepare_weight(args, weight) == quants::weight::mxint::status::ok;
     }
 
     void set_activations(uint32_t seed, float outlier) {
@@ -185,7 +200,7 @@ struct node {
 // FULL-style ExSIA of the same node (no sink): the golden's codes, theta and packets.
 struct golden_node {
     npu_matmul_args                  args;
-    hp1_operands                         o;
+    matmul_operands                         o;
     std::vector<float>                   want;
     std::map<size_t, grmd::StripePacketHandle> packets; // by stripe id
     potal_test::pipeline_golden_counts   counts;
@@ -1397,6 +1412,83 @@ bool roles_host_map() {
 #endif
 }
 
+#ifdef POTAL_W4A4
+struct roles_probe {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::set<size_t> prepared, sealed, released;
+    std::set<long> tids;
+    std::set<int> next_local_cpus;
+    std::map<size_t, std::set<int>> finished_local_cpus;
+    bool valid = true, issuer_second_done = false;
+    bool gate = false;
+    std::string failure;
+    bool injected = false;
+    std::array<int, 5> cpus;
+
+    roles_probe() {
+        std::string why;
+        valid = find_role_cpus(cpus, why);
+    }
+    bool checkpoint(const char * stage, size_t s) {
+        std::unique_lock<std::mutex> lock(mu);
+#if defined(__linux__)
+        tids.insert(syscall(SYS_gettid));
+        const int cpu = sched_getcpu();
+        const bool local = std::strcmp(stage, "local") == 0 || std::strcmp(stage, "local_done") == 0;
+        valid = valid && (local ? cpu == cpus[1] || cpu == cpus[2] :
+                         cpu == cpus[std::strcmp(stage, "finalizer") == 0 ? 4 : 3]);
+        if (local && s == 1) next_local_cpus.insert(cpu);
+        if (std::strcmp(stage, "local_done") == 0) finished_local_cpus[s].insert(cpu);
+#endif
+        if (std::strcmp(stage, "prepare") == 0) {
+            valid = valid && (s == 0 || sealed.count(s - 1)) && (s < 2 || released.count(s - 2));
+            prepared.insert(s);
+        } else if (std::strcmp(stage, "local_seal") == 0) {
+            valid = valid && finished_local_cpus[s].size() == 2;
+            sealed.insert(s);
+        } else if (std::strcmp(stage, "release") == 0) {
+            released.insert(s);
+        } else if (std::strcmp(stage, "local") == 0) {
+            valid = valid && prepared.count(s);
+        } else if (std::strcmp(stage, "fold") == 0) {
+            valid = valid && sealed.count(s);
+        }
+        cv.notify_all();
+        if (gate && s == 0 && std::strcmp(stage, "fold") == 0)
+            valid = cv.wait_for(lock, std::chrono::seconds(10), [&] { return next_local_cpus.size() == 2; }) && valid;
+        if (gate && s == 0 && std::strcmp(stage, "finalizer") == 0)
+            valid = cv.wait_for(lock, std::chrono::seconds(10), [&] { return issuer_second_done; }) && valid;
+        if (s == 1 && failure == stage) {
+            injected = true;
+            return false;
+        }
+        return valid;
+    }
+    void observe(const stripe_event & ev) {
+        std::lock_guard<std::mutex> lock(mu);
+        if ((ev.kind == kind::main_end || ev.kind == kind::paired_end) && ev.stripe_id == 1)
+            issuer_second_done = true;
+        if (ev.kind == kind::main_begin) {
+            valid = valid && sealed.count(ev.stripe_id);
+#if defined(__linux__)
+            valid = valid && sched_getcpu() == cpus[0];
+            tids.insert(syscall(SYS_gettid));
+#endif
+        }
+        cv.notify_all();
+    }
+    bool joined() const {
+#if defined(__linux__)
+        for (long tid : tids) {
+            if (access(("/proc/self/task/" + std::to_string(tid)).c_str(), F_OK) == 0) return false;
+        }
+#endif
+        return true;
+    }
+};
+
+#else
 struct roles_probe {
     // A thread's TLS destructor publishes termination before std::thread::join
     // returns. The shared token remains valid after its thread has disappeared,
@@ -1481,6 +1573,7 @@ struct roles_probe {
     }
 };
 
+#endif
 void test_roles(bool timeline_only) {
     check("ROLES native map has five available CPUs", roles_host_map());
     if (failures) return;
@@ -1704,7 +1797,42 @@ void test_strict(bool timeline_only = false) {
 
 } // namespace
 
+#ifdef POTAL_W4A4
+#include "attention-measurement-check.hpp"
+
+#endif
 int main(int argc, char ** argv) {
+#ifdef POTAL_W4A4
+    if (argc == 2 && std::strcmp(argv[1], "--linear-measurement") == 0) {
+        check("measurement role map", roles_host_map());
+        setenv("GGML_POTAL_HART_ROLES", "ON", 1);
+        for (size_t rows : {size_t(1), size_t(112)}) {
+            node nd(rows, 64, 64, 177, 400.0f, GGML_TYPE_MXINT4);
+            check("measurement paired tile geometry", nd.ok &&
+                  potal_frozen_plan(nd.M, nd.N, nd.K, 1, 1, 64 / D, 32 / D, &nd.plan) == POTAL_OK);
+            gated_runner serial_runner, strict_runner;
+            recorder serial_events, strict_events;
+            ::potal::timeline::set_recording(false);
+            const auto serial = run_pipeline(nd, 2, serial_runner, serial_events, {}, true, true, {}, true, true);
+            const std::vector<float> expected(nd.dst(), nd.dst() + nd.M * nd.N);
+            ::potal::timeline::set_recording(true);
+            const auto strict = run_pipeline(nd, 2, strict_runner, strict_events, {}, true, true, {}, true, true);
+            std::printf("measurement fixture=%d off=%d on=%d equal=%d issuer_prepares=%llu stripes=%llu expected=%zu\n",
+                        nd.ok, serial.report.ok, strict.report.ok, bitwise(nd.dst(), expected),
+                        (unsigned long long)strict.report.counts.prepares_on_issuer_thread,
+                        (unsigned long long)strict.report.counts.stripes_semantic_completed, nd.stripes());
+            check("W4 measurement rows=" + std::to_string(rows) + " strict recording OFF/ON bitwise equal",
+                  nd.ok && serial.report.ok && strict.report.ok && bitwise(nd.dst(), expected) &&
+                  strict.report.counts.prepares_on_issuer_thread == 0 &&
+                  strict.report.counts.stripes_semantic_completed == nd.stripes());
+        }
+        return failures == 0 && (!::potal::timeline::enabled() || ::potal::timeline::flush()) ? 0 : 1;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--attention-measurement") == 0) {
+        const bool ok = attention_measurement_check();
+        return ok && (!::potal::timeline::enabled() || ::potal::timeline::flush()) ? 0 : 1;
+    }
+#endif
     if (argc == 2 && std::strcmp(argv[1], "--strict-timeline") == 0) {
         test_strict(true);
         if (::potal::timeline::enabled()) check("STRICT timeline flush", ::potal::timeline::flush());

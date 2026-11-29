@@ -332,18 +332,18 @@ function(run_hardware_width_case name option activation_bits weight_bits mode ex
     if(expect_success)
         if(NOT rc EQUAL 0)
             message(FATAL_ERROR
-                "Expected matched HARDWARE route ${name} to configure\n${output}")
+                "Expected supported operand widths ${name} to configure\n${output}")
         endif()
         return()
     endif()
     if(rc EQUAL 0)
-        message(FATAL_ERROR "Mixed HARDWARE route ${name} configured successfully")
+        message(FATAL_ERROR "Mixed INT16 reference route ${name} configured successfully")
     endif()
     string(FIND "${output}"
-        "Gemmini requires matched activation and weight widths" failure_at)
+        "INT16 numerical reference requires both activation and weight widths to be 16" failure_at)
     if(failure_at EQUAL -1)
         message(FATAL_ERROR
-            "Expected universal matched-width rejection for ${name}\n${output}")
+            "Expected mixed INT16 reference rejection for ${name}\n${output}")
     endif()
 endfunction()
 
@@ -531,7 +531,8 @@ foreach(hardware_option IN ITEMS CPU WS)
     foreach(hardware_mode IN ITEMS FULL STRIPE_PIPELINE)
         foreach(activation_bits IN ITEMS 4 8 16)
             foreach(weight_bits IN ITEMS 4 8 16)
-                if(activation_bits STREQUAL weight_bits)
+                if(activation_bits STREQUAL weight_bits OR
+                   (NOT activation_bits STREQUAL "16" AND NOT weight_bits STREQUAL "16"))
                     set(expect_hardware_success TRUE)
                 else()
                     set(expect_hardware_success FALSE)

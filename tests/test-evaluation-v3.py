@@ -161,7 +161,7 @@ class BoundaryTests(unittest.TestCase):
         from eval_common import validate_recipe
         with self.assertRaises(ValueError):
             validate_recipe(dict(activation_metrics=0,residual_metrics=1,
-                                 activation_mode="EXSIA",block_size=32,hp1=True,backend="HARDWARE",
+                                 activation_mode="EXSIA",block_size=32,mxint=True,backend="HARDWARE",
                                  gemmini=1,gemmini_option="WS",activation_bits=8,weight_bits=8,dim=16,
                                  rmd_enabled=0,rmd_backend="CPU"), "residual")
 
@@ -169,7 +169,7 @@ class BoundaryTests(unittest.TestCase):
         from eval_common import validate_recipe
         base = dict(activation_metrics=1,residual_metrics=0,
                     activation_mode="EXSIA",block_size=32,gemmini=1,gemmini_option="WS",
-                    backend="HARDWARE",hp1=True)
+                    backend="HARDWARE",mxint=True)
         for bits in (4,8):
             for dim in (16,32,64):
                 validate_recipe(dict(base,activation_bits=bits,weight_bits=bits,dim=dim),"activation")

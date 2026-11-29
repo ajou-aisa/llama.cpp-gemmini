@@ -122,7 +122,7 @@ struct diagnostic {
     potal_paired_session_status final_state{};
     potal_status close_status = POTAL_ERR_BUSY;
 
-    diagnostic(const potal_paired_execution_plan & p, const hp1_weight & w, bool pre) :
+    diagnostic(const potal_paired_execution_plan & p, const prepared_weight & w, bool pre) :
         plan(p), carriers(w.carriers), carrier_stride(w.cstride), prefence(pre),
         index_windows(p.ops.size(), none), windows(p.scale_windows.size()) {
         for (const auto & op : p.ops) {
@@ -458,7 +458,7 @@ void fill_tensors(const bench_case & c, ggml_tensor * w, ggml_tensor * x) {
             values[n * c.k + k] = weight_normal(rng) * 0.02f * magnitude[(k / 32 + n) % 4];
         }
     }
-    ggml_quantize_chunk(GGML_TYPE_Q8_HP1, values.data(), w->data, 0, c.n, c.k, nullptr);
+    ggml_quantize_chunk(GGML_TYPE_MXINT8, values.data(), w->data, 0, c.n, c.k, nullptr);
     std::normal_distribution<float> activation_normal(0.0f, 1.0f);
     auto * a = static_cast<float *>(x->data);
     for (size_t m = 0; m < c.m; ++m) {
@@ -587,18 +587,18 @@ bool run_case(const bench_case & c, bool hardware, bool prefence) {
     ggml_init_params ip = { 4 * (c.n * c.k + 2 * c.m * c.n + c.m * c.k) + 64 * 1024 * 1024, nullptr, false };
     ggml_context_ptr ctx(ggml_init(ip));
     if (!ctx) return false;
-    auto * w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_Q8_HP1, c.k, c.n);
+    auto * w = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_MXINT8, c.k, c.n);
     auto * x = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, c.k, c.m);
     fill_tensors(c, w, x);
     auto * y = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, c.n, c.m);
-    const hp1_shape shape = { (int64_t) c.m, (int64_t) c.n, (int64_t) c.k };
+    const matmul_shape shape = { (int64_t) c.m, (int64_t) c.n, (int64_t) c.k };
     potal_tile_plan serial;
     npu_matmul_args args;
-    hp1_operands operands;
-    quants::weight::hp1::stats weight_stats;
+    matmul_operands operands;
+    quants::weight::mxint::stats weight_stats;
     if (potal_tile_select(c.m, c.n, c.k, 32 / D, &serial) != POTAL_OK || !operands.allocate(shape) ||
         !init_args(w, y, shape, "", "golden", ggml::npu::residual::ResidualRoute::ws_packet, serial, args) ||
-        unpack_weights(args, operands, &weight_stats) != quants::weight::hp1::status::ok ||
+        unpack_weights(args, operands, &weight_stats) != quants::weight::mxint::status::ok ||
         !quantize_activations(x, args, operands)) {
         record(c, 0, "failure") << " stage=preparation\n";
         return false;

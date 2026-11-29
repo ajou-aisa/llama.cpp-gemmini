@@ -9,10 +9,12 @@ namespace ggml::potal {
 
 namespace {
 
+#if !defined(POTAL_W4A4)
 bool is_2d(const ggml_tensor * t) {
     return t->ne[2] == 1 && t->ne[3] == 1;
 }
 
+#endif
 // Unallocated (the scheduler places it in the POTAL default buffer type, which
 // is host memory) or backed by a host buffer. Views are judged by their source.
 bool in_host_memory(const ggml_tensor * t) {
@@ -23,6 +25,13 @@ bool in_host_memory(const ggml_tensor * t) {
 } // namespace
 
 ggml_potal_reject check_mul_mat(const ggml_tensor * op, bool require_data, mul_mat_shape * shape) {
+#if defined(POTAL_W4A4)
+    // No raw GGML I8 route in this fork: reject before touching operand data.
+    (void)op;
+    (void)require_data;
+    (void)shape;
+    return GGML_POTAL_REJECT_TYPE;
+#else
     const ggml_tensor * w = op->src[0];
     const ggml_tensor * x = op->src[1];
     if (op->op != GGML_OP_MUL_MAT || w == nullptr || x == nullptr) {
@@ -56,6 +65,7 @@ ggml_potal_reject check_mul_mat(const ggml_tensor * op, bool require_data, mul_m
         *shape = { m, n, k };
     }
     return GGML_POTAL_REJECT_NONE;
+#endif
 }
 
 void pack_a(const ggml_tensor * src1, const mul_mat_shape & s, int8_t * a) {

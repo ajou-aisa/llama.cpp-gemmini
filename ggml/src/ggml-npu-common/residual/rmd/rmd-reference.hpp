@@ -12,23 +12,23 @@ struct ReferenceResidual {
     int32_t  residual;
 };
 
-// Independent HP1 numerical oracle over validated packet grouping/order. It
+// Independent MXINT numerical oracle over validated packet grouping/order. It
 // computes exact raw products per hardware fragment, applies SCU then Sat32
 // add, and only then recomposes radix lanes using checked __int128.
-RmdStatus reference_hp1_packet_correction(const npu_matmul_args &,
+RmdStatus reference_mxint_packet_correction(const npu_matmul_args &,
                                           const StripePacket &,
                                           std::vector<OutputValue> &);
 
-// Explicit CPU-direct legacy oracle, not the HP1 NPU saturation oracle.
+// Explicit CPU-direct legacy oracle, not the MXINT NPU saturation oracle.
 // Direct wide residual matmul in the block-scaled INT64 domain, without any
-// radix decomposition. It intentionally remains separate from HP1 NPU
+// radix decomposition. It intentionally remains separate from MXINT NPU
 // semantics.
 RmdStatus reference_direct_correction(const npu_matmul_args &            args,
                                       size_t                                 row_count,
                                       const std::vector<ReferenceResidual> & residuals,
                                       std::vector<OutputValue> &             correction);
 
-// HP1 A4/A8 uses the hardware-equivalent fragment oracle. Other explicit
+// MXINT A4/A8 uses the hardware-equivalent fragment oracle. Other explicit
 // reference routes retain their historical decomposition-only semantics.
 RmdStatus reference_rmd_correction(const npu_matmul_args &            args,
                                    size_t                                 row_count,

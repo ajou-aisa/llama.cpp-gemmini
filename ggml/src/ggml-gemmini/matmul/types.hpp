@@ -42,7 +42,7 @@ enum class WeightRoute : uint8_t {
     channel_i8,
     block_i8,
     affine,
-    q8_hp1,
+    mxint8,
     q8_h2,
     q8_hp2,
     q8_channel_direct,

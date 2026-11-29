@@ -1,4 +1,4 @@
-// Loads a real Q8_HP1 GGUF through the production llama.cpp model loader with
+// Loads a real MXINT8 GGUF through the production llama.cpp model loader with
 // the POTAL backend registered, and checks the buffer placement the loader
 // chose. No graph is built or computed: nothing reaches the PoTal hardware.
 //
@@ -81,7 +81,7 @@ void run(const char * path, bool use_mmap, ggml_backend_dev_t potal, ggml_backen
     std::printf("  output %s type=%s buft=%s\n", out->name, ggml_type_name(out->type), buft_name_of(out));
 
     ggml_backend_buffer_type_t potal_buft = ggml_backend_dev_buffer_type(potal);
-    check(tag + "weights are Q8_HP1", embd->type == GGML_TYPE_Q8_HP1 && out->type == GGML_TYPE_Q8_HP1);
+    check(tag + "weights are MXINT8", embd->type == GGML_TYPE_MXINT8 && out->type == GGML_TYPE_MXINT8);
     check(tag + "output shares token_embd.weight", std::strcmp(out->name, "token_embd.weight") == 0);
     check(tag + "output in the POTAL buffer type", ggml_backend_buffer_get_type(out->buffer) == potal_buft);
     check(tag + "input not in the POTAL buffer type", ggml_backend_buffer_get_type(embd->buffer) != potal_buft);
@@ -106,10 +106,10 @@ void run(const char * path, bool use_mmap, ggml_backend_dev_t potal, ggml_backen
     ggml_tensor *    get_rows = ggml_get_rows(ctx.get(), const_cast<ggml_tensor *>(embd), ids);
     ggml_tensor *    act      = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, out->ne[0], 8);
     ggml_tensor *    mul_mat  = ggml_mul_mat(ctx.get(), const_cast<ggml_tensor *>(out), act);
-    check(tag + "CPU supports Q8_HP1 GET_ROWS (input)", supports(cpu, get_rows));
+    check(tag + "CPU supports MXINT8 GET_ROWS (input)", supports(cpu, get_rows));
     check(tag + "POTAL refuses GET_ROWS", !supports(potal, get_rows));
-    check(tag + "POTAL supports F32 x Q8_HP1 MUL_MAT (output)", supports(potal, mul_mat));
-    check(tag + "CPU refuses Q8_HP1 MUL_MAT", !supports(cpu, mul_mat));
+    check(tag + "POTAL supports F32 x MXINT8 MUL_MAT (output)", supports(potal, mul_mat));
+    check(tag + "CPU refuses MXINT8 MUL_MAT", !supports(cpu, mul_mat));
 
     llama_model_free(model);
 }

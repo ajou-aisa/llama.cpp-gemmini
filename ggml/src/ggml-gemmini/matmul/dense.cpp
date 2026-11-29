@@ -221,7 +221,7 @@ baseline_activation_quant_t baseline_activation_for(const ggml_gemmini_args_t & 
     return baseline_activation_quant_t::EXSIA;
 }
 
-MatMulStatus execute_native_matched_int_dense(ggml_gemmini_args_t & args, bool stored_block = false, bool legacy_hp1 = false) {
+MatMulStatus execute_native_matched_int_dense(ggml_gemmini_args_t & args, bool stored_block = false, bool legacy_mxint = false) {
     using namespace quants::wreader;
     using namespace quants::wroute;
 
@@ -261,16 +261,16 @@ MatMulStatus execute_native_matched_int_dense(ggml_gemmini_args_t & args, bool s
         return MatMulStatus::unsupported;
     }
 #endif
-    bool fused_hp1 = false;
+    bool fused_mxint = false;
 #if defined(GGML_GEMMINI_CUDA_CPU_EXACT)
     // EXSIA applies one activation scale after the K sum. Other metadata can
     // carry per-block scales, which must remain in the existing block loop.
-    fused_hp1 = metal_raw_dot && std::holds_alternative<quants::act::exsia::Meta>(args.act_quant.storage()) &&
-        plan.route == WeightRouteKind::HP1 && block_size == 32 && args.K % 32 == 0 &&
-        (plan.weight_bits == 4 ? args.native_blocks_per_row : args.q8_hp1_blocks_per_row) == args.K / 32;
+    fused_mxint = metal_raw_dot && std::holds_alternative<quants::act::exsia::Meta>(args.act_quant.storage()) &&
+        plan.route == WeightRouteKind::MXINT && block_size == 32 && args.K % 32 == 0 &&
+        (plan.weight_bits == 4 ? args.native_blocks_per_row : args.mxint8_blocks_per_row) == args.K / 32;
 #endif
     const size_t rows_per_tile = metal_raw_dot ? 128 : args.tile_I * DIM;
-    const size_t metal_fragment = (stored_block || legacy_hp1) && (args.tile_K * DIM) % 32 != 0 ? 16 : 32;
+    const size_t metal_fragment = (stored_block || legacy_mxint) && (args.tile_K * DIM) % 32 != 0 ? 16 : 32;
     size_t columns_per_tile = args.tile_J * DIM;
 #if defined(GGML_GEMMINI_CUDA_CPU_EXACT)
     if (metal_raw_dot) {
@@ -279,7 +279,7 @@ MatMulStatus execute_native_matched_int_dense(ggml_gemmini_args_t & args, bool s
         const size_t rows = std::min(rows_per_tile,args.I);
         // Batch more independent columns; K fragments and each output's accumulation order stay fixed.
         columns_per_tile = std::min({gemmini_gpu::max_columns,max_elements / args.K,
-                                     max_elements / rows / (fused_hp1 ? 1 : fragments)});
+                                     max_elements / rows / (fused_mxint ? 1 : fragments)});
         if (columns_per_tile == 0) return MatMulStatus::invalid_contract;
     }
 #endif
@@ -310,7 +310,7 @@ MatMulStatus execute_native_matched_int_dense(ggml_gemmini_args_t & args, bool s
     if (stored_block && !block_activation) {
         return MatMulStatus::invalid_contract;
     }
-    if (legacy_hp1 && !std::holds_alternative<quants::act::exsia::Meta>(args.act_quant.storage())) {
+    if (legacy_mxint && !std::holds_alternative<quants::act::exsia::Meta>(args.act_quant.storage())) {
         return MatMulStatus::invalid_contract;
     }
 
@@ -323,7 +323,7 @@ MatMulStatus execute_native_matched_int_dense(ggml_gemmini_args_t & args, bool s
         return MatMulStatus::invalid_arguments;
     }
     for (size_t row = 0; row < activation_scales.size(); ++row) {
-        if (legacy_hp1) {
+        if (legacy_mxint) {
             const auto & meta = std::get<quants::act::exsia::Meta>(args.act_quant.storage());
             const int16_t theta = meta.resolve_stripe_theta(static_cast<int>(row / (args.tile_I * DIM)));
             if (theta == INT16_MIN) return MatMulStatus::invalid_contract;
@@ -334,7 +334,7 @@ MatMulStatus execute_native_matched_int_dense(ggml_gemmini_args_t & args, bool s
     }
 
     const size_t bias_stride = args.sD != 0 ? args.sD : args.J;
-    const bool apply_bias = args.D != nullptr && !stored_block && !legacy_hp1;
+    const bool apply_bias = args.D != nullptr && !stored_block && !legacy_mxint;
     if (apply_bias) {
         if (!args.repeating_bias && args.I > 1 &&
             bias_stride >
@@ -417,13 +417,13 @@ MatMulStatus execute_native_matched_int_dense(ggml_gemmini_args_t & args, bool s
                 constexpr size_t max_elements = 16 * 1024 * 1024;
                 if (block_size != 32 || args.K > max_elements / max_rows_in_tile ||
                     args.K > max_elements / max_columns_in_tile ||
-                    (!fused_hp1 && (args.K + metal_fragment - 1) / metal_fragment > max_elements / max_rows_in_tile / max_columns_in_tile)) {
+                    (!fused_mxint && (args.K + metal_fragment - 1) / metal_fragment > max_elements / max_rows_in_tile / max_columns_in_tile)) {
                     return MatMulStatus::invalid_contract;
                 }
                 scratch.metal_activation.resize(max_rows_in_tile * args.K);
-                if (fused_hp1) {
+                if (fused_mxint) {
 #if defined(GGML_GEMMINI_CUDA_CPU_EXACT)
-                    if (!ggml_hp1_scu_enabled())
+                    if (!ggml_mxint_scu_enabled())
 #endif
                         scratch.fused_weight_scales.resize(max_columns_in_tile * (args.K / 32));
                 } else {
@@ -467,9 +467,9 @@ MatMulStatus execute_native_matched_int_dense(ggml_gemmini_args_t & args, bool s
                     scratch.metal_activation[row * args.K + k] = args.A.get(row_begin + row, k);
                 }
             }
-            const bool packed_hp1=plan.route==WeightRouteKind::HP1 && args.K%32==0 &&
-                (plan.weight_bits==4 ? args.native_blocks_per_row : args.q8_hp1_blocks_per_row)==args.K/32;
-            for (size_t column = 0; !packed_hp1 && column < column_count; ++column) {
+            const bool packed_mxint=plan.route==WeightRouteKind::MXINT && args.K%32==0 &&
+                (plan.weight_bits==4 ? args.native_blocks_per_row : args.mxint8_blocks_per_row)==args.K/32;
+            for (size_t column = 0; !packed_mxint && column < column_count; ++column) {
                 for (size_t k = 0; k < args.K; ++k) {
                     const auto code = read_code_validated(args, plan, column_begin + column, k);
                     if (!code.ok()) { execution_valid.store(false); return; }
@@ -477,18 +477,18 @@ MatMulStatus execute_native_matched_int_dense(ggml_gemmini_args_t & args, bool s
                 }
             }
             const void * packed=plan.weight_bits==4
-                ? static_cast<const void *>(args.q4_hp1_blocks ? args.q4_hp1_blocks+column_begin*(args.K/32) : nullptr)
-                : static_cast<const void *>(args.q8_hp1_blocks ? args.q8_hp1_blocks+column_begin*(args.K/32) : nullptr);
+                ? static_cast<const void *>(args.mxint4_blocks ? args.mxint4_blocks+column_begin*(args.K/32) : nullptr)
+                : static_cast<const void *>(args.mxint8_blocks ? args.mxint8_blocks+column_begin*(args.K/32) : nullptr);
             bool success = false;
 #if defined(GGML_GEMMINI_CUDA_CPU_EXACT)
-            if (fused_hp1) {
+            if (fused_mxint) {
                 // Keep scale conversion in the existing CPU helpers, including the
                 // legacy Q8 underflow/overflow rules. CUDA only moves the ordered sum.
-                for (size_t column = 0; !ggml_hp1_scu_enabled() && column < column_count; ++column) {
+                for (size_t column = 0; !ggml_mxint_scu_enabled() && column < column_count; ++column) {
                     for (size_t block = 0; block < args.K / 32; ++block) {
                         double scale = 0.0;
-                        if (legacy_hp1) {
-                            const auto * value = args.q8_hp1_block(column_begin + column, block);
+                        if (legacy_mxint) {
+                            const auto * value = args.mxint8_block(column_begin + column, block);
                             if (!value) { execution_valid.store(false); return; }
                             scale = value->m == INT16_MIN ? 0.0 :
                                 static_cast<double>(npu_ldexp_fast_pos(value->channel_scale, value->m));
@@ -503,14 +503,14 @@ MatMulStatus execute_native_matched_int_dense(ggml_gemmini_args_t & args, bool s
                         scratch.fused_weight_scales[column * (args.K / 32) + block] = scale;
                     }
                 }
-                if (ggml_hp1_scu_enabled()) {
-                    // Factoring assumes the actual HP1 format: one finite PoT
+                if (ggml_mxint_scu_enabled()) {
+                    // Factoring assumes the actual MXINT format: one finite PoT
                     // channel scale repeated in every block. Reject a malformed
                     // tensor instead of silently changing its numerical meaning.
                     for (size_t c = 0; c < column_count; ++c) {
                         const float channel = plan.weight_bits == 4
-                            ? args.q4_hp1_blocks[(column_begin+c)*(args.K/32)].channel_scale
-                            : args.q8_hp1_blocks[(column_begin+c)*(args.K/32)].channel_scale;
+                            ? args.mxint4_blocks[(column_begin+c)*(args.K/32)].channel_scale
+                            : args.mxint8_blocks[(column_begin+c)*(args.K/32)].channel_scale;
                         uint32_t encoding; std::memcpy(&encoding, &channel, sizeof(encoding));
                         if (encoding && ((encoding & 0x807fffffu) ||
                             (encoding & 0x7f800000u) == 0 || (encoding & 0x7f800000u) == 0x7f800000u)) {
@@ -518,8 +518,8 @@ MatMulStatus execute_native_matched_int_dense(ggml_gemmini_args_t & args, bool s
                         }
                         for (size_t b = 0; b < args.K/32; ++b) {
                             const float other = plan.weight_bits == 4
-                                ? args.q4_hp1_blocks[(column_begin+c)*(args.K/32)+b].channel_scale
-                                : args.q8_hp1_blocks[(column_begin+c)*(args.K/32)+b].channel_scale;
+                                ? args.mxint4_blocks[(column_begin+c)*(args.K/32)+b].channel_scale
+                                : args.mxint8_blocks[(column_begin+c)*(args.K/32)+b].channel_scale;
                             if (other != channel) { execution_valid.store(false); return; }
                         }
                     }
@@ -527,25 +527,25 @@ MatMulStatus execute_native_matched_int_dense(ggml_gemmini_args_t & args, bool s
                     // residual merge so the accepted output contract is unchanged.
                     if (DIM != 32) { execution_valid.store(false); return; }
                     scratch.scu_accumulations.resize(row_count * column_count);
-                    success = ggml_cuda_hp1_scu_main(scratch.metal_activation.data(), packed,
+                    success = ggml_cuda_mxint_scu_main(scratch.metal_activation.data(), packed,
                         plan.weight_bits, row_count, column_count, args.K, scratch.scu_accumulations.data());
                     if (success) for (size_t c = 0; c < column_count; ++c) {
                         const double channel = plan.weight_bits == 4
-                            ? args.q4_hp1_blocks[(column_begin+c)*(args.K/32)].channel_scale
-                            : args.q8_hp1_blocks[(column_begin+c)*(args.K/32)].channel_scale;
+                            ? args.mxint4_blocks[(column_begin+c)*(args.K/32)].channel_scale
+                            : args.mxint8_blocks[(column_begin+c)*(args.K/32)].channel_scale;
                         for (size_t r = 0; r < row_count; ++r)
                             scratch.accumulations[r*column_count+c] =
                                 static_cast<double>(scratch.scu_accumulations[r*column_count+c]) * channel;
                     }
                 } else {
-                    success = ggml_cuda_cpu_exact_hp1_accumulate(scratch.metal_activation.data(), packed,
+                    success = ggml_cuda_cpu_exact_mxint_accumulate(scratch.metal_activation.data(), packed,
                         scratch.fused_weight_scales.data(), plan.weight_bits, row_count, column_count, args.K,
-                        legacy_hp1 ? args.tile_K * DIM : 0, scratch.accumulations.data());
+                        legacy_mxint ? args.tile_K * DIM : 0, scratch.accumulations.data());
                 }
             } else
 #endif
-            success=packed_hp1
-                ? gemmini_gpu::hp1_dot(scratch.metal_activation.data(),packed,plan.weight_bits,
+            success=packed_mxint
+                ? gemmini_gpu::mxint_dot(scratch.metal_activation.data(),packed,plan.weight_bits,
                     row_count,column_count,args.K,metal_fragment,scratch.metal_dots.data())
                 : gemmini_gpu::int_dot(scratch.metal_activation.data(),scratch.metal_weight.data(),
                     row_count,column_count,args.K,metal_fragment,scratch.metal_dots.data());
@@ -556,7 +556,7 @@ MatMulStatus execute_native_matched_int_dense(ggml_gemmini_args_t & args, bool s
         }
 #endif
 
-        for (size_t block_begin = 0; !fused_hp1 && block_begin < args.K;) {
+        for (size_t block_begin = 0; !fused_mxint && block_begin < args.K;) {
             const size_t block_index = block_begin / block_size;
             const size_t weight_block_end =
                 block_begin + std::min(
@@ -570,7 +570,7 @@ MatMulStatus execute_native_matched_int_dense(ggml_gemmini_args_t & args, bool s
                 : weight_block_end;
             size_t block_count =
                 std::min(weight_block_end, activation_block_end) - block_begin;
-            if (stored_block || legacy_hp1) {
+            if (stored_block || legacy_mxint) {
                 block_count = std::min(block_count, args.tile_K * DIM - block_begin % (args.tile_K * DIM));
             }
             bool tile_valid = true;
@@ -578,8 +578,8 @@ MatMulStatus execute_native_matched_int_dense(ggml_gemmini_args_t & args, bool s
             for (size_t local_column = 0;
                  local_column < column_count; ++local_column) {
                 const size_t column = column_begin + local_column;
-                if (legacy_hp1) {
-                    const block_q8_hp1 * block = args.q8_hp1_block(column, block_index);
+                if (legacy_mxint) {
+                    const block_mxint8 * block = args.mxint8_block(column, block_index);
                     if (block == nullptr) { tile_valid = false; break; }
                     scratch.weight_scales[local_column] = block->m == INT16_MIN ? 0.0 :
                         static_cast<double>(npu_ldexp_fast_pos(block->channel_scale, block->m));
@@ -839,7 +839,7 @@ MatMulStatus execute_dense(ggml_gemmini_args_t & args, std::optional<uint64_t> s
             return execute_native_matched_int_dense(args);
         }
 #if defined(GGML_GEMMINI_CUDA_CPU_EXACT)
-        if (gemmini_gpu::enabled() && args.weight_format == ggml_gemmini_args_t::weight_format_t::q8_hp1) {
+        if (gemmini_gpu::enabled() && args.weight_format == ggml_gemmini_args_t::weight_format_t::mxint8) {
             if (args.tiled_matmul_type != CPU) return MatMulStatus::unsupported;
             test_detail::observe_backend_dispatch(true);
             return execute_native_matched_int_dense(args, false, true);
@@ -856,7 +856,7 @@ MatMulStatus execute_dense(ggml_gemmini_args_t & args, std::optional<uint64_t> s
             using Format = ggml_gemmini_args_t::weight_format_t;
             switch (args.weight_format) {
             case Format::q8_h2:
-            case Format::q8_hp1:
+            case Format::mxint8:
             case Format::q8_hp2:
                 break;
             case Format::q8_h0:
@@ -1055,16 +1055,11 @@ RouteKey normalize_route(const ggml_gemmini_args_t & args) {
         break;
     case Format::q4_h0:
     case Format::q8_h0:
-    case Format::q16_h0:
         key.weight = WeightRoute::q8_h0;
         break;
-    case Format::q16_h1:
-        key.weight = WeightRoute::affine;
-        break;
-    case Format::q4_hp1:
-    case Format::q8_hp1:
-    case Format::q16_hp1:
-        key.weight = WeightRoute::q8_hp1;
+    case Format::mxint4:
+    case Format::mxint8:
+        key.weight = WeightRoute::mxint8;
         break;
     case Format::q8_h2:
         key.weight = WeightRoute::q8_h2;
@@ -1133,8 +1128,8 @@ const char * weight_route_name(WeightRoute route) {
         return "block_i8";
     case WeightRoute::affine:
         return "affine";
-    case WeightRoute::q8_hp1:
-        return "q8_hp1";
+    case WeightRoute::mxint8:
+        return "mxint8";
     case WeightRoute::q8_h2:
         return "q8_h2";
     case WeightRoute::q8_hp2:
@@ -1326,14 +1321,11 @@ MatMulResult MatMul::run_dense(bool transactional) {
     }
     const auto format          = args().weight_format;
     const bool metadata_weight = format == ggml_gemmini_args_t::weight_format_t::q4_h0 ||
-                                 format == ggml_gemmini_args_t::weight_format_t::q4_hp1 ||
+                                 format == ggml_gemmini_args_t::weight_format_t::mxint4 ||
                                  format == ggml_gemmini_args_t::weight_format_t::q8_h0 ||
-                                 format == ggml_gemmini_args_t::weight_format_t::q8_hp1 ||
+                                 format == ggml_gemmini_args_t::weight_format_t::mxint8 ||
                                  format == ggml_gemmini_args_t::weight_format_t::q8_h2 ||
-                                 format == ggml_gemmini_args_t::weight_format_t::q8_hp2 ||
-                                 format == ggml_gemmini_args_t::weight_format_t::q16_h0 ||
-                                 format == ggml_gemmini_args_t::weight_format_t::q16_h1 ||
-                                 format == ggml_gemmini_args_t::weight_format_t::q16_hp1;
+                                 format == ggml_gemmini_args_t::weight_format_t::q8_hp2;
     if (args().B == nullptr && args().B_fp32 == nullptr && !metadata_weight) {
         return {MatMulStatus::invalid_contract, MatMulCapability::unsupported};
     }
@@ -1349,10 +1341,7 @@ MatMulResult MatMul::run_dense(bool transactional) {
         }
         break;
     case ggml_gemmini_args_t::weight_format_t::q4_h0:
-    case ggml_gemmini_args_t::weight_format_t::q4_hp1:
-    case ggml_gemmini_args_t::weight_format_t::q16_h0:
-    case ggml_gemmini_args_t::weight_format_t::q16_h1:
-    case ggml_gemmini_args_t::weight_format_t::q16_hp1:
+    case ggml_gemmini_args_t::weight_format_t::mxint4:
         if (!args().has_native_matched_width_contract()) {
             return {MatMulStatus::invalid_contract, MatMulCapability::unsupported};
         }
@@ -1362,8 +1351,8 @@ MatMulResult MatMul::run_dense(bool transactional) {
             return {MatMulStatus::invalid_contract, MatMulCapability::unsupported};
         }
         break;
-    case ggml_gemmini_args_t::weight_format_t::q8_hp1:
-        if (!args().has_q8_hp1_contract()) {
+    case ggml_gemmini_args_t::weight_format_t::mxint8:
+        if (!args().has_mxint8_contract()) {
             return {MatMulStatus::invalid_contract, MatMulCapability::unsupported};
         }
         break;

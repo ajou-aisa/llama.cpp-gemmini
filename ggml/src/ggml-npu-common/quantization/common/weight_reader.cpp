@@ -1,5 +1,5 @@
 #include "weight_reader.hpp"
-#include "hp1_scu.hpp"
+#include "mxint_scu.hpp"
 
 #include "../../types/storage.hpp"
 
@@ -75,8 +75,8 @@ bool describe_format(Format format, Route & route, uint8_t & bits) {
         route = Route::H0;
         bits  = 4;
         return true;
-    case Format::q4_hp1:
-        route = Route::HP1;
+    case Format::mxint4:
+        route = Route::MXINT;
         bits  = 4;
         return true;
     case Format::q8_h0:
@@ -87,21 +87,9 @@ bool describe_format(Format format, Route & route, uint8_t & bits) {
         route = Route::H1;
         bits  = 8;
         return true;
-    case Format::q8_hp1:
-        route = Route::HP1;
+    case Format::mxint8:
+        route = Route::MXINT;
         bits  = 8;
-        return true;
-    case Format::q16_h0:
-        route = Route::H0;
-        bits  = 16;
-        return true;
-    case Format::q16_h1:
-        route = Route::H1;
-        bits  = 16;
-        return true;
-    case Format::q16_hp1:
-        route = Route::HP1;
-        bits  = 16;
         return true;
     default:
         return false;
@@ -168,18 +156,12 @@ WeightReaderStatus validate_storage(const npu_matmul_args &     args,
     size_t expected_blocks = 0;
     switch (args.weight_format) {
     case Format::q4_h0:
-    case Format::q4_hp1:
-    case Format::q16_h0:
-    case Format::q16_h1:
-    case Format::q16_hp1:
+    case Format::mxint4:
         if (!args.has_native_matched_width_contract() ||
             !native_extent_covers(args,
                                   args.native_block_count,
-                                  args.weight_format == Format::q4_h0    ? sizeof(block_q4_h0)
-                                  : args.weight_format == Format::q4_hp1 ? sizeof(block_q4_hp1)
-                                  : args.weight_format == Format::q16_h0 ? sizeof(block_q16_h0)
-                                  : args.weight_format == Format::q16_h1 ? sizeof(block_q16_h1)
-                                                                         : sizeof(block_q16_hp1))) {
+                                  args.weight_format == Format::q4_h0 ? sizeof(block_q4_h0)
+                                                                      : sizeof(block_mxint4))) {
             return WeightReaderStatus::InvalidMetadata;
         }
         return WeightReaderStatus::Success;
@@ -200,9 +182,9 @@ WeightReaderStatus validate_storage(const npu_matmul_args &     args,
                    ? WeightReaderStatus::Success
                    : WeightReaderStatus::InvalidMetadata;
 
-    case Format::q8_hp1:
-        if (!wroute::has_q8_hp1_native_contract(args) ||
-            !native_extent_covers(args, args.q8_hp1_block_count, sizeof(block_q8_hp1))) {
+    case Format::mxint8:
+        if (!wroute::has_mxint8_native_contract(args) ||
+            !native_extent_covers(args, args.mxint8_block_count, sizeof(block_mxint8))) {
             return WeightReaderStatus::InvalidMetadata;
         }
         return WeightReaderStatus::Success;
@@ -258,7 +240,7 @@ WeightScaleResult make_h1_scale(uint64_t block_scale, float column_scale) {
     return result;
 }
 
-WeightScaleResult make_hp1_scale(int16_t exponent, float column_scale, ScaleDomain domain) {
+WeightScaleResult make_mxint_scale(int16_t exponent, float column_scale, ScaleDomain domain) {
     if (!finite_float(column_scale))
         return invalid_scale(WeightReaderStatus::InvalidMetadata);
     if (domain == ScaleDomain::FloatingBlock) {
@@ -305,15 +287,6 @@ WeightScaleResult read_scale_unchecked(const npu_matmul_args &     args,
         return args.B_scales == nullptr
                    ? invalid_scale(WeightReaderStatus::InvalidMetadata)
                    : make_h0_scale(args.B_scales[j * args.blocks_K + block_index]);
-    case Format::q16_h0: {
-        const block_q16_h0 * block = native_block(args.q16_h0_blocks,
-                                                  args.native_block_count,
-                                                  args.native_blocks_per_row,
-                                                  j,
-                                                  block_index);
-        return block == nullptr ? invalid_scale(WeightReaderStatus::InvalidMetadata)
-                                : make_h0_scale(ggml_fp16_to_fp32(block->d));
-    }
     case Format::q8_0_unpacked_to_h1: {
         const size_t   index  = j * args.blocks_per_row + block_index;
         const size_t   stripe = args.stripe_J > 1 ? j / args.stripe_J : 0;
@@ -321,43 +294,21 @@ WeightScaleResult read_scale_unchecked(const npu_matmul_args &     args,
         const float    column = args.stripe_J > 1 ? args.s_rf_stripe[stripe] : args.s_rf[j];
         return make_h1_scale(static_cast<uint64_t>(args.c_b[index]) + offset, column);
     }
-    case Format::q16_h1: {
-        const block_q16_h1 * block = native_block(args.q16_h1_blocks,
-                                                  args.native_block_count,
-                                                  args.native_blocks_per_row,
-                                                  j,
-                                                  block_index);
-        if (block == nullptr || !zero_bytes(block->padding, sizeof(block->padding)) ||
-            !zero_bytes(block->tail_padding, sizeof(block->tail_padding))) {
-            return invalid_scale(WeightReaderStatus::InvalidMetadata);
-        }
-        return make_h1_scale(static_cast<uint64_t>(block->c_b) + block->R, block->s_rf);
-    }
-    case Format::q4_hp1: {
-        const block_q4_hp1 * block = native_block(args.q4_hp1_blocks,
+    case Format::mxint4: {
+        const block_mxint4 * block = native_block(args.mxint4_blocks,
                                                   args.native_block_count,
                                                   args.native_blocks_per_row,
                                                   j,
                                                   block_index);
         if (block == nullptr || !zero_bytes(block->padding, sizeof(block->padding)))
             return invalid_scale(WeightReaderStatus::InvalidMetadata);
-        return make_hp1_scale(block->m, block->channel_scale, plan.scale_domain);
+        return make_mxint_scale(block->m, block->channel_scale, plan.scale_domain);
     }
-    case Format::q8_hp1: {
-        const block_q8_hp1 * block = args.q8_hp1_block(j, block_index);
+    case Format::mxint8: {
+        const block_mxint8 * block = args.mxint8_block(j, block_index);
         if (block == nullptr || !zero_bytes(block->padding, sizeof(block->padding)))
             return invalid_scale(WeightReaderStatus::InvalidMetadata);
-        return make_hp1_scale(block->m, block->channel_scale, plan.scale_domain);
-    }
-    case Format::q16_hp1: {
-        const block_q16_hp1 * block = native_block(args.q16_hp1_blocks,
-                                                   args.native_block_count,
-                                                   args.native_blocks_per_row,
-                                                   j,
-                                                   block_index);
-        if (block == nullptr || !zero_bytes(block->padding, sizeof(block->padding)))
-            return invalid_scale(WeightReaderStatus::InvalidMetadata);
-        return make_hp1_scale(block->m, block->channel_scale, plan.scale_domain);
+        return make_mxint_scale(block->m, block->channel_scale, plan.scale_domain);
     }
     default:
         return invalid_scale(WeightReaderStatus::UnsupportedFormat);
@@ -366,40 +317,33 @@ WeightScaleResult read_scale_unchecked(const npu_matmul_args &     args,
 
 } // namespace
 
-Hp1CarrierResult read_hp1_carrier_validated(const npu_matmul_args &     args,
+MxintCarrierResult read_mxint_carrier_validated(const npu_matmul_args &     args,
                                             const wroute::WeightRoutePlan & plan,
                                             size_t                          column,
                                             size_t                          original_block) {
-    Hp1CarrierResult result;
-    if (plan.route != Route::HP1)
+    MxintCarrierResult result;
+    if (plan.route != Route::MXINT)
         return result;
     result.status = WeightReaderStatus::InvalidMetadata;
     if (column >= args.J || plan.scales.block_size != 32 || original_block >= plan.scales.cols)
         return result;
     const auto read = [&](const auto * block) {
         if (block == nullptr || !zero_bytes(block->padding, sizeof(block->padding)) ||
-            !finite_float(block->channel_scale) || !hp1::encode_carrier(block->m, result.carrier))
+            !finite_float(block->channel_scale) || !mxint::encode_carrier(block->m, result.carrier))
             return;
         result.column_scale = block->channel_scale;
         result.status       = WeightReaderStatus::Success;
     };
     switch (args.weight_format) {
-    case Format::q4_hp1:
-        read(native_block(args.q4_hp1_blocks,
+    case Format::mxint4:
+        read(native_block(args.mxint4_blocks,
                           args.native_block_count,
                           args.native_blocks_per_row,
                           column,
                           original_block));
         break;
-    case Format::q8_hp1:
-        read(args.q8_hp1_block(column, original_block));
-        break;
-    case Format::q16_hp1:
-        read(native_block(args.q16_hp1_blocks,
-                          args.native_block_count,
-                          args.native_blocks_per_row,
-                          column,
-                          original_block));
+    case Format::mxint8:
+        read(args.mxint8_block(column, original_block));
         break;
     default:
         result.status = WeightReaderStatus::UnsupportedFormat;
@@ -412,8 +356,8 @@ ColumnScaleResult read_column_scale_validated(const npu_matmul_args &     args,
                                               const wroute::WeightRoutePlan & plan,
                                               size_t                          column,
                                               size_t                          original_block) {
-    if (plan.hp1_carriers) {
-        const auto value = read_hp1_carrier_validated(args, plan, column, original_block);
+    if (plan.mxint_carriers) {
+        const auto value = read_mxint_carrier_validated(args, plan, column, original_block);
         return {value.status, value.column_scale};
     }
     const auto value = read_scale_validated(args, plan, column, original_block);
@@ -430,27 +374,27 @@ WeightReaderStatus validate(const npu_matmul_args &     args,
     if (plan.scales.cols == 0 || plan.scales.block_size != kBlockSize)
         return WeightReaderStatus::InvalidMetadata;
 
-    auto * cache = args.weight_format == Format::q4_hp1 || args.weight_format == Format::q8_hp1
+    auto * cache = args.weight_format == Format::mxint4 || args.weight_format == Format::mxint8
                       ? args.weight_validation.get() : nullptr;
     std::unique_lock<std::mutex> lock;
     npu_matmul_args::WeightValidation::Key key{};
     if (cache) {
-        const bool q4 = args.weight_format == Format::q4_hp1;
-        key = std::make_tuple(reinterpret_cast<uintptr_t>(q4 ? static_cast<const void *>(args.q4_hp1_blocks)
-                                 : static_cast<const void *>(args.q8_hp1_blocks)),
+        const bool q4 = args.weight_format == Format::mxint4;
+        key = std::make_tuple(reinterpret_cast<uintptr_t>(q4 ? static_cast<const void *>(args.mxint4_blocks)
+                                 : static_cast<const void *>(args.mxint8_blocks)),
                               args.J,args.K,
-                              q4 ? args.native_blocks_per_row : args.q8_hp1_blocks_per_row,
-                              q4 ? args.native_block_count : args.q8_hp1_block_count,
+                              q4 ? args.native_blocks_per_row : args.mxint8_blocks_per_row,
+                              q4 ? args.native_block_count : args.mxint8_block_count,
                               args.native_weight_bytes,plan.scales.cols,int(args.weight_format),
-                              int(plan.scale_domain),plan.hp1_carriers);
+                              int(plan.scale_domain),plan.mxint_carriers);
         lock = std::unique_lock<std::mutex>(cache->mutex);
         if (cache->accepted.count(key)) return WeightReaderStatus::Success;
     }
 
     for (size_t j = 0; j < args.J; ++j) {
         for (size_t block = 0; block < plan.scales.cols; ++block) {
-            if (plan.hp1_carriers) {
-                const auto carrier = read_hp1_carrier_validated(args, plan, j, block);
+            if (plan.mxint_carriers) {
+                const auto carrier = read_mxint_carrier_validated(args, plan, j, block);
                 if (!carrier.ok())
                     return carrier.status;
             } else {
@@ -500,8 +444,8 @@ WeightCodeResult read_code_validated(const npu_matmul_args &     args,
             result.status = WeightReaderStatus::InvalidMetadata;
         break;
     }
-    case Format::q4_hp1: {
-        const block_q4_hp1 * block = native_block(args.q4_hp1_blocks,
+    case Format::mxint4: {
+        const block_mxint4 * block = native_block(args.mxint4_blocks,
                                                   args.native_block_count,
                                                   args.native_blocks_per_row,
                                                   j,
@@ -536,44 +480,8 @@ WeightCodeResult read_code_validated(const npu_matmul_args &     args,
         result.value        = reinterpret_cast<const int8_t *>(args.B)[offset];
         break;
     }
-    case Format::q8_hp1: {
-        const block_q8_hp1 * block = args.q8_hp1_block(j, block_index);
-        if (block != nullptr)
-            result.value = block->qs[local_index];
-        else
-            result.status = WeightReaderStatus::InvalidMetadata;
-        break;
-    }
-    case Format::q16_h0: {
-        const block_q16_h0 * block = native_block(args.q16_h0_blocks,
-                                                  args.native_block_count,
-                                                  args.native_blocks_per_row,
-                                                  j,
-                                                  block_index);
-        if (block != nullptr)
-            result.value = block->qs[local_index];
-        else
-            result.status = WeightReaderStatus::InvalidMetadata;
-        break;
-    }
-    case Format::q16_h1: {
-        const block_q16_h1 * block = native_block(args.q16_h1_blocks,
-                                                  args.native_block_count,
-                                                  args.native_blocks_per_row,
-                                                  j,
-                                                  block_index);
-        if (block != nullptr)
-            result.value = block->qs[local_index];
-        else
-            result.status = WeightReaderStatus::InvalidMetadata;
-        break;
-    }
-    case Format::q16_hp1: {
-        const block_q16_hp1 * block = native_block(args.q16_hp1_blocks,
-                                                   args.native_block_count,
-                                                   args.native_blocks_per_row,
-                                                   j,
-                                                   block_index);
+    case Format::mxint8: {
+        const block_mxint8 * block = args.mxint8_block(j, block_index);
         if (block != nullptr)
             result.value = block->qs[local_index];
         else
@@ -635,34 +543,18 @@ WeightReaderStatus read_code_tile_validated(const npu_matmul_args &     args,
         address_resolutions = resolutions;
         return WeightReaderStatus::Success;
     };
-    if (plan.route == Route::H1 || plan.route == Route::HP1) {
+    if (plan.route == Route::H1 || plan.route == Route::MXINT) {
         switch (args.weight_format) {
-        case Format::q4_hp1:
+        case Format::mxint4:
             return gather([&](size_t j) {
-                return native_block(args.q4_hp1_blocks,
+                return native_block(args.mxint4_blocks,
                                     args.native_block_count,
                                     args.native_blocks_per_row,
                                     j,
                                     block_index);
             });
-        case Format::q8_hp1:
-            return gather([&](size_t j) { return args.q8_hp1_block(j, block_index); });
-        case Format::q16_h1:
-            return gather([&](size_t j) {
-                return native_block(args.q16_h1_blocks,
-                                    args.native_block_count,
-                                    args.native_blocks_per_row,
-                                    j,
-                                    block_index);
-            });
-        case Format::q16_hp1:
-            return gather([&](size_t j) {
-                return native_block(args.q16_hp1_blocks,
-                                    args.native_block_count,
-                                    args.native_blocks_per_row,
-                                    j,
-                                    block_index);
-            });
+        case Format::mxint8:
+            return gather([&](size_t j) { return args.mxint8_block(j, block_index); });
         default:
             break;
         }

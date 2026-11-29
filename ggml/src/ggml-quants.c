@@ -38,20 +38,6 @@ static inline float npu_ldexp_fast_pos(float x, int m) {
 
 #define UNUSED GGML_UNUSED
 
-static void quantize_h1_scale_range(float min_s, float max_s, float * s_rf, uint16_t * R) {
-    *s_rf = 0.0f;
-    *R = 0;
-    if (max_s > min_s) {
-        const float range_step = (max_s - min_s) / 255.0f;
-        const float offset_step = min_s / 65535.0f;
-        *s_rf = MAX(range_step, offset_step);
-        const double r = round((double) min_s / (double) *s_rf);
-        *R = (uint16_t) MIN(65535.0, MAX(0.0, r));
-    } else if (min_s > 0.0f) {
-        *s_rf = min_s;
-        *R = 1;
-    }
-}
 
 // reference implementation for deterministic creation of model files
 void quantize_row_q4_0_ref(const float * GGML_RESTRICT x, block_q4_0 * GGML_RESTRICT y, int64_t k) {
@@ -92,8 +78,8 @@ void quantize_row_q4_0_ref(const float * GGML_RESTRICT x, block_q4_0 * GGML_REST
 }
 
 // Block32 MXINT scale rule: theta = ilogb(amax) - rho, rho = n - 2.
-// MXINT4: rho = 2 (MXINT8 uses 6, Q16_HP1 uses 14; same table in src/llama-quant.cpp).
-static inline int q4_hp1_block_exponent(float amax) {
+// MXINT4: rho = 2 (MXINT8 uses 6; same table in src/llama-quant.cpp).
+static inline int mxint4_block_exponent(float amax) {
     return ilogbf(amax) - 2;
 }
 
@@ -107,7 +93,7 @@ static inline int mxint_round_to_even(float x) {
     return x < 0.0f ? -rounded : rounded;
 }
 
-static bool quantize_q4_hp1_input_valid(const float * x, int64_t k) {
+static bool quantize_mxint4_input_valid(const float * x, int64_t k) {
     for (int64_t i = 0; i < k; ++i) {
         if (!isfinite(x[i])) {
             return false;
@@ -120,15 +106,15 @@ static bool quantize_q4_hp1_input_valid(const float * x, int64_t k) {
         for (int j = 0; j < QK4_HP; ++j) {
             amax = MAX(amax, fabsf(x[i*QK4_HP + j]));
         }
-        if (amax > 0.0f && ldexpf(1.0f, q4_hp1_block_exponent(amax)) == 0.0f) {
+        if (amax > 0.0f && ldexpf(1.0f, mxint4_block_exponent(amax)) == 0.0f) {
             return false;
         }
     }
     return true;
 }
 
-bool quantize_row_q4_hp1_ref(const float * GGML_RESTRICT x, block_q4_hp1 * GGML_RESTRICT y, int64_t k) {
-    if (x == NULL || y == NULL || k <= 0 || k % QK4_HP != 0 || !quantize_q4_hp1_input_valid(x, k)) {
+bool quantize_row_mxint4_ref(const float * GGML_RESTRICT x, block_mxint4 * GGML_RESTRICT y, int64_t k) {
+    if (x == NULL || y == NULL || k <= 0 || k % QK4_HP != 0 || !quantize_mxint4_input_valid(x, k)) {
         return false;
     }
 
@@ -141,7 +127,7 @@ bool quantize_row_q4_hp1_ref(const float * GGML_RESTRICT x, block_q4_hp1 * GGML_
             amax = MAX(amax, fabsf(x[i*QK4_HP + j]));
         }
         if (amax > 0.0f) {
-            const float block_scale = ldexpf(1.0f, q4_hp1_block_exponent(amax));
+            const float block_scale = ldexpf(1.0f, mxint4_block_exponent(amax));
             channel_scale = channel_set ? MIN(channel_scale, block_scale) : block_scale;
             channel_set = true;
         }
@@ -160,7 +146,7 @@ bool quantize_row_q4_hp1_ref(const float * GGML_RESTRICT x, block_q4_hp1 * GGML_
             continue;
         }
 
-        const int block_exponent = q4_hp1_block_exponent(amax);
+        const int block_exponent = mxint4_block_exponent(amax);
         const float block_scale = ldexpf(1.0f, block_exponent);
         y[i].m = (int16_t) (block_exponent - channel_exponent);
         for (int j = 0; j < QK4_HP/2; ++j) {
@@ -323,25 +309,6 @@ void quantize_row_q8_0_ref(const float * GGML_RESTRICT x, block_q8_0 * GGML_REST
     }
 }
 
-void quantize_row_q16_0_ref(const float * GGML_RESTRICT x, block_q16_0 * GGML_RESTRICT y, int64_t k) {
-    assert(k % QK16_0 == 0);
-    const int nb = k / QK16_0;
-
-    for (int i = 0; i < nb; ++i) {
-        float amax = 0.0f;
-        for (int j = 0; j < QK16_0; ++j) {
-            amax = MAX(amax, fabsf(x[i*QK16_0 + j]));
-        }
-
-        const float d = amax / 32767.0f;
-        const float id = d ? 1.0f/d : 0.0f;
-        y[i].d = GGML_FP32_TO_FP16(d);
-        for (int j = 0; j < QK16_0; ++j) {
-            const int q = (int) roundf(x[i*QK16_0 + j] * id);
-            y[i].qs[j] = (int16_t) MIN(32767, MAX(-32767, q));
-        }
-    }
-}
 
 void quantize_row_q8_channel_ref(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     float amax = 0.0f;
@@ -359,48 +326,6 @@ void quantize_row_q8_channel_ref(const float * GGML_RESTRICT x, void * GGML_REST
     }
 }
 
-void quantize_row_q16_h1_ref(const float * GGML_RESTRICT x, block_q16_h1 * GGML_RESTRICT y, int64_t k) {
-    assert(k % QK16_0 == 0);
-
-    const int nb = k / QK16_0;
-    float min_s = FLT_MAX;
-    float max_s = 0.0f;
-
-    for (int i = 0; i < nb; ++i) {
-        float amax = 0.0f;
-        for (int j = 0; j < QK16_0; ++j) {
-            amax = MAX(amax, fabsf(x[i*QK16_0 + j]));
-        }
-
-        const float d = amax / 32767.0f;
-        const float id = d ? 1.0f/d : 0.0f;
-        const float s = GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(d));
-
-        memset(&y[i], 0, sizeof(y[i]));
-        for (int j = 0; j < QK16_0; ++j) {
-            const int q = (int) roundf(x[i*QK16_0 + j] * id);
-            y[i].qs[j] = (int16_t) MIN(32767, MAX(-32767, q));
-        }
-        y[i].s_rf = s;
-
-        min_s = MIN(min_s, s);
-        max_s = MAX(max_s, s);
-    }
-
-    float s_rf;
-    uint16_t R;
-    quantize_h1_scale_range(min_s, max_s, &s_rf, &R);
-
-    for (int i = 0; i < nb; ++i) {
-        const float s = y[i].s_rf;
-        y[i].s_rf = s_rf;
-        y[i].R = R;
-        if (s_rf > 0.0f) {
-            const int c_b = (int) round((double) s / (double) s_rf) - R;
-            y[i].c_b = (uint8_t) MIN(255, MAX(0, c_b));
-        }
-    }
-}
 
 void quantize_row_q8_h2_ref(const float * GGML_RESTRICT x, block_q8_h2 * GGML_RESTRICT y, int64_t k) {
     assert(k % QK8_H2 == 0);
@@ -438,7 +363,7 @@ void quantize_row_q8_h2_ref(const float * GGML_RESTRICT x, block_q8_h2 * GGML_RE
     }
 }
 
-static bool quantize_q8_hp1_input_valid(const float * x, int64_t k) {
+static bool quantize_mxint8_input_valid(const float * x, int64_t k) {
     for (int64_t i = 0; i < k; ++i) {
         if (!isfinite(x[i])) {
             return false;
@@ -472,28 +397,9 @@ static bool quantize_q8_hp2_input_valid(const float * x, int64_t k) {
     return amax == 0.0f || ldexpf(1.0f, ilogbf(amax) - 14) != 0.0f;
 }
 
-static bool quantize_q16_hp1_input_valid(const float * x, int64_t k) {
-    for (int64_t i = 0; i < k; ++i) {
-        if (!isfinite(x[i])) {
-            return false;
-        }
-    }
 
-    const int nb = k / QK16_HP;
-    for (int i = 0; i < nb; ++i) {
-        float amax = 0.0f;
-        for (int j = 0; j < QK16_HP; ++j) {
-            amax = MAX(amax, fabsf(x[i*QK16_HP + j]));
-        }
-        if (amax > 0.0f && ldexpf(1.0f, ilogbf(amax) - 14) == 0.0f) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool quantize_row_q8_hp1_ref(const float * GGML_RESTRICT x, block_q8_hp1 * GGML_RESTRICT y, int64_t k) {
-    if (x == NULL || y == NULL || k <= 0 || k % QK8_HP != 0 || !quantize_q8_hp1_input_valid(x, k)) {
+bool quantize_row_mxint8_ref(const float * GGML_RESTRICT x, block_mxint8 * GGML_RESTRICT y, int64_t k) {
+    if (x == NULL || y == NULL || k <= 0 || k % QK8_HP != 0 || !quantize_mxint8_input_valid(x, k)) {
         return false;
     }
 
@@ -538,49 +444,6 @@ bool quantize_row_q8_hp1_ref(const float * GGML_RESTRICT x, block_q8_hp1 * GGML_
     return true;
 }
 
-bool quantize_row_q16_hp1_ref(const float * GGML_RESTRICT x, block_q16_hp1 * GGML_RESTRICT y, int64_t k) {
-    if (x == NULL || y == NULL || k <= 0 || k % QK16_HP != 0 || !quantize_q16_hp1_input_valid(x, k)) {
-        return false;
-    }
-
-    const int nb = k / QK16_HP;
-    float channel_scale = 0.0f;
-    bool channel_set = false;
-    for (int i = 0; i < nb; ++i) {
-        float amax = 0.0f;
-        for (int j = 0; j < QK16_HP; ++j) {
-            amax = MAX(amax, fabsf(x[i*QK16_HP + j]));
-        }
-        if (amax > 0.0f) {
-            const float block_scale = ldexpf(1.0f, ilogbf(amax) - 14);
-            channel_scale = channel_set ? MIN(channel_scale, block_scale) : block_scale;
-            channel_set = true;
-        }
-    }
-
-    memset(y, 0, (size_t) nb * sizeof(*y));
-    const int channel_exponent = channel_set ? ilogbf(channel_scale) : 0;
-    for (int i = 0; i < nb; ++i) {
-        float amax = 0.0f;
-        for (int j = 0; j < QK16_HP; ++j) {
-            amax = MAX(amax, fabsf(x[i*QK16_HP + j]));
-        }
-        y[i].channel_scale = channel_scale;
-        if (amax == 0.0f) {
-            y[i].m = INT16_MIN;
-            continue;
-        }
-
-        const int block_exponent = ilogbf(amax) - 14;
-        const float block_scale = ldexpf(1.0f, block_exponent);
-        y[i].m = (int16_t) (block_exponent - channel_exponent);
-        for (int j = 0; j < QK16_HP; ++j) {
-            const int q = (int) roundf(x[i*QK16_HP + j] / block_scale);
-            y[i].qs[j] = (int16_t) MIN(32767, MAX(-32767, q));
-        }
-    }
-    return true;
-}
 
 bool quantize_row_q8_hp2_ref(const float * GGML_RESTRICT x, block_q8_hp2 * GGML_RESTRICT y, int64_t k) {
     if (x == NULL || y == NULL || k <= 0 || k % QK8_HP != 0 || !quantize_q8_hp2_input_valid(x, k)) {
@@ -619,11 +482,11 @@ bool quantize_row_q8_hp2_ref(const float * GGML_RESTRICT x, block_q8_hp2 * GGML_
     return true;
 }
 
-void dequantize_row_q8_hp1(const block_q8_hp1 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+void dequantize_row_mxint8(const block_mxint8 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     assert(k % QK8_HP == 0);
     const int nb = k / QK8_HP;
     for (int i = 0; i < nb; ++i) {
-        const block_q8_hp1 * block = &x[i];
+        const block_mxint8 * block = &x[i];
         const float scale = block->m == INT16_MIN ? 0.0f : ldexpf(block->channel_scale, block->m);
         for (int j = 0; j < QK8_HP; ++j) {
             y[i*QK8_HP + j] = block->qs[j] * scale;
@@ -631,16 +494,6 @@ void dequantize_row_q8_hp1(const block_q8_hp1 * GGML_RESTRICT x, float * GGML_RE
     }
 }
 
-void dequantize_row_q16_hp1(const block_q16_hp1 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
-    assert(k % QK16_HP == 0);
-    const int nb = k / QK16_HP;
-    for (int i = 0; i < nb; ++i) {
-        const float scale = x[i].m == INT16_MIN ? 0.0f : ldexpf(x[i].channel_scale, x[i].m);
-        for (int j = 0; j < QK16_HP; ++j) {
-            y[i*QK16_HP + j] = x[i].qs[j] * scale;
-        }
-    }
-}
 
 void dequantize_row_q8_hp2(const block_q8_hp2 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     assert(k % QK8_HP == 0);
@@ -719,7 +572,7 @@ void dequantize_row_q4_0(const block_q4_0 * GGML_RESTRICT x, float * GGML_RESTRI
     }
 }
 
-void dequantize_row_q4_hp1(const block_q4_hp1 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+void dequantize_row_mxint4(const block_mxint4 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     assert(k % QK4_HP == 0);
 
     const int nb = k / QK4_HP;
@@ -824,29 +677,7 @@ void dequantize_row_q8_0(const block_q8_0 * GGML_RESTRICT x, float * GGML_RESTRI
     }
 }
 
-void dequantize_row_q16_0(const block_q16_0 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
-    assert(k % QK16_0 == 0);
 
-    const int nb = k / QK16_0;
-    for (int i = 0; i < nb; ++i) {
-        const float d = GGML_FP16_TO_FP32(x[i].d);
-        for (int j = 0; j < QK16_0; ++j) {
-            y[i*QK16_0 + j] = x[i].qs[j] * d;
-        }
-    }
-}
-
-void dequantize_row_q16_h1(const block_q16_h1 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
-    assert(k % QK16_0 == 0);
-
-    const int nb = k / QK16_0;
-    for (int i = 0; i < nb; ++i) {
-        const float d = x[i].s_rf * (x[i].c_b + x[i].R);
-        for (int j = 0; j < QK16_0; ++j) {
-            y[i*QK16_0 + j] = x[i].qs[j] * d;
-        }
-    }
-}
 
 void dequantize_row_q8_h2(const block_q8_h2 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
     assert(k % QK8_H2 == 0);
@@ -2358,13 +2189,13 @@ size_t quantize_q4_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, 
     return nrow * row_size;
 }
 
-size_t quantize_q4_hp1(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+size_t quantize_mxint4(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
     (void) quant_weights;
     if (src == NULL || dst == NULL || nrow <= 0 || n_per_row <= 0 || n_per_row % QK4_HP != 0) {
         return 0;
     }
     for (int64_t row = 0; row < nrow; ++row) {
-        if (!quantize_q4_hp1_input_valid(src + row*n_per_row, n_per_row)) {
+        if (!quantize_mxint4_input_valid(src + row*n_per_row, n_per_row)) {
             return 0;
         }
     }
@@ -2372,7 +2203,7 @@ size_t quantize_q4_hp1(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst
     const size_t row_size = ggml_row_size(GGML_TYPE_MXINT4, n_per_row);
     char * qrow = (char *) dst;
     for (int64_t row = 0; row < nrow; ++row) {
-        if (!quantize_row_q4_hp1_ref(src + row*n_per_row, (block_q4_hp1 *) qrow, n_per_row)) {
+        if (!quantize_row_mxint4_ref(src + row*n_per_row, (block_mxint4 *) qrow, n_per_row)) {
             return 0;
         }
         qrow += row_size;
@@ -2577,13 +2408,13 @@ size_t quantize_q8_h2(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst,
     return nrow * row_size;
 }
 
-size_t quantize_q8_hp1(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+size_t quantize_mxint8(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
     (void) quant_weights;
     if (src == NULL || dst == NULL || nrow <= 0 || n_per_row <= 0 || n_per_row % QK8_HP != 0) {
         return 0;
     }
     for (int64_t row = 0; row < nrow; ++row) {
-        if (!quantize_q8_hp1_input_valid(src + row*n_per_row, n_per_row)) {
+        if (!quantize_mxint8_input_valid(src + row*n_per_row, n_per_row)) {
             return 0;
         }
     }
@@ -2591,7 +2422,7 @@ size_t quantize_q8_hp1(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst
     const size_t row_size = ggml_row_size(GGML_TYPE_MXINT8, n_per_row);
     char * qrow = (char *) dst;
     for (int64_t row = 0; row < nrow; ++row) {
-        if (!quantize_row_q8_hp1_ref(src + row*n_per_row, (block_q8_hp1 *) qrow, n_per_row)) {
+        if (!quantize_row_mxint8_ref(src + row*n_per_row, (block_mxint8 *) qrow, n_per_row)) {
             return 0;
         }
         qrow += row_size;
@@ -2599,77 +2430,6 @@ size_t quantize_q8_hp1(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst
     return nrow * row_size;
 }
 
-size_t quantize_q8_hp2(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
-    (void) quant_weights;
-    if (src == NULL || dst == NULL || nrow <= 0 || n_per_row <= 0 || n_per_row % QK8_HP != 0) {
-        return 0;
-    }
-    for (int64_t row = 0; row < nrow; ++row) {
-        if (!quantize_q8_hp2_input_valid(src + row*n_per_row, n_per_row)) {
-            return 0;
-        }
-    }
-
-    const size_t row_size = ggml_row_size(GGML_TYPE_Q8_HP2, n_per_row);
-    char * qrow = (char *) dst;
-    for (int64_t row = 0; row < nrow; ++row) {
-        if (!quantize_row_q8_hp2_ref(src + row*n_per_row, (block_q8_hp2 *) qrow, n_per_row)) {
-            return 0;
-        }
-        qrow += row_size;
-    }
-    return nrow * row_size;
-}
-
-size_t quantize_q16_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
-    (void) quant_weights;
-    assert(n_per_row % QK16_0 == 0);
-
-    const size_t row_size = ggml_row_size(GGML_TYPE_Q16_0, n_per_row);
-    char * qrow = (char *) dst;
-    for (int64_t row = 0; row < nrow; ++row) {
-        quantize_row_q16_0_ref(src, (block_q16_0 *) qrow, n_per_row);
-        src += n_per_row;
-        qrow += row_size;
-    }
-    return nrow * row_size;
-}
-
-size_t quantize_q16_h1(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
-    (void) quant_weights;
-    assert(n_per_row % QK16_0 == 0);
-
-    const size_t row_size = ggml_row_size(GGML_TYPE_Q16_H1, n_per_row);
-    char * qrow = (char *) dst;
-    for (int64_t row = 0; row < nrow; ++row) {
-        quantize_row_q16_h1_ref(src, (block_q16_h1 *) qrow, n_per_row);
-        src += n_per_row;
-        qrow += row_size;
-    }
-    return nrow * row_size;
-}
-
-size_t quantize_q16_hp1(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
-    (void) quant_weights;
-    if (src == NULL || dst == NULL || nrow <= 0 || n_per_row <= 0 || n_per_row % QK16_HP != 0) {
-        return 0;
-    }
-    for (int64_t row = 0; row < nrow; ++row) {
-        if (!quantize_q16_hp1_input_valid(src + row*n_per_row, n_per_row)) {
-            return 0;
-        }
-    }
-
-    const size_t row_size = ggml_row_size(GGML_TYPE_Q16_HP1, n_per_row);
-    char * qrow = (char *) dst;
-    for (int64_t row = 0; row < nrow; ++row) {
-        if (!quantize_row_q16_hp1_ref(src + row*n_per_row, (block_q16_hp1 *) qrow, n_per_row)) {
-            return 0;
-        }
-        qrow += row_size;
-    }
-    return nrow * row_size;
-}
 
 // ====================== Ternary (de)-quantization (BitNet b1.58 and TriLMs)
 
@@ -5660,8 +5420,7 @@ static bool validate_q8_hp_block(
     }
 
     if (channel_scale == 0.0f ||
-        (type == GGML_TYPE_MXINT8 && m < 0) ||
-        (type == GGML_TYPE_Q8_HP2 && (m < -6 || m > 8))) {
+        (type == GGML_TYPE_MXINT8 && m < 0)) {
         fprintf(stderr, "ggml_validate_row_data: invalid signed m at block %zu\n", i);
         return false;
     }
@@ -5840,7 +5599,7 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
             } break;
         case GGML_TYPE_MXINT4:
             {
-                const block_q4_hp1 * q = (const block_q4_hp1 *) data;
+                const block_mxint4 * q = (const block_mxint4 *) data;
                 for (size_t i = 0; i < nb; ++i) {
                     if (!validate_float(q[i].channel_scale, i) || signbit(q[i].channel_scale)) {
                         return false;
@@ -5876,14 +5635,8 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
             {
                 // Ponytail: per-call validation intentionally skipped — the upstream
                 // loader already produced and cached OK weights; re-validating per
-                // mul-mat was the leading cost of HP1/HP2 vs H1/H2. NaN perplexity
+                // mul-mat was the leading cost of MXINT/HP2 vs H1/H2. NaN perplexity
                 // is independent of this gate and tracked separately.
-                (void) data;
-                (void) nb;
-            } break;
-        case GGML_TYPE_Q8_HP2:
-            {
-                // Ponytail: same as MXINT8 — see comment above.
                 (void) data;
                 (void) nb;
             } break;
@@ -5903,30 +5656,8 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
 
                 const int8_t * q = (const int8_t *) data + sizeof(float);
                 for (size_t i = 0; i < nbytes - sizeof(float); ++i) {
-                    if (q[i] < -127 || q[i] > 127 || (scale == 0.0f && q[i] != 0)) {
+                    if (q[i] < -127 || (scale == 0.0f && q[i] != 0)) {
                         fprintf(stderr, "%s: invalid Q8_CHANNEL row payload at index %zu\n", __func__, i);
-                        return false;
-                    }
-                }
-            } break;
-        case GGML_TYPE_Q16_0:
-            {
-                VALIDATE_ROW_DATA_D_F16_IMPL(block_q16_0, data, nb);
-            } break;
-        case GGML_TYPE_Q16_H1:
-            {
-                const block_q16_h1 * q = (const block_q16_h1 *) data;
-                for (size_t i = 0; i < nb; ++i) {
-                    if (!validate_float(q[i].s_rf, i)) {
-                        return false;
-                    }
-                }
-            } break;
-        case GGML_TYPE_Q16_HP1:
-            {
-                const block_q16_hp1 * q = (const block_q16_hp1 *) data;
-                for (size_t i = 0; i < nb; ++i) {
-                    if (!validate_float(q[i].channel_scale, i) || signbit(q[i].channel_scale)) {
                         return false;
                     }
                 }

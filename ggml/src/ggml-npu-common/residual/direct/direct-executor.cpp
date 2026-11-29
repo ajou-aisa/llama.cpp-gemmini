@@ -8,7 +8,7 @@
 #include "../../quantization/common/weight_route.hpp"
 #if defined(GGML_GEMMINI_CUDA_CPU_EXACT)
 #include "../../evaluation/cuda-exact/ggml-cuda-cpu-exact.h"
-#include "../../evaluation/cuda-exact/ggml-cuda-hp1-scu.h"
+#include "../../evaluation/cuda-exact/ggml-cuda-mxint-scu.h"
 #endif
 #include "../../profiling/include/npu/cpu-timing.h"
 #include "../../profiling/include/npu/log.h"
@@ -186,7 +186,7 @@ bool dense_route_is_addressable(const wroute::WeightRoutePlan & plan,
 
 bool uses_reader_scale(const wroute::WeightRoutePlan & plan) {
     return plan.route == wroute::WeightRouteKind::H0 || plan.route == wroute::WeightRouteKind::H1 ||
-           plan.route == wroute::WeightRouteKind::HP1;
+           plan.route == wroute::WeightRouteKind::MXINT;
 }
 
 bool finite_double(double value) {
@@ -259,12 +259,12 @@ rmd::RmdStatus execute_direct_stripe(const npu_matmul_args & args,
     const bool native_q8_route = plan.native_weight_blocks &&
         plan.weight_bits == 8 &&
         (plan.route == wroute::WeightRouteKind::H1 ||
-          plan.route == wroute::WeightRouteKind::HP1);
+          plan.route == wroute::WeightRouteKind::MXINT);
     bool gather_native_codes = false;
 #if defined(GGML_GEMMINI_CUDA_CPU_EXACT)
     gather_native_codes = ggml_cuda_cpu_exact_int_enabled() && NPU_D >= kJTile &&
         plan.native_weight_blocks && (plan.weight_bits == 4 || plan.weight_bits == 8) &&
-        (plan.route == wroute::WeightRouteKind::H1 || plan.route == wroute::WeightRouteKind::HP1);
+        (plan.route == wroute::WeightRouteKind::H1 || plan.route == wroute::WeightRouteKind::MXINT);
 #endif
 
     size_t output_count = 0;
@@ -304,9 +304,9 @@ rmd::RmdStatus execute_direct_stripe(const npu_matmul_args & args,
 
 #if defined(GGML_GEMMINI_CUDA_CPU_EXACT)
     if (ggml_cuda_cpu_exact_int_enabled() && !fully_scaled && plan.native_weight_blocks &&
-        plan.route == wroute::WeightRouteKind::HP1 && (plan.weight_bits == 4 || plan.weight_bits == 8) &&
+        plan.route == wroute::WeightRouteKind::MXINT && (plan.weight_bits == 4 || plan.weight_bits == 8) &&
         args.K % 32 == 0) {
-        const size_t stride = plan.weight_bits == 4 ? args.native_blocks_per_row : args.q8_hp1_blocks_per_row;
+        const size_t stride = plan.weight_bits == 4 ? args.native_blocks_per_row : args.mxint8_blocks_per_row;
         if (stride != args.K / 32 || payload.events.size() > UINT32_MAX ||
             payload.row_count >= UINT32_MAX || payload.logical_k > UINT32_MAX)
             return rmd::RmdStatus::invalid_arguments;
@@ -321,14 +321,14 @@ rmd::RmdStatus execute_direct_stripe(const npu_matmul_args & args,
             }
             for (size_t row = 1; row < row_offsets.size(); ++row) row_offsets[row] += row_offsets[row-1];
         } catch (const std::bad_alloc &) { return rmd::RmdStatus::allocation_failure; }
-        const void * weights = plan.weight_bits == 4 ? static_cast<const void *>(args.q4_hp1_blocks)
-                                                     : static_cast<const void *>(args.q8_hp1_blocks);
+        const void * weights = plan.weight_bits == 4 ? static_cast<const void *>(args.mxint4_blocks)
+                                                     : static_cast<const void *>(args.mxint8_blocks);
         const size_t weight_bytes = plan.weight_bits == 4 ? args.native_weight_bytes
-                                                         : args.q8_hp1_block_count * sizeof(block_q8_hp1);
+                                                         : args.mxint8_block_count * sizeof(block_mxint8);
 #if defined(GGML_GEMMINI_CUDA_CPU_EXACT)
-        const auto residual_function = ggml_hp1_scu_enabled() ? ggml_cuda_hp1_scu_residual : ggml_cuda_cpu_exact_hp1_residual;
+        const auto residual_function = ggml_mxint_scu_enabled() ? ggml_cuda_mxint_scu_residual : ggml_cuda_cpu_exact_mxint_residual;
 #else
-        const auto residual_function = ggml_cuda_cpu_exact_hp1_residual;
+        const auto residual_function = ggml_cuda_cpu_exact_mxint_residual;
 #endif
         const auto status = residual_function(weights,weight_bytes,plan.weight_bits,
             payload.row_count,payload.logical_j,payload.logical_k,row_offsets.data(),events.data(),events.size(),

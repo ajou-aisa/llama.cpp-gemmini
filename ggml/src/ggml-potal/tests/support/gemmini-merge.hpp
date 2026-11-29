@@ -1,10 +1,10 @@
 #pragma once
 
 // The Gemmini checked merge the stripe pipeline ran before
-// residual::merge_prepared_hp1 (host tests and potal-residual-merge-bench):
+// residual::merge_prepared_mxint (host tests and potal-residual-merge-bench):
 // rmd::detail::merge_rmd_correction_with_metadata on a merge view of the
 // node's arguments, with an ExSIA Meta holding the stripe's theta only. Every
-// call resolves the HP1 route plan, which runs wreader::validate() over the
+// call resolves the MXINT route plan, which runs wreader::validate() over the
 // whole weight, and reads every block's column scale: the bitwise reference
 // and the "before" of the prepared merge.
 
@@ -23,7 +23,7 @@
 namespace potal_test {
 
 // The fields of args a residual merge reads, and nothing the activation
-// quantizer writes: I/J/K, the Q8_HP1 weight view, the layer identity, the
+// quantizer writes: I/J/K, the MXINT8 weight view, the layer identity, the
 // tile geometry and the residual route; f_out = out (row stride out_stride,
 // column stride 1). No activation buffer, no metadata, no stripe sink.
 inline void init_merge_args(const npu_matmul_args & args, float * out, size_t out_stride,
@@ -35,9 +35,9 @@ inline void init_merge_args(const npu_matmul_args & args, float * out, size_t ou
     merge.sC                         = args.sC;
     merge.residual_route             = args.residual_route;
     merge.weight_format              = args.weight_format;
-    merge.q8_hp1_blocks              = args.q8_hp1_blocks;
-    merge.q8_hp1_blocks_per_row      = args.q8_hp1_blocks_per_row;
-    merge.q8_hp1_block_count         = args.q8_hp1_block_count;
+    merge.mxint8_blocks              = args.mxint8_blocks;
+    merge.mxint8_blocks_per_row      = args.mxint8_blocks_per_row;
+    merge.mxint8_block_count         = args.mxint8_block_count;
     merge.native_weight_bytes        = args.native_weight_bytes;
     merge.block_size_k               = args.block_size_k;
     merge.f_out                      = out;

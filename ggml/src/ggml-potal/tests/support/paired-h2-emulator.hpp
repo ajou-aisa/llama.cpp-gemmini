@@ -10,6 +10,9 @@
 // semantics; it models no RTL timing or concurrency.
 
 #include "potal.h"
+#ifdef POTAL_W4A4
+#include "potal-int4.h"
+#endif
 #include "potal_hw_params.h"
 #include "support/hw-trace-model.hpp"
 #include "support/potal-emulator.hpp"
@@ -338,6 +341,9 @@ struct h2_emulator {
     // Arithmetic is synchronous; completion observations are deliberately not.
     // These leases prove command/source lifecycle only, never physical overlap.
     void borrow(uint32_t pair, uint64_t address, size_t rows, size_t cols, size_t stride) {
+#ifdef POTAL_W4A4
+        cols = potal_int4_row_bytes(cols);
+#endif
         borrowed_matrix m{reinterpret_cast<const int8_t *>(uintptr_t(address)), rows, cols, stride, {}};
         m.bytes.reserve(rows * cols);
         for (size_t r = 0; r < rows; ++r)
@@ -443,7 +449,11 @@ struct h2_emulator {
             I != 1 || !J || !K || bounds_rs2 >> 48 || bounds_rs1 != uint64_t(pad_j) << 16 ||
             pad_j >= D || a_dram || d_dram || c_dram || a_stride || d_stride || c_stride_elems ||
             !b_dram || b_dram % D || b_stride < columns - pad_j ||
+#ifdef POTAL_W4A4
+            footprint > POTAL_HW_BANK_ROWS || ld_config[1] != canonical_ld || ld_stride[1] != b_stride / 2) {
+#else
             footprint > POTAL_HW_BANK_ROWS || ld_config[1] != canonical_ld || ld_stride[1] != b_stride) {
+#endif
             err("LdB-only fields, LOAD2 configuration or bank extent");
             return POTAL_HW_INVALID_ENCODING;
         }
@@ -465,7 +475,11 @@ struct h2_emulator {
             p.b_j = J;
             p.b_pad_j = pad_j;
             p.b_pitch = b_stride;
+#ifdef POTAL_W4A4
+            borrow(pair, b_dram, rows, columns - pad_j, b_stride / 2);
+#else
             borrow(pair, b_dram, rows, columns - pad_j, b_stride);
+#endif
         }
         const size_t bank_end = (2 * size_t(pair) + 2) * POTAL_HW_BANK_ROWS;
         const size_t start = bank_end - size_t(footprint);
@@ -473,7 +487,12 @@ struct h2_emulator {
         for (size_t k = 0; k < rows; ++k) {
             for (size_t j = 0; j < columns; ++j) {
                 const size_t local_row = start + (k / D * J + j / D) * D + k % D;
+#ifdef POTAL_W4A4
+                sp[local_row * D + j % D] = j < columns - pad_j
+                    ? potal_int4_get(reinterpret_cast<const uint8_t *>(source) + k * (b_stride / 2), j) : 0;
+#else
                 sp[local_row * D + j % D] = j < columns - pad_j ? source[k * b_stride + j] : 0;
+#endif
                 sp_written[local_row] |= uint64_t(1) << (j % D);
             }
         }
@@ -493,14 +512,23 @@ struct h2_emulator {
             row >= sp_rows || rows > sp_rows - row || row % D ||
             row / POTAL_HW_BANK_ROWS % 2 != 1 ||
             (row + rows - 1) / POTAL_HW_BANK_ROWS != row / POTAL_HW_BANK_ROWS ||
+#ifdef POTAL_W4A4
+            ld_config[0] != expected || ld_stride[0] < potal_int4_row_bytes(cols)) {
+#else
             ld_config[0] != expected || ld_stride[0] < cols) {
+#endif
             err("raw B MVIN fields or layout");
             return POTAL_HW_INVALID_ADDRESS;
         }
         const auto * src = reinterpret_cast<const int8_t *>(uintptr_t(source));
         for (uint32_t r = 0; r < rows; ++r) {
             for (uint32_t c = 0; c < cols; ++c) {
+#ifdef POTAL_W4A4
+                sp[(size_t(row) + r) * D + c] =
+                    potal_int4_get(reinterpret_cast<const uint8_t *>(src) + r * ld_stride[0], c);
+#else
                 sp[(size_t(row) + r) * D + c] = src[r * ld_stride[0] + c];
+#endif
                 sp_written[row + r] |= uint64_t(1) << c;
             }
         }
@@ -613,8 +641,13 @@ struct h2_emulator {
             const uint64_t canonical = (uint64_t(D) << 16) | UINT64_C(0x101);
             auto & p = stream_pairs[pair];
             if (ld_config[a_state] != (canonical | (a_state << 3)) ||
+#ifdef POTAL_W4A4
+                ld_stride[a_state] != a_stride / 2 || !a_dram ||
+                (!residual && (ld_config[1] != (canonical | 8) || ld_stride[1] != b_stride / 2 ||
+#else
                 ld_stride[a_state] != a_stride || !a_dram ||
                 (!residual && (ld_config[1] != (canonical | 8) || ld_stride[1] != b_stride ||
+#endif
                                (!b_dram && !p.producer)))) {
                 err("stream static LOAD/LOAD2/LOAD3 state differs from descriptor");
                 return POTAL_HW_INVALID_ENCODING;
@@ -672,7 +705,13 @@ struct h2_emulator {
                 for (uint32_t r = 0; r < D; ++r) {
                     int8_t * dst = &sp[(a_base + ((size_t) i * K + k) * D + r) * D];
                     for (uint32_t c = 0; c < D; ++c) {
+#ifdef POTAL_W4A4
+                        dst[c] = (r < rows && c < cols) ? potal_int4_get(
+                            reinterpret_cast<const uint8_t *>(a) + ((size_t) i * D + r) * (a_stride / 2),
+                            (size_t) k * D + c) : 0;
+#else
                         dst[c] = (r < rows && c < cols) ? a[((size_t) i * D + r) * a_stride + (size_t) k * D + c] : 0;
+#endif
                     }
                 }
             }
@@ -694,7 +733,13 @@ struct h2_emulator {
                     for (uint32_t kk = 0; kk < D; ++kk) {
                         int8_t * dst = &sp[(b_start + ((size_t) k * J + j) * D + kk) * D];
                         for (uint32_t c = 0; c < D; ++c) {
+#ifdef POTAL_W4A4
+                            dst[c] = (kk < rows && c < cols) ? potal_int4_get(
+                                reinterpret_cast<const uint8_t *>(b) + ((size_t) k * D + kk) * (b_stride / 2),
+                                (size_t) j * D + c) : 0;
+#else
                             dst[c] = (kk < rows && c < cols) ? b[((size_t) k * D + kk) * b_stride + (size_t) j * D + c] : 0;
+#endif
                         }
                         sp_written[b_start + ((size_t) k * J + j) * D + kk] = ~uint64_t(0) >> (64 - D);
                     }

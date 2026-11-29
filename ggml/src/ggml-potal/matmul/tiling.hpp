@@ -14,7 +14,7 @@
 // operand, the per-(K scale block, output column) SCU carriers, and the
 // session that owns scale generations and counts the issued work.
 //
-// Supported subset: WS, int8 A/B, int32 C (full_C), no D/bias, no activation,
+// Supported subset: WS, INT8 or packed INT4 A/B, int32 C (full_C), no D/bias or activation,
 // identity scale factors, no transpose. Any other request returns
 // POTAL_ERR_UNSUPPORTED before a command is issued; it is never ignored.
 

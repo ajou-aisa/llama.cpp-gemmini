@@ -63,12 +63,13 @@ def test_preserves_regular_cpu_sample_with_valid_clocks() -> None:
                              + "0,0,15,1,1,2,3,4,100,0,0,3,40,80,1,1,1,riscv_hart_csr\n")
 
 
-@pytest.fixture(scope="module", params=["ggml-potal", "ggml-potal-w4a4"])
+@pytest.fixture(scope="module", params=["INT8", "INT4"])
 def trace(request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory) -> Path:
     folder = tmp_path_factory.mktemp(request.param)
-    backend = ROOT / "ggml/src" / request.param
+    backend = ROOT / "ggml/src/ggml-potal"
+    precision_flags = ["-DPOTAL_W4A4=1"] if request.param == "INT4" else []
     executable = folder / "writer"
-    subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-O2", "-pthread", "-I", str(backend),
+    subprocess.run([os.environ.get("CXX", "g++"), "-std=c++17", "-O2", "-pthread", *precision_flags, "-I", str(backend),
                     str(ROOT / "ggml/src/ggml-potal/tests/potal-timeline-binary-fixture.cpp"),
                     str(backend / "trace/timeline.cpp"), "-o", str(executable)], check=True)
     path = folder / "trace"

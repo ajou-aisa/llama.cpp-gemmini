@@ -3,7 +3,8 @@
   "architecture": "@GGML_NPU@",
   "isa_revision": "@_NPU_ISA_REVISION@",
   "precision": {
-    "name": "@NPU_PRECISION@",
+    "name": "@_NPU_PRECISION_NAME@",
+    "arithmetic_type": "@_NPU_ARITHMETIC_TYPE@",
     "input_bits": @_NPU_PRECISION_BITS@,
     "input_storage_bytes": @_NPU_INPUT_STORAGE_BYTES@,
     "acc_bits": @_NPU_ACC_BITS@,
@@ -30,8 +31,5 @@
   "potal": {
     "index_entries": @_NPU_INDEX_ENTRIES_VALUE@,
     "scale_entries": @_NPU_SCALE_ENTRIES_VALUE@
-  },
-  "transport": "@NPU_TRANSPORT@",
-  "matmul_algorithm": "@NPU_MATMUL_ALGORITHM@",
-  "execution_policy": "@GGML_GEMMINI_OPTION@"
+  }
 }

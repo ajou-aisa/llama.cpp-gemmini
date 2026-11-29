@@ -45,7 +45,7 @@ struct StripeReadySink;
 #endif
 #include "storage.hpp"
 
-// Bit-level ldexp replacement for the HP1/HP2 hot loop.
+// Bit-level ldexp replacement for the MXINT/HP2 hot loop.
 // Valid for positive normalized float x and exp range where the result is also normal.
 // ponytail: skips ldexpf libc call; falls back only on denormal/inf/nan inputs (rejected by
 // contract upstream). Upgrade: if denormals ever become legal upstream, this branch must be
@@ -77,16 +77,14 @@ typedef struct npu_matmul_args {
         q8_h0               = 1,
         q8_h2               = 2,
         // 3 is retired.
-        q8_hp1                   = 4,
+        mxint8                   = 4,
         q8_hp2                   = 5,
         q8_channel               = 6,
         q8_channel_dense_sidecar = 7,
         q4_h0                    = 8,
         // 9 is retired.
-        q4_hp1  = 10,
-        q16_h0  = 11,
-        q16_h1  = 12,
-        q16_hp1 = 13,
+        mxint4  = 10,
+        // 11 (Q16_H0), 12 (Q16_H1), and 13 (Q16_HP1) are retired; do not reuse.
     };
 
 
@@ -177,22 +175,18 @@ typedef struct npu_matmul_args {
     size_t              q8_h2_block_count    = 0;
     size_t              q8_h2_blocks_per_row = 0;
 
-    const block_q8_hp1 * q8_hp1_blocks         = nullptr;
-    size_t               q8_hp1_block_count    = 0;
-    size_t               q8_hp1_blocks_per_row = 0;
+    const block_mxint8 * mxint8_blocks         = nullptr;
+    size_t               mxint8_block_count    = 0;
+    size_t               mxint8_blocks_per_row = 0;
 
     const block_q8_hp2 * q8_hp2_blocks         = nullptr;
     size_t               q8_hp2_block_count    = 0;
     size_t               q8_hp2_blocks_per_row = 0;
 
     // Native matched-width FULL-provider formats. Each block spans 32 K
-    // elements; Q4 callbacks unpack signed nibbles and Q16 callbacks preserve
-    // the int16 codes for the canonical typed provider ABI.
+    // elements; Q4 callbacks unpack signed nibbles for the typed provider ABI.
     const block_q4_h0 *   q4_h0_blocks          = nullptr;
-    const block_q4_hp1 *  q4_hp1_blocks         = nullptr;
-    const block_q16_h0 *  q16_h0_blocks         = nullptr;
-    const block_q16_h1 *  q16_h1_blocks         = nullptr;
-    const block_q16_hp1 * q16_hp1_blocks        = nullptr;
+    const block_mxint4 *  mxint4_blocks         = nullptr;
     size_t                native_block_count    = 0;
     size_t                native_blocks_per_row = 0;
     // Checked available backing extent for native block readers. Native
@@ -429,30 +423,30 @@ typedef struct npu_matmul_args {
                unpacked.q.empty() && unpacked.scales.empty() && unpacked.blocks == nullptr;
     }
 
-    inline const block_q8_hp1 * q8_hp1_block(size_t row, size_t block) const {
-        if (q8_hp1_blocks == nullptr || q8_hp1_blocks_per_row == 0 || row >= J ||
-            block >= q8_hp1_blocks_per_row ||
-            row > std::numeric_limits<size_t>::max() / q8_hp1_blocks_per_row) {
+    inline const block_mxint8 * mxint8_block(size_t row, size_t block) const {
+        if (mxint8_blocks == nullptr || mxint8_blocks_per_row == 0 || row >= J ||
+            block >= mxint8_blocks_per_row ||
+            row > std::numeric_limits<size_t>::max() / mxint8_blocks_per_row) {
             return nullptr;
         }
 
-        const size_t row_offset = row * q8_hp1_blocks_per_row;
+        const size_t row_offset = row * mxint8_blocks_per_row;
         if (block > std::numeric_limits<size_t>::max() - row_offset) {
             return nullptr;
         }
 
         const size_t offset = row_offset + block;
-        return offset < q8_hp1_block_count ? q8_hp1_blocks + offset : nullptr;
+        return offset < mxint8_block_count ? mxint8_blocks + offset : nullptr;
     }
 
-    inline bool has_q8_hp1_contract() const {
-        if (weight_format != weight_format_t::q8_hp1 || q8_hp1_blocks == nullptr || J == 0 ||
-            K == 0 || K % QK8_HP != 0 || q8_hp1_blocks_per_row != K / QK8_HP ||
-            reinterpret_cast<uintptr_t>(q8_hp1_blocks) % alignof(block_q8_hp1) != 0 ||
-            J > std::numeric_limits<size_t>::max() / q8_hp1_blocks_per_row ||
-            q8_hp1_block_count != J * q8_hp1_blocks_per_row ||
-            q8_hp1_block_count > std::numeric_limits<size_t>::max() / sizeof(block_q8_hp1) ||
-            native_weight_bytes < q8_hp1_block_count * sizeof(block_q8_hp1) ||
+    inline bool has_mxint8_contract() const {
+        if (weight_format != weight_format_t::mxint8 || mxint8_blocks == nullptr || J == 0 ||
+            K == 0 || K % QK8_HP != 0 || mxint8_blocks_per_row != K / QK8_HP ||
+            reinterpret_cast<uintptr_t>(mxint8_blocks) % alignof(block_mxint8) != 0 ||
+            J > std::numeric_limits<size_t>::max() / mxint8_blocks_per_row ||
+            mxint8_block_count != J * mxint8_blocks_per_row ||
+            mxint8_block_count > std::numeric_limits<size_t>::max() / sizeof(block_mxint8) ||
+            native_weight_bytes < mxint8_block_count * sizeof(block_mxint8) ||
             q8_hp2_blocks != nullptr || q8_hp2_block_count != 0 || q8_hp2_blocks_per_row != 0 ||
             !has_no_affine_metadata()) {
             return false;
@@ -488,12 +482,12 @@ typedef struct npu_matmul_args {
             J > std::numeric_limits<size_t>::max() / q8_hp2_blocks_per_row ||
             q8_hp2_block_count != J * q8_hp2_blocks_per_row ||
             q8_hp2_block_count > std::numeric_limits<size_t>::max() / sizeof(block_q8_hp2) ||
-            q8_hp1_blocks != nullptr || q8_hp1_block_count != 0 || q8_hp1_blocks_per_row != 0 ||
+            mxint8_blocks != nullptr || mxint8_block_count != 0 || mxint8_blocks_per_row != 0 ||
             !has_no_affine_metadata()) {
             return false;
         }
 
-        // See has_q8_hp1_contract: payload is validated at quantize/load time, not per matmul.
+        // See has_mxint8_contract: payload is validated at quantize/load time, not per matmul.
         return true;
     }
 
@@ -513,25 +507,10 @@ typedef struct npu_matmul_args {
             alignment   = alignof(block_q4_h0);
             block_bytes = sizeof(block_q4_h0);
             break;
-        case weight_format_t::q4_hp1:
-            blocks      = q4_hp1_blocks;
-            alignment   = alignof(block_q4_hp1);
-            block_bytes = sizeof(block_q4_hp1);
-            break;
-        case weight_format_t::q16_h0:
-            blocks      = q16_h0_blocks;
-            alignment   = alignof(block_q16_h0);
-            block_bytes = sizeof(block_q16_h0);
-            break;
-        case weight_format_t::q16_h1:
-            blocks      = q16_h1_blocks;
-            alignment   = alignof(block_q16_h1);
-            block_bytes = sizeof(block_q16_h1);
-            break;
-        case weight_format_t::q16_hp1:
-            blocks      = q16_hp1_blocks;
-            alignment   = alignof(block_q16_hp1);
-            block_bytes = sizeof(block_q16_hp1);
+        case weight_format_t::mxint4:
+            blocks      = mxint4_blocks;
+            alignment   = alignof(block_mxint4);
+            block_bytes = sizeof(block_mxint4);
             break;
         default:
             return false;

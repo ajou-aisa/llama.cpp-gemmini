@@ -4,12 +4,15 @@
 // weight tile and a Residual spill area. Micro-tiles read their operands from
 // the SP addresses the schedule names (never from DRAM), so a wrong address,
 // a bank in the wrong state or a group mix-up fails or changes the result.
-// SCU and Sat32: quants/common/hp1_scu.hpp, the exact reference of PoTalSCU /
+// SCU and Sat32: quants/common/mxint_scu.hpp, the exact reference of PoTalSCU /
 // AccumulatorMem the serialized path's goldens use.
 
 #include "paired.hpp"
+#if defined(POTAL_W4A4)
+#include "include/potal-int4.h"
+#endif
 
-#include "../../ggml-npu-common/quantization/common/hp1_scu.hpp"
+#include "../../ggml-npu-common/quantization/common/mxint_scu.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -19,7 +22,7 @@ namespace ggml::potal {
 
 namespace {
 
-namespace hp1s = ggml::npu::quants::hp1;
+namespace mxints = ggml::npu::quants::mxint;
 
 constexpr size_t   D   = paired_dim;
 constexpr uint32_t PPB = (uint32_t) (paired_block_k / D);
@@ -117,7 +120,11 @@ class machine {
         uint64_t bytes = 0;
         for (auto & pair : regions_) {
             for (const region & r : pair) {
+#if defined(POTAL_W4A4)
+                bytes += r.state == bank_state::empty ? 0 : r.rows * potal_int4_row_bytes(D);
+#else
                 bytes += r.state == bank_state::empty ? 0 : r.rows * D;
+#endif
             }
         }
         n_.scratchpad_peak_bytes = std::max(n_.scratchpad_peak_bytes, bytes);
@@ -178,7 +185,7 @@ potal_status machine::load(const paired_op & op, region_id id) {
         return POTAL_ERR_INVALID_ARGUMENT;
     }
     const paired_sp_layout l = paired_layout(op.pair);
-    const hp1_weight &     w = *desc_.weight;
+    const prepared_weight &     w = *desc_.weight;
     size_t                 k0 = 0, k1 = 0;
     window_k(op, k0, k1);
     if (id == r_main) {
@@ -193,14 +200,26 @@ potal_status machine::load(const paired_op & op, region_id id) {
                     int8_t *     dst = sp_.data() + (op.sp_a + (i * passes + p) * D + rr) * D;
                     const size_t row = i * D + rr;
                     if (row < rows_) {
+#if defined(POTAL_W4A4)
+                        const uint8_t * source = reinterpret_cast<const uint8_t *>(desc_.a) +
+                            (row_begin_ + row) * (desc_.lda / 2);
+                        for (size_t c = 0; c < D; ++c) {
+                            dst[c] = potal_int4_get(source, k0 + p * D + c);
+                        }
+#else
                         std::memcpy(dst, desc_.a + (row_begin_ + row) * desc_.lda + k0 + p * D, D);
+#endif
                     } else {
                         std::memset(dst, 0, D);
                     }
                 }
             }
         }
+#if defined(POTAL_W4A4)
+        n_.logical_activation_dma_bytes += (uint64_t) rows_ * potal_int4_row_bytes(op.k_count);
+#else
         n_.logical_activation_dma_bytes += (uint64_t) rows_ * op.k_count;
+#endif
     } else if (id == r_residual) {
         const paired_residual_group & g = res_.groups.at(op.group);
         r.rows                          = (size_t) op.i_tiles * op.sp_a_stride;
@@ -213,7 +232,11 @@ potal_status machine::load(const paired_op & op, region_id id) {
             if ((size_t) fr.block_id * paired_block_k < k0 || (size_t) fr.block_id * paired_block_k >= k1) {
                 return bad("Residual fragment outside the window", op);
             }
+#if defined(POTAL_W4A4)
+            k_bytes += potal_int4_row_bytes(fr.count);
+#else
             k_bytes += fr.count;
+#endif
             for (size_t i = 0; i < op.i_tiles; ++i) {
                 for (size_t rr = 0; rr < D; ++rr) {
                     int8_t *     dst = sp_.data() + (op.sp_a + (i * op.k_count + x) * D + rr) * D;
@@ -222,6 +245,11 @@ potal_status machine::load(const paired_op & op, region_id id) {
                     if (row < g.rows) {
                         std::memcpy(dst, res_.limbs.data() + (g.first_row + row) * res_.k_compact + fr.compact_begin,
                                     fr.count);
+#if defined(POTAL_W4A4)
+                        for (size_t c = 0; c < fr.count; ++c) {
+                            if (dst[c] < -8 || dst[c] > 7) return bad("Residual digit outside INT4", op);
+                        }
+#endif
                     }
                 }
             }
@@ -243,12 +271,24 @@ potal_status machine::load(const paired_op & op, region_id id) {
                     const size_t c0  = j * D;
                     const size_t cn  = std::min(D, op.cols - c0);
                     std::memset(dst, 0, D);
+#if defined(POTAL_W4A4)
+                    const uint8_t * source = reinterpret_cast<const uint8_t *>(w.b) +
+                        (k0 + p * D + kk) * (w.ldb / 2);
+                    for (size_t c = 0; c < cn; ++c) {
+                        dst[c] = potal_int4_get(source, col0(op) + c0 + c);
+                    }
+#else
                     std::memcpy(dst, w.b + (k0 + p * D + kk) * w.ldb + col0(op) + c0, cn);
+#endif
                 }
             }
         }
         n_.logical_weight_loads++;
+#if defined(POTAL_W4A4)
+        n_.logical_weight_dma_bytes += (uint64_t) op.k_count * potal_int4_row_bytes(op.cols);
+#else
         n_.logical_weight_dma_bytes += (uint64_t) op.k_count * op.cols;
+#endif
     }
     r.instance = instance_of(op);
     if (move(r, bank_state::loading, bank_state::ready, op) != POTAL_OK) {
@@ -368,8 +408,8 @@ potal_status machine::tile(const paired_op & op) {
                 for (size_t kk = 0; kk < D; ++kk) {
                     partial += (int32_t) a[kk] * stationary_[kk][c];
                 }
-                const int32_t q = hp1s::apply_validated(partial, sc.carriers[op.scale_slot * D + c]);
-                acc[c]          = op.first ? q : hp1s::accumulate(acc[c], q);
+                const int32_t q = mxints::apply_validated(partial, sc.carriers[op.scale_slot * D + c]);
+                acc[c]          = op.first ? q : mxints::accumulate(acc[c], q);
             }
         }
     }
@@ -507,7 +547,7 @@ potal_status machine::step(const paired_op & op) {
                 return bad("scale context of the ACTIVE pair rewritten", op);
             }
             const size_t   j_run = tiles_of(op.cols);
-            const hp1_weight & w = *desc_.weight;
+            const prepared_weight & w = *desc_.weight;
             if ((size_t) op.k_count * j_run > scale_window_slots) {
                 return bad("scale window exceeded", op);
             }
@@ -608,6 +648,12 @@ potal_status execute_paired_emulated(const paired_gemm_desc & desc, const paired
                                      const paired_residual_request & residual, const paired_schedule & schedule,
                                      std::vector<int32_t> & main_c, std::vector<int32_t> & residual_c,
                                      paired_counts & counts, uint64_t & op_index, std::string & why) {
+#if defined(POTAL_W4A4)
+    if ((desc.lda & 1) || (desc.weight->ldb & 1)) {
+        why = "packed INT4 operands require even logical strides";
+        return POTAL_ERR_INVALID_ARGUMENT;
+    }
+#endif
     // Private results: the caller's buffers change only on success.
     std::vector<int32_t> staged_main(paired_stripe_rows(plan, schedule.stripe) * plan.n, 0);
     std::vector<int32_t> staged_res(residual.rows.size() * residual.n, 0);

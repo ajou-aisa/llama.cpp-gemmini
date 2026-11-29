@@ -76,7 +76,7 @@
 
 namespace {
 constexpr bool
-gemmini_hp1_native_weight_supported(ggml_type type,
+gemmini_mxint_native_weight_supported(ggml_type type,
                                     int       activation_bits = GGML_GEMMINI_ACTIVATION_BITS,
                                     int       weight_bits     = GGML_GEMMINI_WEIGHT_BITS) {
     return (activation_bits == 4 && weight_bits == 4 && type == GGML_TYPE_MXINT4) ||
@@ -169,8 +169,7 @@ void log_outer_cpu_interval(const ggml_gemmini_args_t & args,
 }
 
 bool gemmini_is_extended_dequant_weight_type(ggml_type type) {
-    return type == GGML_TYPE_Q4_0 || type == GGML_TYPE_MXINT4 || type == GGML_TYPE_Q16_0 ||
-           type == GGML_TYPE_Q16_H1 || type == GGML_TYPE_Q16_HP1;
+    return type == GGML_TYPE_Q4_0 || type == GGML_TYPE_MXINT4;
 }
 
 std::uint8_t gemmini_product_weight_bits(ggml_type type) {
@@ -180,10 +179,6 @@ std::uint8_t gemmini_product_weight_bits(ggml_type type) {
     case GGML_TYPE_Q4_K:
     case GGML_TYPE_MXINT4:
         return 4;
-    case GGML_TYPE_Q16_0:
-    case GGML_TYPE_Q16_H1:
-    case GGML_TYPE_Q16_HP1:
-        return 16;
     default:
         return 8;
     }
@@ -191,11 +186,8 @@ std::uint8_t gemmini_product_weight_bits(ggml_type type) {
 
 
 bool gemmini_is_native_matched_weight_type(ggml_type type) {
-    if constexpr (GGML_GEMMINI_ACTIVATION_BITS == 4 && GGML_GEMMINI_WEIGHT_BITS == 4) {
+    if constexpr (GGML_GEMMINI_WEIGHT_BITS == 4) {
         return type == GGML_TYPE_MXINT4;
-    }
-    if constexpr (GGML_GEMMINI_ACTIVATION_BITS == 16 && GGML_GEMMINI_WEIGHT_BITS == 16) {
-        return type == GGML_TYPE_Q16_0 || type == GGML_TYPE_Q16_H1 || type == GGML_TYPE_Q16_HP1;
     }
     return false;
 }
@@ -292,9 +284,7 @@ bool gemmini_set_native_matched_weight_args(const ggml_tensor *   weight,
     }
 
     const bool q4  = weight->type == GGML_TYPE_Q4_0 || weight->type == GGML_TYPE_MXINT4;
-    const bool q16 = weight->type == GGML_TYPE_Q16_0 || weight->type == GGML_TYPE_Q16_H1 ||
-                     weight->type == GGML_TYPE_Q16_HP1;
-    if ((q4 && GGML_GEMMINI_WEIGHT_BITS != 4) || (q16 && GGML_GEMMINI_WEIGHT_BITS != 16)) {
+    if (q4 && GGML_GEMMINI_WEIGHT_BITS != 4) {
         return false;
     }
 
@@ -307,24 +297,9 @@ bool gemmini_set_native_matched_weight_args(const ggml_tensor *   weight,
         block_alignment    = alignof(block_q4_h0);
         break;
     case GGML_TYPE_MXINT4:
-        args.weight_format = ggml_gemmini_args_t::weight_format_t::q4_hp1;
-        block_size         = sizeof(block_q4_hp1);
-        block_alignment    = alignof(block_q4_hp1);
-        break;
-    case GGML_TYPE_Q16_0:
-        args.weight_format = ggml_gemmini_args_t::weight_format_t::q16_h0;
-        block_size         = sizeof(block_q16_h0);
-        block_alignment    = alignof(block_q16_h0);
-        break;
-    case GGML_TYPE_Q16_H1:
-        args.weight_format = ggml_gemmini_args_t::weight_format_t::q16_h1;
-        block_size         = sizeof(block_q16_h1);
-        block_alignment    = alignof(block_q16_h1);
-        break;
-    case GGML_TYPE_Q16_HP1:
-        args.weight_format = ggml_gemmini_args_t::weight_format_t::q16_hp1;
-        block_size         = sizeof(block_q16_hp1);
-        block_alignment    = alignof(block_q16_hp1);
+        args.weight_format = ggml_gemmini_args_t::weight_format_t::mxint4;
+        block_size         = sizeof(block_mxint4);
+        block_alignment    = alignof(block_mxint4);
         break;
     default:
         return false;
@@ -367,16 +342,7 @@ bool gemmini_set_native_matched_weight_args(const ggml_tensor *   weight,
         args.q4_h0_blocks = static_cast<const block_q4_h0 *>(weight->data);
         break;
     case GGML_TYPE_MXINT4:
-        args.q4_hp1_blocks = static_cast<const block_q4_hp1 *>(weight->data);
-        break;
-    case GGML_TYPE_Q16_0:
-        args.q16_h0_blocks = static_cast<const block_q16_h0 *>(weight->data);
-        break;
-    case GGML_TYPE_Q16_H1:
-        args.q16_h1_blocks = static_cast<const block_q16_h1 *>(weight->data);
-        break;
-    case GGML_TYPE_Q16_HP1:
-        args.q16_hp1_blocks = static_cast<const block_q16_hp1 *>(weight->data);
+        args.mxint4_blocks = static_cast<const block_mxint4 *>(weight->data);
         break;
     default:
         return false;
@@ -450,7 +416,7 @@ bool gemmini_q4_0_q8_0_layout_contract(const ggml_tensor * weight) {
 }
 
 // Q4_0/Q8_0 never convert to H1. BLOCK activation runs int x int (block x
-// block, then dequantize) on the CPU route at the build's matched width;
+// block, then dequantize) on the CPU route at the independent operand widths;
 // every other mode computes FP32 from the dequantized weight.
 bool gemmini_q4_0_q8_0_supported(const ggml_tensor * weight) {
     if (weight == nullptr || (weight->type != GGML_TYPE_Q4_0 && weight->type != GGML_TYPE_Q8_0)) {
@@ -461,8 +427,7 @@ bool gemmini_q4_0_q8_0_supported(const ggml_tensor * weight) {
                   ggml::npu::config::CURRENT_ACTIVATION_QUANT ==
                       ggml::npu::config::ActivationQuantAlgo::BLOCK) {
         const std::uint8_t bits = gemmini_product_weight_bits(weight->type);
-        if (OPTION != CPU || bits != GGML_GEMMINI_ACTIVATION_BITS ||
-            bits != GGML_GEMMINI_WEIGHT_BITS) {
+        if (OPTION != CPU || bits != GGML_GEMMINI_WEIGHT_BITS) {
             return false;
         }
         // H0 block scales do not factor into integers: residuals need CPU-direct.
@@ -631,7 +596,7 @@ bool gemmini_set_q8_h2_weight_args(const ggml_tensor * weight, ggml_gemmini_args
     return args.has_q8_h2_contract();
 }
 
-bool gemmini_set_q8_hp1_weight_args(const ggml_tensor *   weight,
+bool gemmini_set_mxint8_weight_args(const ggml_tensor *   weight,
                                     ggml_gemmini_args_t & args,
                                     bool                  allow_null_data = false) {
     size_t dim_k = 0;
@@ -654,13 +619,13 @@ bool gemmini_set_q8_hp1_weight_args(const ggml_tensor *   weight,
 
     if (blocks_per_row == 0 || !gemmini_checked_mul(dim_j, dim_z, logical_rows) ||
         !gemmini_checked_mul(logical_rows, dim_w, logical_rows) ||
-        !gemmini_checked_mul(blocks_per_row, sizeof(block_q8_hp1), row_bytes) ||
+        !gemmini_checked_mul(blocks_per_row, sizeof(block_mxint8), row_bytes) ||
         !gemmini_checked_mul(row_bytes, dim_j, plane_bytes) ||
         !gemmini_checked_mul(plane_bytes, dim_z, storage_bytes) ||
         !gemmini_checked_mul(storage_bytes, dim_w, storage_bytes) ||
         !gemmini_checked_mul(logical_rows, blocks_per_row, block_count) ||
         (args.J != 0 && args.J != logical_rows) || (args.K != 0 && args.K != dim_k) ||
-        weight->nb[0] != sizeof(block_q8_hp1) || weight->nb[1] != row_bytes ||
+        weight->nb[0] != sizeof(block_mxint8) || weight->nb[1] != row_bytes ||
         weight->nb[2] != plane_bytes || weight->nb[3] != storage_bytes ||
         (weight->view_src == nullptr && weight->view_offs != 0)) {
         return false;
@@ -680,11 +645,11 @@ bool gemmini_set_q8_hp1_weight_args(const ggml_tensor *   weight,
     }
 
     const char * data = base + view_offset;
-    if (reinterpret_cast<uintptr_t>(data) % alignof(block_q8_hp1) != 0) {
+    if (reinterpret_cast<uintptr_t>(data) % alignof(block_mxint8) != 0) {
         return false;
     }
 
-    args.weight_format          = ggml_gemmini_args_t::weight_format_t::q8_hp1;
+    args.weight_format          = ggml_gemmini_args_t::weight_format_t::mxint8;
     args.J                      = logical_rows;
     args.K                      = dim_k;
     args.B                      = nullptr;
@@ -704,93 +669,13 @@ bool gemmini_set_q8_hp1_weight_args(const ggml_tensor *   weight,
     args.stripe_J               = 0;
     args.s_rf_stripe            = nullptr;
     args.R_stripe               = nullptr;
-    args.q8_hp1_blocks          = reinterpret_cast<const block_q8_hp1 *>(data);
-    args.q8_hp1_block_count     = block_count;
-    args.q8_hp1_blocks_per_row  = blocks_per_row;
+    args.mxint8_blocks          = reinterpret_cast<const block_mxint8 *>(data);
+    args.mxint8_block_count     = block_count;
+    args.mxint8_blocks_per_row  = blocks_per_row;
     args.native_weight_bytes    = storage_bytes;
     // Ponytail: per-call contract check intentionally removed (was the per-mul-mat
     // O(N_blocks) validator). Layout preconditions above are the only gate; NaN
     // results reported by perplexity are unrelated and tracked separately.
-    return true;
-}
-
-bool gemmini_set_q8_hp2_weight_args(const ggml_tensor *   weight,
-                                    ggml_gemmini_args_t & args,
-                                    bool                  allow_null_data = false) {
-    size_t dim_k = 0;
-    size_t dim_j = 0;
-    size_t dim_z = 0;
-    size_t dim_w = 0;
-    if (weight == nullptr || weight->type != GGML_TYPE_Q8_HP2 ||
-        !gemmini_dim_to_size(weight->ne[0], dim_k) || dim_k % QK8_HP != 0 ||
-        !gemmini_dim_to_size(weight->ne[1], dim_j) || !gemmini_dim_to_size(weight->ne[2], dim_z) ||
-        !gemmini_dim_to_size(weight->ne[3], dim_w)) {
-        return false;
-    }
-
-    size_t       logical_rows   = 0;
-    size_t       row_bytes      = 0;
-    size_t       plane_bytes    = 0;
-    size_t       storage_bytes  = 0;
-    size_t       block_count    = 0;
-    const size_t blocks_per_row = dim_k / QK8_HP;
-
-    if (blocks_per_row == 0 || !gemmini_checked_mul(dim_j, dim_z, logical_rows) ||
-        !gemmini_checked_mul(logical_rows, dim_w, logical_rows) ||
-        !gemmini_checked_mul(blocks_per_row, sizeof(block_q8_hp2), row_bytes) ||
-        !gemmini_checked_mul(row_bytes, dim_j, plane_bytes) ||
-        !gemmini_checked_mul(plane_bytes, dim_z, storage_bytes) ||
-        !gemmini_checked_mul(storage_bytes, dim_w, storage_bytes) ||
-        !gemmini_checked_mul(logical_rows, blocks_per_row, block_count) ||
-        (args.J != 0 && args.J != logical_rows) || (args.K != 0 && args.K != dim_k) ||
-        weight->nb[0] != sizeof(block_q8_hp2) || weight->nb[1] != row_bytes ||
-        weight->nb[2] != plane_bytes || weight->nb[3] != storage_bytes ||
-        (weight->view_src == nullptr && weight->view_offs != 0)) {
-        return false;
-    }
-
-    const char * base =
-        reinterpret_cast<const char *>(weight->view_src ? weight->view_src->data : weight->data);
-    const size_t view_offset = weight->view_src ? static_cast<size_t>(weight->view_offs) : 0;
-    if (base == nullptr) {
-        return allow_null_data && weight->data == nullptr && weight->view_src == nullptr;
-    }
-    if (weight->view_src != nullptr) {
-        const size_t source_bytes = ggml_nbytes(weight->view_src);
-        if (view_offset > source_bytes || storage_bytes > source_bytes - view_offset) {
-            return false;
-        }
-    }
-
-    const char * data = base + view_offset;
-    if (reinterpret_cast<uintptr_t>(data) % alignof(block_q8_hp2) != 0) {
-        return false;
-    }
-
-    args.weight_format          = ggml_gemmini_args_t::weight_format_t::q8_hp2;
-    args.J                      = logical_rows;
-    args.K                      = dim_k;
-    args.B                      = nullptr;
-    args.B_blocks               = nullptr;
-    args.B_scales               = nullptr;
-    args.weight_i8_scale_active = false;
-    args.weight_scale           = 1.0f;
-    args.c_b                    = nullptr;
-    args.s_rf                   = nullptr;
-    args.R                      = nullptr;
-    args.blocks_per_row         = blocks_per_row;
-    args.blocks_K               = blocks_per_row;
-    args.blocks_J               = logical_rows;
-    args.blocks_I               = logical_rows;
-    args.block_size_k           = QK8_HP;
-    args.sB                     = dim_k;
-    args.stripe_J               = 0;
-    args.s_rf_stripe            = nullptr;
-    args.R_stripe               = nullptr;
-    args.q8_hp2_blocks          = reinterpret_cast<const block_q8_hp2 *>(data);
-    args.q8_hp2_block_count     = block_count;
-    args.q8_hp2_blocks_per_row  = blocks_per_row;
-    // Ponytail: per-call contract check intentionally removed; see HP1 sibling.
     return true;
 }
 
@@ -828,12 +713,12 @@ const float * gemmini_i8_supported_scale_data(const struct ggml_tensor * weight,
 } // namespace
 
 #if defined(GGML_GEMMINI_TESTING)
-bool ggml::gemmini::test_hp1_native_weight_admission_contract() {
-    return gemmini_hp1_native_weight_supported(GGML_TYPE_MXINT4, 4, 4) &&
-           gemmini_hp1_native_weight_supported(GGML_TYPE_MXINT8, 8, 8) &&
-           !gemmini_hp1_native_weight_supported(GGML_TYPE_MXINT8, 4, 4) &&
-           !gemmini_hp1_native_weight_supported(GGML_TYPE_MXINT4, 8, 8) &&
-           !gemmini_hp1_native_weight_supported(GGML_TYPE_MXINT4, 4, 8);
+bool ggml::gemmini::test_mxint_native_weight_admission_contract() {
+    return gemmini_mxint_native_weight_supported(GGML_TYPE_MXINT4, 4, 4) &&
+           gemmini_mxint_native_weight_supported(GGML_TYPE_MXINT8, 8, 8) &&
+           !gemmini_mxint_native_weight_supported(GGML_TYPE_MXINT8, 4, 4) &&
+           !gemmini_mxint_native_weight_supported(GGML_TYPE_MXINT4, 8, 8) &&
+           !gemmini_mxint_native_weight_supported(GGML_TYPE_MXINT4, 4, 8);
 }
 
 std::string ggml::gemmini::test_resolve_backend_matmul_layer(std::string_view model_arch,
@@ -969,7 +854,7 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
     args.folding_anchor = ggml::gemmini::sensitivity::anchor(dst);
     args.model_arch = ctx->model_arch.c_str();
 #if defined(GGML_GEMMINI_CUDA_CPU_EXACT)
-    if (gemmini_gpu::enabled() && ggml_hp1_scu_enabled() &&
+    if (gemmini_gpu::enabled() && ggml_mxint_scu_enabled() &&
         (src0->type == GGML_TYPE_MXINT4 || src0->type == GGML_TYPE_MXINT8)) {
         const auto * storage = src0;
         while (!storage->buffer && storage->view_src) storage = storage->view_src;
@@ -1108,18 +993,7 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
             return;
         } else if (src0->type == GGML_TYPE_MXINT8) {
             std::vector<float> src0_f32(jk_count);
-            dequantize_row_q8_hp1((const block_q8_hp1 *)src0->data, src0_f32.data(), jk_count);
-            gemmini_matmul_fp_facade(I,
-                                     J,
-                                     K,
-                                     (const float *)src1->data,
-                                     src0_f32.data(),
-                                     (float *)dst->data,
-                                     args.matmul_layer);
-            return;
-        } else if (src0->type == GGML_TYPE_Q8_HP2) {
-            std::vector<float> src0_f32(jk_count);
-            dequantize_row_q8_hp2((const block_q8_hp2 *)src0->data, src0_f32.data(), jk_count);
+            dequantize_row_mxint8((const block_mxint8 *)src0->data, src0_f32.data(), jk_count);
             gemmini_matmul_fp_facade(I,
                                      J,
                                      K,
@@ -1157,8 +1031,7 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
     }
 
     const std::uint8_t product_weight_bits = gemmini_product_weight_bits(src0->type);
-    if (product_weight_bits != GGML_GEMMINI_ACTIVATION_BITS ||
-        product_weight_bits != GGML_GEMMINI_WEIGHT_BITS) {
+    if (product_weight_bits != GGML_GEMMINI_WEIGHT_BITS) {
         ggml::npu::log::debug(layer,
                                   "[matmul.route] status=unsupported_route activation_bits=%d "
                                   "weight_bits=%u artifact_weight_bits=%d",
@@ -1168,7 +1041,7 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
 #if defined(GGML_GEMMINI_TESTING)
         return;
 #else
-        GGML_ABORT("Gemmini requires matched activation and weight widths");
+        GGML_ABORT("Gemmini weight artifact does not match the configured weight width");
 #endif
     }
 
@@ -1290,7 +1163,7 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
             const char * packet_backend     = "gemmini_ws";
             using WeightFormat              = ggml_gemmini_args_t::weight_format_t;
             const bool native_q8_cpu_helper = args.weight_format == WeightFormat::q8_h2 ||
-                                              args.weight_format == WeightFormat::q8_hp1 ||
+                                              args.weight_format == WeightFormat::mxint8 ||
                                               args.weight_format == WeightFormat::q8_hp2;
             if (args.tiled_matmul_type == WS && native_q8_cpu_helper)
                 dense_backend = "cpu";
@@ -1457,13 +1330,8 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
                 src0_f = src0_f32.data();
             } else if (src0->type == GGML_TYPE_MXINT8) {
                 src0_f32.resize(jk_count);
-                dequantize_row_q8_hp1(
-                    reinterpret_cast<const block_q8_hp1 *>(src0->data), src0_f32.data(), jk_count);
-                src0_f = src0_f32.data();
-            } else if (src0->type == GGML_TYPE_Q8_HP2) {
-                src0_f32.resize(jk_count);
-                dequantize_row_q8_hp2(
-                    reinterpret_cast<const block_q8_hp2 *>(src0->data), src0_f32.data(), jk_count);
+                dequantize_row_mxint8(
+                    reinterpret_cast<const block_mxint8 *>(src0->data), src0_f32.data(), jk_count);
                 src0_f = src0_f32.data();
             } else if (src0->type == GGML_TYPE_I8) {
                 const float * scale = gemmini_i8_supported_scale_data(src0, args.transpose_B);
@@ -1560,9 +1428,7 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
         log_outer_cpu_interval(
             args, matmul_invocation_id, "gemmini.prepare_dense_i8_weight", start, end);
     } else {
-        if (src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_MXINT4 ||
-            src0->type == GGML_TYPE_Q16_0 || src0->type == GGML_TYPE_Q16_H1 ||
-            src0->type == GGML_TYPE_Q16_HP1) {
+        if (src0->type == GGML_TYPE_Q4_0 || src0->type == GGML_TYPE_MXINT4) {
             if (!gemmini_set_native_matched_weight_args(src0, args)) {
                 GGML_ABORT("Gemmini native matched-width weight contract failed");
             }
@@ -1593,7 +1459,7 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
                 args.q8_h2_blocks_per_row,
                 logical_rows);
         } else if (src0->type == GGML_TYPE_MXINT8) {
-            if (!gemmini_set_q8_hp1_weight_args(src0, args)) {
+            if (!gemmini_set_mxint8_weight_args(src0, args)) {
                 ggml::npu::log::debug(layer,
                                           "[MXINT8 direct] block quantized contract failed ptr=%p "
                                           "ne=[%lld,%lld,%lld,%lld] nb=[%zu,%zu,%zu,%zu]",
@@ -1611,30 +1477,8 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
             ggml::npu::log::debug(
                 layer,
                 "[MXINT8 direct] blocks=%p blocks_per_row=%zu logical_rows=%zu",
-                (const void *)args.q8_hp1_blocks,
-                args.q8_hp1_blocks_per_row,
-                logical_rows);
-        } else if (src0->type == GGML_TYPE_Q8_HP2) {
-            if (!gemmini_set_q8_hp2_weight_args(src0, args)) {
-                ggml::npu::log::debug(layer,
-                                          "[Q8_HP2 direct] block quantized contract failed ptr=%p "
-                                          "ne=[%lld,%lld,%lld,%lld] nb=[%zu,%zu,%zu,%zu]",
-                                          src0->data,
-                                          (long long)src0->ne[0],
-                                          (long long)src0->ne[1],
-                                          (long long)src0->ne[2],
-                                          (long long)src0->ne[3],
-                                          src0->nb[0],
-                                          src0->nb[1],
-                                          src0->nb[2],
-                                          src0->nb[3]);
-                GGML_ABORT("Gemmini Q8_HP2 block quantized contract failed");
-            }
-            ggml::npu::log::debug(
-                layer,
-                "[Q8_HP2 direct] blocks=%p blocks_per_row=%zu logical_rows=%zu",
-                (const void *)args.q8_hp2_blocks,
-                args.q8_hp2_blocks_per_row,
+                (const void *)args.mxint8_blocks,
+                args.mxint8_blocks_per_row,
                 logical_rows);
         } else if (src0->type == GGML_TYPE_Q8_CHANNEL) {
             const size_t row_size = ggml_row_size(GGML_TYPE_Q8_CHANNEL, src0->ne[0]);
@@ -1905,7 +1749,6 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
                 } else {
                     const char * weight_route = src0->type == GGML_TYPE_Q8_H2    ? "Q8_H2 direct"
                                                 : src0->type == GGML_TYPE_MXINT8 ? "MXINT8 direct"
-                                                : src0->type == GGML_TYPE_Q8_HP2 ? "Q8_HP2 direct"
                                                 : src0->type == GGML_TYPE_Q8_CHANNEL
                                                     ? "Q8_CHANNEL direct-read"
                                                     : "Q8_0 direct";
@@ -2131,11 +1974,7 @@ bool ggml_backend_gemmini_device_supports_op(ggml_backend_dev_t         dev,
             }
             if (a->type == GGML_TYPE_MXINT8) {
                 ggml_gemmini_args_t args;
-                return gemmini_set_q8_hp1_weight_args(a, args, true);
-            }
-            if (a->type == GGML_TYPE_Q8_HP2) {
-                ggml_gemmini_args_t args;
-                return gemmini_set_q8_hp2_weight_args(a, args, true);
+                return gemmini_set_mxint8_weight_args(a, args, true);
             }
             if (a->type == GGML_TYPE_Q8_CHANNEL) {
                 if constexpr (ggml::npu::config::CURRENT_COMPUTE_TYPE ==
@@ -2180,13 +2019,9 @@ bool ggml_backend_gemmini_device_supports_op(ggml_backend_dev_t         dev,
 
             if (a->type == GGML_TYPE_MXINT8) {
                 ggml_gemmini_args_t args;
-                return gemmini_set_q8_hp1_weight_args(a, args);
+                return gemmini_set_mxint8_weight_args(a, args);
             }
 
-            if (a->type == GGML_TYPE_Q8_HP2) {
-                ggml_gemmini_args_t args;
-                return gemmini_set_q8_hp2_weight_args(a, args);
-            }
 
             if (a->type == GGML_TYPE_Q8_H2) {
                 if constexpr (OPTION != CPU) {
@@ -2202,9 +2037,6 @@ bool ggml_backend_gemmini_device_supports_op(ggml_backend_dev_t         dev,
                 return false;
             }
 
-            if (a->type == GGML_TYPE_Q8_HP2) {
-                return false;
-            }
 
             return false;
         }
@@ -2238,11 +2070,7 @@ bool ggml_backend_gemmini_device_supports_op(ggml_backend_dev_t         dev,
             }
             if (a->type == GGML_TYPE_MXINT8) {
                 ggml_gemmini_args_t args;
-                return gemmini_set_q8_hp1_weight_args(a, args, gemmini_is_loader_metadata(a));
-            }
-            if (a->type == GGML_TYPE_Q8_HP2) {
-                ggml_gemmini_args_t args;
-                return gemmini_set_q8_hp2_weight_args(a, args, gemmini_is_loader_metadata(a));
+                return gemmini_set_mxint8_weight_args(a, args, gemmini_is_loader_metadata(a));
             }
             if (a->type == GGML_TYPE_I8) {
                 return gemmini_i8_supported_scale_data(a, TRANSPOSE_B != 0) != nullptr;

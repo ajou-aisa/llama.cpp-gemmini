@@ -8,6 +8,9 @@
 #include "llama.h"
 #include "ggml-potal.h"
 #include "../trace/cpu-sample.hpp"
+#ifdef POTAL_W4A4
+#include "../include/potal.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -107,7 +110,7 @@ Options parse(int argc, char ** argv) {
 
 // Per-step counter deltas (fields of ggml_backend_potal_stats, plus graph_count).
 #define E2E_COUNTERS(X) \
-    X(mul_mat_nodes) X(rejected_nodes) X(hp1_nodes) X(hp1_completed) X(hp1_failed) \
+    X(mul_mat_nodes) X(rejected_nodes) X(mxint_nodes) X(mxint_completed) X(mxint_failed) \
     X(gemm_failed) X(stripe_pipeline_failed) X(compensation_failed) \
     X(attention_qk_nodes) X(attention_pv_nodes) X(attention_completed) X(attention_failed) \
     X(attention_strict_nodes) X(attention_issuer_cpu_work) \
@@ -116,6 +119,9 @@ Options parse(int argc, char ** argv) {
 #define E2E_TIMES(X) X(attention_wall_s) X(weight_pack_s)
 
 struct Counters {
+#ifdef POTAL_W4A4
+    potal_issue_counters issues{};
+#endif
 #define E2E_FIELD(f) uint64_t f = 0;
     E2E_COUNTERS(E2E_FIELD)
 #undef E2E_FIELD
@@ -134,6 +140,9 @@ Counters snapshot(bool & ok) {
     E2E_TIMES(E2E_COPY)
 #undef E2E_COPY
     c.graphs = ggml_backend_potal_graph_count();
+#ifdef POTAL_W4A4
+    potal_issue_counters_read(&c.issues);
+#endif
     return c;
 }
 
@@ -144,9 +153,52 @@ Counters delta(const Counters & a, const Counters & b) {
     E2E_TIMES(E2E_SUB)
 #undef E2E_SUB
     d.graphs = b.graphs - a.graphs;
+#ifdef POTAL_W4A4
+#define W4_SUB(f) d.issues.f = b.issues.f - a.issues.f;
+    POTAL_ISSUE_COUNTER_FIELDS(W4_SUB)
+#undef W4_SUB
+#endif
     return d;
 }
 
+#ifdef POTAL_W4A4
+void add(Counters & total, const Counters & d) {
+#define E2E_ADD(f) total.f += d.f;
+    E2E_COUNTERS(E2E_ADD)
+    E2E_TIMES(E2E_ADD)
+#undef E2E_ADD
+    total.graphs += d.graphs;
+#define W4_ADD(f) total.issues.f += d.issues.f;
+    POTAL_ISSUE_COUNTER_FIELDS(W4_ADD)
+#undef W4_ADD
+}
+
+void write_mac_ratio(std::ostream & out, const potal_issue_counters & c) {
+    if (c.w4_main_macs_padded)
+        out << double(c.w4_residual_macs_padded) / double(c.w4_main_macs_padded);
+    else
+        out << "NA";
+}
+
+void write_issue_summary(std::ostream & out, const potal_issue_counters & c, const char * suffix) {
+#define W4_SUMMARY(f) out << #f << suffix << '=' << c.f << '\n';
+    W4_SUMMARY(w4_main_gemm_issues)
+    W4_SUMMARY(w4_residual_gemm_issues)
+    W4_SUMMARY(w4_main_macs_padded)
+    W4_SUMMARY(w4_residual_macs_padded)
+    out << "w4_residual_over_main_mac_ratio" << suffix << '=';
+    write_mac_ratio(out, c);
+    out << '\n';
+    W4_SUMMARY(w4_attn_qk_gemm_issues)
+    W4_SUMMARY(w4_attn_pv_gemm_issues)
+    W4_SUMMARY(w4_attn_qk_digit_jobs)
+    W4_SUMMARY(w4_attn_pv_digit_jobs)
+    W4_SUMMARY(w4_attn_qk_residual_gemm_issues)
+    W4_SUMMARY(w4_attn_pv_residual_gemm_issues)
+#undef W4_SUMMARY
+}
+
+#else
 void add(Counters & total, const Counters & d) {
 #define E2E_ADD(f) total.f += d.f;
     E2E_COUNTERS(E2E_ADD)
@@ -155,9 +207,10 @@ void add(Counters & total, const Counters & d) {
     total.graphs += d.graphs;
 }
 
+#endif
 // Counters whose increase makes the run invalid.
 bool failed(const Counters & d) {
-    return d.rejected_nodes || d.hp1_failed || d.gemm_failed || d.stripe_pipeline_failed ||
+    return d.rejected_nodes || d.mxint_failed || d.gemm_failed || d.stripe_pipeline_failed ||
            d.compensation_failed || d.attention_failed;
 }
 
@@ -307,6 +360,28 @@ int main(int argc, char ** argv) try {
 
     const std::filesystem::path dir(o.out);
     Counters total;
+#ifdef POTAL_W4A4
+    Counters prefill_total, decode_total;
+    {
+        auto f = open_out(dir / "counters.csv");
+        f << "step";
+#define W4_HEADER(x) f << "," #x;
+        POTAL_ISSUE_COUNTER_FIELDS(W4_HEADER)
+#undef W4_HEADER
+        f << ",w4_residual_over_main_mac_ratio\n";
+        for (int s = 0; s < done; ++s) {
+            const auto & d = steps[s].d;
+            add(s == 0 ? prefill_total : decode_total, d);
+            f << s;
+#define W4_VALUE(x) f << ',' << d.issues.x;
+            POTAL_ISSUE_COUNTER_FIELDS(W4_VALUE)
+#undef W4_VALUE
+            f << ',';
+            write_mac_ratio(f, d.issues);
+            f << '\n';
+        }
+    }
+#endif
     {
         auto f = open_out(dir / "steps.csv");
         f << "step,phase,context_len,t_start_ns,t_end_ns,t_token_ns,latency_ns,token_id";
@@ -424,6 +499,11 @@ int main(int argc, char ** argv) try {
         if (dec_tr_ns.empty()) f << "\ntpot_median_traced_ns=NA"; else f << "\ntpot_median_traced_ns=" << median_u64(dec_tr_ns);
         if (dec_untr_ns.empty()) f << "\ntpot_median_untraced_ns=NA"; else f << "\ntpot_median_untraced_ns=" << median_u64(dec_untr_ns);
         f << "\nstatus=" << run_status << "\nexit=" << (ok ? 0 : 1) << '\n';
+#ifdef POTAL_W4A4
+        write_issue_summary(f, total.issues, "");
+        write_issue_summary(f, prefill_total.issues, "_prefill");
+        write_issue_summary(f, decode_total.issues, "_decode");
+#endif
     }
 
     std::printf("E2E_DONE status=%s steps=%d tokens=%d\n", run_status, done, generated);

@@ -497,7 +497,7 @@ bool test_live_borrowed_exsia_snapshot([[maybe_unused]] bool cancel) {
     tensor.nb[0]                = sizeof(float);
     tensor.nb[1]                = depth * sizeof(float);
 
-    block_q8_hp1 weight{};
+    block_mxint8 weight{};
     std::fill(std::begin(weight.qs), std::end(weight.qs), int8_t{1});
     weight.m             = 0;
     weight.channel_scale = 1.0f;
@@ -515,9 +515,9 @@ bool test_live_borrowed_exsia_snapshot([[maybe_unused]] bool cancel) {
     args.activation_rows_per_stripe         = DIM;
     args.transpose_B                        = true;
     args.residual_route                     = residual::ResidualRoute::cpu_direct;
-    args.weight_format                      = ggml_gemmini_args_t::weight_format_t::q8_hp1;
-    args.q8_hp1_blocks                      = &weight;
-    args.q8_hp1_block_count = args.q8_hp1_blocks_per_row = 1;
+    args.weight_format                      = ggml_gemmini_args_t::weight_format_t::mxint8;
+    args.mxint8_blocks                      = &weight;
+    args.mxint8_block_count = args.mxint8_blocks_per_row = 1;
     args.native_weight_bytes                             = sizeof(weight);
     args.blocks_per_row = args.blocks_I = args.blocks_J = args.blocks_K = 1;
     args.block_size_k                                                   = depth;

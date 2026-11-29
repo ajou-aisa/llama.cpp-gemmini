@@ -3,7 +3,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-impl.h"
 #if defined(GGML_GEMMINI_CUDA_CPU_EXACT)
-#include "../ggml-npu-common/evaluation/cuda-exact/ggml-cuda-hp1-scu.h"
+#include "../ggml-npu-common/evaluation/cuda-exact/ggml-cuda-mxint-scu.h"
 #endif
 #if defined(GGML_GEMMINI_CUDA_RTN) || defined(GGML_GEMMINI_CUDA_RTN_ATTENTION)
 #include "../ggml-npu-common/evaluation/cuda-rtn/ggml-cuda-rtn.h"
@@ -82,7 +82,7 @@ void gemmini_buffer_free(ggml_backend_buffer_t buffer) {
         ggml::gemmini::fp32::reset_weights();
 #endif
 #if defined(GGML_GEMMINI_CUDA_CPU_EXACT)
-        ggml_cuda_hp1_scu_clear_weights();
+        ggml_cuda_mxint_scu_clear_weights();
 #endif
 #if defined(GGML_GEMMINI_CUDA_RTN) || defined(GGML_GEMMINI_CUDA_RTN_ATTENTION)
         ggml_cuda_rtn_clear();

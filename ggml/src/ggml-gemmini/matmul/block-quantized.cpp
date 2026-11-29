@@ -59,7 +59,7 @@ DenseMatmulStatus gemmini_block_quantized_matmul(
         args->weight_format == ggml_gemmini_args_t::weight_format_t::q4_h0;
     const bool native_q8 = h0 ||
         args->weight_format == ggml_gemmini_args_t::weight_format_t::q8_h2 ||
-        args->weight_format == ggml_gemmini_args_t::weight_format_t::q8_hp1 ||
+        args->weight_format == ggml_gemmini_args_t::weight_format_t::mxint8 ||
         args->weight_format == ggml_gemmini_args_t::weight_format_t::q8_hp2;
     // tile size와 block size 매칭을 통해, tiled별 연산 결과를 dequantize해서 llama.cpp의 output으로 전달
     uint64_t start = ggml::npu::cycle::read();
@@ -106,7 +106,7 @@ DenseMatmulStatus gemmini_block_quantized_matmul(
                               : static_cast<size_t>(QK8_0);
     if (args->weight_format == ggml_gemmini_args_t::weight_format_t::q8_h2)
       block_size_k = static_cast<size_t>(QK8_H2);
-    else if (args->weight_format == ggml_gemmini_args_t::weight_format_t::q8_hp1 ||
+    else if (args->weight_format == ggml_gemmini_args_t::weight_format_t::mxint8 ||
              args->weight_format == ggml_gemmini_args_t::weight_format_t::q8_hp2)
       block_size_k = static_cast<size_t>(QK8_HP);
     if (block_size_k == 0)
@@ -158,8 +158,8 @@ DenseMatmulStatus gemmini_block_quantized_matmul(
         case ggml_gemmini_args_t::weight_format_t::q8_h2:
           valid_format = args->has_q8_h2_contract();
           break;
-        case ggml_gemmini_args_t::weight_format_t::q8_hp1:
-          valid_format = args->has_q8_hp1_contract();
+        case ggml_gemmini_args_t::weight_format_t::mxint8:
+          valid_format = args->has_mxint8_contract();
           break;
         case ggml_gemmini_args_t::weight_format_t::q8_hp2:
           valid_format = args->has_q8_hp2_contract();
@@ -341,8 +341,8 @@ DenseMatmulStatus gemmini_block_quantized_matmul(
                   if (b) { native_scale_lut[j] = static_cast<double>(b->channel_scale) * static_cast<double>(b->m) / 255.0;
                       native_qs_lut[j] = b->qs; }
                   break; }
-                case ggml_gemmini_args_t::weight_format_t::q8_hp1: {
-                  const block_q8_hp1 *b = args->q8_hp1_block(global_j, weight_blk);
+                case ggml_gemmini_args_t::weight_format_t::mxint8: {
+                  const block_mxint8 *b = args->mxint8_block(global_j, weight_blk);
                   if (b) { native_scale_lut[j] = b->m == INT16_MIN ? 0.0 : static_cast<double>(npu_ldexp_fast_pos(b->channel_scale, b->m));
                       native_qs_lut[j] = b->qs; }
                   break; }
@@ -602,10 +602,10 @@ DenseMatmulStatus gemmini_block_quantized_matmul_auto(struct ggml_gemmini_args_t
         ws_cycle_label = "[gemmini_block_quantized_matmul] ws.Q8_H2 tiled matmul";
         os_message = "[gemmini_block_quantized_matmul_auto] Q8_H2 OS mode is unsupported";
         break;
-      case ggml_gemmini_args_t::weight_format_t::q8_hp1:
-        cpu_cycle_label = "[gemmini_block_quantized_matmul_auto] cpu.Q8_HP1 tiled matmul";
-        ws_cycle_label = "[gemmini_block_quantized_matmul] ws.Q8_HP1 tiled matmul";
-        os_message = "[gemmini_block_quantized_matmul_auto] Q8_HP1 OS mode is unsupported";
+      case ggml_gemmini_args_t::weight_format_t::mxint8:
+        cpu_cycle_label = "[gemmini_block_quantized_matmul_auto] cpu.MXINT8 tiled matmul";
+        ws_cycle_label = "[gemmini_block_quantized_matmul] ws.MXINT8 tiled matmul";
+        os_message = "[gemmini_block_quantized_matmul_auto] MXINT8 OS mode is unsupported";
         break;
       case ggml_gemmini_args_t::weight_format_t::q8_hp2:
         cpu_cycle_label = "[gemmini_block_quantized_matmul_auto] cpu.Q8_HP2 tiled matmul";

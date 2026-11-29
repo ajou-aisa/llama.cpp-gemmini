@@ -227,16 +227,16 @@ cost difference.
 
 Golden of the Residual GEMM (`tests/support/stripe-golden.hpp`, no padding):
 for each (lane, row) and n, runs in block order, fragments of at most DIM of
-the compact K: `p = exact dot`, `q = Sat32(HP1_shift(p, carrier))`,
+the compact K: `p = exact dot`, `q = Sat32(MXINT_shift(p, carrier))`,
 `acc = q`, then `acc = Sat32(acc + q)`. Summing per-run results on the CPU
 instead changes saturating cases and is not done.
 
 Reconstruction: `R[row][n] = sum C_r[lane, row][n] * 256^lane` in checked
 `__int128`, INT64 range checked at the end (the A8 balanced radix 256, 5
 lanes including the carry). C_r already went through the SCU and Sat32; the
-HP1 exponent is never applied again. Tagged `BlockScaledInt64Correction`.
+MXINT exponent is never applied again. Tagged `BlockScaledInt64Correction`.
 
-Merge: `residual::merge_prepared_hp1`, the arithmetic of the Gemmini checked
+Merge: `residual::merge_prepared_mxint`, the arithmetic of the Gemmini checked
 merge (`rmd-compose.cpp merge_rmd_correction_checked`, integer route) cell for
 cell with this stripe's theta and the prepared weight's channel scales:
 `domain = double(R) * double(channel_scale)`, `scaled = domain *
@@ -245,7 +245,7 @@ Bounds/sizes/strides, a missing theta or one without a finite positive F32
 scale, a non-finite channel scale and any non-finite domain/scaled/delta/merged
 value (bit tests, valid under `-ffast-math`) fail the stripe; every cell is
 staged first, so the output and the nonzero count change only on success. The
-Gemmini merge resolved the HP1 route plan per call, i.e. ran
+Gemmini merge resolved the MXINT route plan per call, i.e. ran
 `wreader::validate()` over the whole weight and read every block's column scale
 for every stripe; the run's prepared weight was validated by `prepare_weight()`
 before the run (on a weight cache MISS, or for every node of an uncached or
@@ -282,7 +282,7 @@ residual_fences= residual_compact_k= residual_execution_k= active_lane_rows= rad
 merges_completed= corrections_nonzero= scale_writes= scale_releases= tlb_flushes= generation= status=`
 and the cycle interval `potal.stripe_pipeline` (caller side). The backend
 summary at free and `ggml_backend_potal_stats` carry the same counters
-(`stripe_pipeline_nodes`, `stripe_pipeline_failed`, ...); `hp1_completed`
+(`stripe_pipeline_nodes`, `stripe_pipeline_failed`, ...); `mxint_completed`
 still counts nodes. `t_ns` values are CPU steady-clock observations of
 submission/completion, not device cycles; the NPU record stays
 `unavailable_device_counter`. Logical GEMMs, LOOP_WS invocations, GEMM
@@ -352,7 +352,7 @@ Build directories (host side, all under `llama.cpp-potal/`):
 | Directory | Selection | Use |
 |---|---|---|
 | `build-potal-stripe-d16` | EXSIA, RMD ON, WS, STRIPE_PIPELINE, capacity 2, SEQUENTIAL, LOG_DEBUG=1, LOG_CYCLE=1 | stripe tests and smoke, GPT-2 STRIPE_PIPELINE runs |
-| `build-potal-full-d16` | build-riscv.sh defaults: TENSOR, RMD OFF, FULL, LOG_DEBUG=1, LOG_CYCLE=1 | I8 / HP1 FULL regression with this code |
+| `build-potal-full-d16` | build-riscv.sh defaults: TENSOR, RMD OFF, FULL, LOG_DEBUG=1, LOG_CYCLE=1 | I8 / MXINT FULL regression with this code |
 | `build-potal-ggml-d16`, `build-riscv` | earlier builds | not used here: do not mix their `bin/` with the two above |
 
 ELF facts of these builds (`riscv64-unknown-linux-gnu-readelf -d`): every
@@ -380,13 +380,13 @@ unset LD_LIBRARY_PATH
 /lib/ld-linux-riscv64-lp64d.so.1 --list "$S/llama-cli"
 ```
 
-3. I8 and FULL HP1 regression (new code, the earlier validation selection):
+3. I8 and FULL MXINT regression (new code, the earlier validation selection):
 
 ```bash
 cd "$F"
 ./potal-api-smoke; ./potal-api-smoke
 ./potal-ggml-smoke --case=k16 --verbose; ./potal-ggml-smoke --case=k32 --verbose; ./potal-ggml-smoke --case=sched
-./potal-hp1-smoke --quick && ./potal-hp1-smoke                 # POTAL_HP1_SMOKE PASS
+./potal-mxint-smoke --quick && ./potal-mxint-smoke                 # POTAL_MXINT_SMOKE PASS
 ```
 
 4. Stripe pipeline (hardware-free checks first, then the smoke):
@@ -404,11 +404,11 @@ export GEMMINI_LOG_DIR=/root/potal-stripe-logs; mkdir -p "$GEMMINI_LOG_DIR"
    PASS needs exit 0 and, in this order of evidence: `POTAL_STRIPE_CASE PASS`
    for every case, `POTAL_RESIDUAL_GEMM_PASS`, `POTAL_RECONSTRUCT_MERGE_PASS`,
    `POTAL_STRIPE_GENERATION_WRAP PASS` (full), `POTAL_STRIPE_PIPELINE_SMOKE PASS`.
-   In this build `potal-hp1-smoke` would run the pipeline (the default mode);
+   In this build `potal-mxint-smoke` would run the pipeline (the default mode);
    to run it here in FULL mode use
-   `GEMMINI_MATMUL_MODE=FULL GEMMINI_RMD_BACKEND=CPU ./potal-hp1-smoke`.
+   `GEMMINI_MATMUL_MODE=FULL GEMMINI_RMD_BACKEND=CPU ./potal-mxint-smoke`.
 
-5. GPT-2 Q8_HP1, a prefill long enough for several stripes, then decode. With
+5. GPT-2 MXINT8, a prefill long enough for several stripes, then decode. With
    DIM16 the frozen Main plans of GPT-2's MUL_MATs use `tile_I = 5`, i.e.
    80-row stripes once M >= 80: a prompt of more than 160 tokens gives at least
    3 stripes per prefill node (check `stripe_count=` in the log, do not infer
@@ -441,7 +441,7 @@ D=$GEMMINI_LOG_DIR/debug-log.jsonl
 grep -c '"\[POTAL\] route=ExSIA+block matmul_mode=STRIPE_PIPELINE' "$D"         # pipelined nodes
 grep -o 'stripe_count=[0-9]*' "$D" | sort | uniq -c                              # need some >= 2 (prefill)
 grep -o 'residual_loop_ws=[0-9]*' "$D" | sort | uniq -c | tail                   # need > 0 somewhere
-grep '\[POTAL\] summary' "$D" | grep -o 'stripe_pipeline_failed=[0-9]*\|merges_completed=[0-9]*\|hp1_failed=[0-9]*\|residual_loop_ws=[0-9]*\|stripes_semantic_completed=[0-9]*'
+grep '\[POTAL\] summary' "$D" | grep -o 'stripe_pipeline_failed=[0-9]*\|merges_completed=[0-9]*\|mxint_failed=[0-9]*\|residual_loop_ws=[0-9]*\|stripes_semantic_completed=[0-9]*'
 grep -c 'dispatch=FAILED\|event=run_failed' "$D"                               # must be 0
 grep 'event=queue_wait' "$D" | head -3                                            # backpressure actually happened
 # [POTAL_STRIPE] records in event_sequence order (1 starts a run): prints nothing when ordered
@@ -450,7 +450,7 @@ grep -o 'POTAL_STRIPE\] event=[a-z_]* event_sequence=[0-9]*' "$D" |
 ```
 
    A run counts only with `llama-cli exit=0`, `stripe_pipeline_failed=0`,
-   `hp1_failed=0`, `merges_completed > 0`, `residual_loop_ws > 0`, at least
+   `mxint_failed=0`, `merges_completed > 0`, `residual_loop_ws > 0`, at least
    one node with `stripe_count >= 2`, and no `dispatch=FAILED`/`run_failed`.
    Decode (M=1) nodes are one stripe each: a decode success alone shows no
    inter-stripe overlap; use the prefill nodes' `stripe_count` and their
