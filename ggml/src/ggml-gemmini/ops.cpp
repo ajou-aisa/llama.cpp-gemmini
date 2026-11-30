@@ -99,7 +99,7 @@ void log_outer_cpu_interval(const ggml_gemmini_args_t & args,
         if (cpu_work)
             performance::record_cpu_wall(start.ns, end.ns);
 #endif
-        log::CycleRecord record{args.matmul_layer.c_str(), op, start.counter, end.counter};
+        ggml::npu::log::CycleRecord record{args.matmul_layer.c_str(), op, start.counter, end.counter};
         record.source = start.native_source == GEMMINI_CPU_COUNTER_THREAD_PERF
                             ? "linux_perf_cpu_cycles"
                             : "unavailable";
@@ -138,7 +138,7 @@ void log_outer_cpu_interval(const ggml_gemmini_args_t & args,
         facts["source"]      = record.source;
 #else
         const auto correlation =
-            record.correlation.captured ? record.correlation : log::current_cpu_correlation();
+            record.correlation.captured ? record.correlation : ggml::npu::log::current_cpu_correlation();
         facts = correlation.present || correlation.semantic_context
                     ? nlohmann::json{{"record_type", "CYCLE_INTERVAL"}}
                     : nlohmann::json{{"kind", "cycle"}};
@@ -148,14 +148,14 @@ void log_outer_cpu_interval(const ggml_gemmini_args_t & args,
         tail += trace::metadata_suffix(
             trace::origin_fields(facts, origin, gemmini_trace_reserve_ids(1)),
             facts.contains("kind"));
-        log::cycle.write_decorated(log::serialize_checked_cycle_record(
+        ggml::npu::log::cycle.write_decorated(ggml::npu::log::serialize_checked_cycle_record(
             record,
             totals.cycles_valid_count == 1 && totals.cycles_reason == nullptr,
             totals.cycles_reason,
             nullptr,
             tail));
     } catch (...) {
-        log::cycle.report_failure("Gemmini outer CPU interval");
+        ggml::npu::log::cycle.report_failure("Gemmini outer CPU interval");
     }
 #else
     (void)args;
@@ -1158,8 +1158,8 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
 #if LOG_CYCLE
         using namespace ggml::gemmini;
         try {
-            const auto   route              = detail::normalize_route(args);
-            const char * dense_backend      = detail::backend_route_name(route.backend);
+            const auto   route              = ggml::gemmini::detail::normalize_route(args);
+            const char * dense_backend      = ggml::gemmini::detail::backend_route_name(route.backend);
             const char * packet_backend     = "gemmini_ws";
             using WeightFormat              = ggml_gemmini_args_t::weight_format_t;
             const bool native_q8_cpu_helper = args.weight_format == WeightFormat::q8_h2 ||
@@ -1183,7 +1183,7 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
             json += ",\"execution_id\":" + nlohmann::json(cycle::host_execution_id()).dump();
             json += ",\"matmul_invocation_id\":" + std::to_string(matmul_invocation_id) +
                     ",\"run_id\":" + (run_id ? std::to_string(*run_id) : "null") +
-                    ",\"configured_dense_backend\":\"" + detail::backend_route_name(route.backend) +
+                    ",\"configured_dense_backend\":\"" + ggml::gemmini::detail::backend_route_name(route.backend) +
                     "\",\"dense_scu_mode\":" + (dense_cpu ? "\"not_executed_cpu\"" : "null") +
                     ",\"dense_scale_mode\":" +
                     (dense_cpu
@@ -1238,9 +1238,9 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
                                              origin,
                                              gemmini_trace_reserve_ids(1))) +
                     '}';
-            log::cycle.write_decorated(json);
+            ggml::npu::log::cycle.write_decorated(json);
         } catch (...) {
-            log::cycle.report_failure("Gemmini matmul configuration");
+            ggml::npu::log::cycle.report_failure("Gemmini matmul configuration");
         }
 #endif
     };
@@ -1830,7 +1830,7 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
 #if LOG_CYCLE
         for (const auto & profile : telemetry_profiles) {
             ggml::npu::emit_cycle_telemetry(
-                ggml::gemmini::detail::pipeline_stripe_telemetry(layer, profile));
+                ggml::npu::detail::pipeline_stripe_telemetry(layer, profile));
         }
         const auto   rmd_telemetry_invocation_end = ggml::npu::read_matmul_cpu_sample();
         const char * bundle_id                    = std::getenv("GGML_GEMMINI_RUNTIME_BUNDLE_ID");
