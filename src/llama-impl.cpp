@@ -143,7 +143,7 @@ static std::string gguf_data_to_str(enum gguf_type type, const void * data, int 
     }
 }
 
-std::string gguf_kv_to_str(const struct gguf_context * ctx_gguf, int i) {
+std::string gguf_kv_to_str(const struct gguf_context * ctx_gguf, int i, int max_n) {
     const enum gguf_type type = gguf_get_kv_type(ctx_gguf, i);
 
     switch (type) {
@@ -152,7 +152,8 @@ std::string gguf_kv_to_str(const struct gguf_context * ctx_gguf, int i) {
         case GGUF_TYPE_ARRAY:
             {
                 const enum gguf_type arr_type = gguf_get_arr_type(ctx_gguf, i);
-                int arr_n = gguf_get_arr_n(ctx_gguf, i);
+                const int all_n = gguf_get_arr_n(ctx_gguf, i);
+                const int arr_n = max_n >= 0 && max_n < all_n ? max_n : all_n;
                 const void * data = arr_type == GGUF_TYPE_STRING ? nullptr : gguf_get_arr_data(ctx_gguf, i);
                 std::stringstream ss;
                 ss << "[";
@@ -171,6 +172,9 @@ std::string gguf_kv_to_str(const struct gguf_context * ctx_gguf, int i) {
                     if (j < arr_n - 1) {
                         ss << ", ";
                     }
+                }
+                if (arr_n < all_n) {
+                    ss << ", ...";
                 }
                 ss << "]";
                 return ss.str();

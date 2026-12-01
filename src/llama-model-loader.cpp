@@ -674,8 +674,10 @@ llama_model_loader::llama_model_loader(
                 ? format("%s[%s,%zu]", gguf_type_name(type), gguf_type_name(gguf_get_arr_type(meta.get(), i)), gguf_get_arr_n(meta.get(), i))
                 : gguf_type_name(type);
 
-            std::string value          = gguf_kv_to_str(meta.get(), i);
             const size_t MAX_VALUE_LEN = 40;
+            // Only the first MAX_VALUE_LEN characters are printed, and as many array elements
+            // already fill them: a vocabulary is not turned into one long string to be cut.
+            std::string value          = gguf_kv_to_str(meta.get(), i, MAX_VALUE_LEN);
             if (value.size() > MAX_VALUE_LEN) {
                 value = format("%s...", value.substr(0, MAX_VALUE_LEN - 3).c_str());
             }
