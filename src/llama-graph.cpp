@@ -7,7 +7,7 @@
 #if defined(GGML_GEMMINI_PB) || defined(GGML_GEMMINI_FP32)
 #include "ggml-gemmini.h"
 #endif
-#if GGML_GEMMINI_ENABLE_A4NKS_ATTENTION || GGML_POTAL_ATTENTION
+#if GGML_GEMMINI_ENABLE_A4NKS_ATTENTION || GGML_POTAL_ATTENTION || GGML_GEMMINI_TENSOR_ATTENTION
 #include "ggml-gemmini.h"
 #endif
 
@@ -1268,7 +1268,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         kq->src[2] = kq_mask;
 #else
 #line 1265
-#if GGML_GEMMINI_ENABLE_A4NKS_ATTENTION || GGML_POTAL_ATTENTION
+#if GGML_GEMMINI_ENABLE_A4NKS_ATTENTION || GGML_POTAL_ATTENTION || GGML_GEMMINI_TENSOR_ATTENTION
         const bool potal_attention = cparams.offload_kqv &&
             (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16) &&
             (v->type == GGML_TYPE_F32 || v->type == GGML_TYPE_F16) && q->type == GGML_TYPE_F32;
@@ -1348,7 +1348,7 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         ggml_backend_sched_set_tensor_backend(sched, kqv, selected);
 #else
 #line 1329
-#if GGML_GEMMINI_ENABLE_A4NKS_ATTENTION || GGML_POTAL_ATTENTION
+#if GGML_GEMMINI_ENABLE_A4NKS_ATTENTION || GGML_POTAL_ATTENTION || GGML_GEMMINI_TENSOR_ATTENTION
         if (potal_attention) {
             ggml_gemmini_set_attention_role(kqv, GGML_GEMMINI_ATTENTION_PV);
 #if GGML_GEMMINI_ENABLE_A4NKS_ATTENTION

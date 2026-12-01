@@ -153,17 +153,21 @@ int32_t clip_quantized(int32_t value) {
 }
 
 bool set_scale(const TensorStats & stats, Meta & meta) {
-    if (stats.count == 0 || stats.max_abs == 0.0) {
-        meta.scale = 1.0f;
-        return true;
-    }
-
-    meta.scale = static_cast<float>(
-        stats.max_abs / static_cast<float>(ggml::npu::config::GGML_GEMMINI_ACTIVATION_QMAX));
+    meta.scale = scale_for(stats.count == 0 ? 0.0 : stats.max_abs);
     return std::isfinite(meta.scale) && meta.scale > 0.0f;
 }
 
 } // namespace
+
+float scale_for(double max_abs) {
+    if (max_abs == 0.0)
+        return 1.0f;
+    return static_cast<float>(max_abs / static_cast<float>(ggml::npu::config::GGML_GEMMINI_ACTIVATION_QMAX));
+}
+
+int32_t quantize_value(float value, float scale) {
+    return clip_quantized(quantize_to_i32(value, scale));
+}
 
 void set_config(Meta & meta) {
     (void)meta;

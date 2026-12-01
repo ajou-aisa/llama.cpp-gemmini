@@ -10,6 +10,11 @@ struct npu_matmul_args;
 namespace ggml::npu::quants::act::tensor {
 void set_config(Meta & meta);
 
+// TENSOR quantization of one value set (RMD off): one symmetric scale, max|x| / QMAX (1 when all
+// are zero), and each value rounded to nearest (lrint) and clipped to [QMIN, QMAX].
+float scale_for(double max_abs);
+int32_t quantize_value(float value, float scale);
+
 bool quantize(const ggml_tensor * src, npu_matmul_args & args);
 
 bool dequantize_activation(float *                     dst,

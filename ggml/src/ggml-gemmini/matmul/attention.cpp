@@ -13,6 +13,10 @@
 #include "../../ggml-npu-common/quantization/common/math.hpp"
 #include "../../ggml-npu-common/residual/rmd/rmd-bitmap-builder.hpp"
 #include "../residual/rmd/rmd-run-aware.hpp"
+#if GGML_GEMMINI_TENSOR_ATTENTION
+#include "execution.hpp"
+#include "../../ggml-npu-common/quantization/activation/tensor/tensor.hpp"
+#endif
 #if defined(GGML_GEMMINI_CUDA_CPU_EXACT)
 #include "../../ggml-npu-common/evaluation/cuda-exact/ggml-cuda-potal-attention.h"
 #endif
@@ -591,6 +595,111 @@ rmd::RmdStatus attention_execute(ggml_tensor * op, AttentionMetrics & metrics, A
         if (cache) cache->entries.clear();
         return RmdStatus::overflow;
     }
+}
+#elif GGML_GEMMINI_TENSOR_ATTENTION
+// Gemmini attention: KQ and KQV quantized as a linear layer's activations are (TENSOR, one scale
+// per operand of the node) and multiplied head by head on Gemmini, int8 x int8 -> int32 (WS).
+namespace {
+std::atomic<uint64_t> tensor_completed_qk{0}, tensor_completed_pv{0};
+
+// src[k, row, i2, i3] as ggml_mul_mat reads it, for an F16 or F32 view with any strides.
+float element(const ggml_tensor & t, size_t k, size_t row, size_t i2, size_t i3) {
+    const char * p = static_cast<const char *>(t.data) + k*t.nb[0] + row*t.nb[1] + i2*t.nb[2] + i3*t.nb[3];
+    if (t.type == GGML_TYPE_F16) return ggml_fp16_to_fp32(*reinterpret_cast<const ggml_fp16_t *>(p));
+    return *reinterpret_cast<const float *>(p);
+}
+
+float operand_scale(const ggml_tensor & t) {
+    double max_abs = 0.0;
+    for (int64_t i3 = 0; i3 < t.ne[3]; ++i3)
+        for (int64_t i2 = 0; i2 < t.ne[2]; ++i2)
+            for (int64_t row = 0; row < t.ne[1]; ++row)
+                for (int64_t k = 0; k < t.ne[0]; ++k) {
+                    const float x = element(t, k, row, i2, i3);
+                    if (std::isfinite(x)) max_abs = std::max(max_abs, std::fabs(double(x)));
+                }
+    return quants::act::tensor::scale_for(max_abs);
+}
+
+// Keeps the compiler from moving stores to a buffer past the Gemmini commands that read it.
+inline void memory_barrier(const void * p) { asm volatile("" : : "r"(p) : "memory"); }
+} // namespace
+
+const char * attention_execution_backend() {
+    return "gemmini_tensor";
+}
+
+int attention_anchor() {
+    return 0;
+}
+
+uint64_t attention_completed_nodes(ggml_gemmini_attention_role role) {
+    return (role == GGML_GEMMINI_ATTENTION_QK ? tensor_completed_qk : tensor_completed_pv).load();
+}
+
+bool attention_supported(const ggml_tensor * op) {
+    if (!op || ggml_gemmini_get_attention_role(op) == GGML_GEMMINI_ATTENTION_NONE ||
+        op->type != GGML_TYPE_F32 || !ggml_is_contiguous(op) || !op->src[0] || !op->src[1]) return false;
+    const auto & a = *op->src[0];
+    const auto & b = *op->src[1];
+    if ((a.type != GGML_TYPE_F32 && a.type != GGML_TYPE_F16) || b.type != GGML_TYPE_F32) return false;
+    return a.ne[0] == b.ne[0] && b.ne[2] % a.ne[2] == 0 && b.ne[3] % a.ne[3] == 0 &&
+           op->ne[0] == a.ne[1] && op->ne[1] == b.ne[1] && op->ne[2] == b.ne[2] && op->ne[3] == b.ne[3];
+}
+
+rmd::RmdStatus attention_execute(ggml_tensor * op, AttentionMetrics & metrics, AttentionCache *) {
+    if (!attention_supported(op)) return rmd::RmdStatus::unsupported_route;
+    if (!op->data || !op->src[0]->data || !op->src[1]->data) return rmd::RmdStatus::invalid_arguments;
+    const auto & a = *op->src[0];  // K or V: B of the product, K x J
+    const auto & b = *op->src[1];  // Q or softmax(KQ): A of the product, I x K
+    const size_t K = size_t(a.ne[0]), J = size_t(a.ne[1]), I = size_t(b.ne[1]);
+    const size_t r2 = size_t(b.ne[2] / a.ne[2]), r3 = size_t(b.ne[3] / a.ne[3]);
+    const float scale_a = operand_scale(a), scale_b = operand_scale(b);
+    const float scale = scale_a * scale_b;
+    try {
+        const auto & transport = *gemmini_rocc_transport();
+        // Linux sfence.vma does not reach Gemmini's TLB, and these buffers can land on remapped pages.
+        gemmini_command_t command;
+        const gemmini_flush_desc_t flush{false};
+        require_command("attention flush encoding", gemmini_encode_flush(&flush, &command));
+        require_command("attention flush", gemmini_issue(&transport, &command, nullptr));
+        std::vector<int8_t> packed_a(I*K), packed_b(K*J);
+        std::vector<int32_t> c(I*J);
+        size_t packed_head = SIZE_MAX;
+        for (size_t i3 = 0; i3 < size_t(b.ne[3]); ++i3)
+            for (size_t i2 = 0; i2 < size_t(b.ne[2]); ++i2) {
+                const size_t head = (i3/r3)*size_t(a.ne[2]) + i2/r2;
+                if (head != packed_head) {  // grouped-query heads share their K or V head
+                    for (size_t k = 0; k < K; ++k)
+                        for (size_t j = 0; j < J; ++j)
+                            packed_b[k*J+j] = int8_t(quants::act::tensor::quantize_value(
+                                element(a, k, j, i2/r2, i3/r3), scale_a));
+                    packed_head = head;
+                }
+                for (size_t i = 0; i < I; ++i)
+                    for (size_t k = 0; k < K; ++k)
+                        packed_a[i*K+k] = int8_t(quants::act::tensor::quantize_value(element(b, k, i, i2, i3), scale_b));
+                memory_barrier(packed_a.data());
+                memory_barrier(packed_b.data());
+                tiled_matmul_auto(transport, I, J, K, packed_a.data(), packed_b.data(), nullptr, c.data(),
+                                  K, J, 0, J,
+                                  MVIN_SCALE_IDENTITY, MVIN_SCALE_IDENTITY, MVIN_SCALE_IDENTITY,
+                                  GEMMINI_ACT_NONE, ACC_SCALE_IDENTITY, 0,
+                                  false, false, false, true, false, 0, WS);
+                memory_barrier(c.data());
+                auto * out = reinterpret_cast<char *>(op->data) + i2*op->nb[2] + i3*op->nb[3];
+                for (size_t i = 0; i < I; ++i) {
+                    auto * row = reinterpret_cast<float *>(out + i*op->nb[1]);
+                    for (size_t j = 0; j < J; ++j) row[j] = float(c[i*J+j]) * scale;
+                }
+            }
+    } catch (const std::bad_alloc &) {
+        return rmd::RmdStatus::allocation_failure;
+    }
+    const bool qk = ggml_gemmini_get_attention_role(op) == GGML_GEMMINI_ATTENTION_QK;
+    ++(qk ? metrics.qk_nodes : metrics.pv_nodes);
+    ++(qk ? tensor_completed_qk : tensor_completed_pv);
+    return rmd::RmdStatus::success;
 }
 #else
 const char * attention_execution_backend() {
