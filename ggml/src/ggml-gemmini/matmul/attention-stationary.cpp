@@ -1,5 +1,7 @@
 #include "attention-stationary.hpp"
 #include "npu-matmul-config.hpp"
+#include "../ggml-gemmini-args.h"
+#include "../residual/rmd/rmd-executor.hpp"
 #include "../../ggml-npu-common/quantization/activation/exsia/local.hpp"
 #include "../../ggml-npu-common/quantization/common/mxint_scu.hpp"
 #include "../../ggml-npu-common/quantization/common/math.hpp"
