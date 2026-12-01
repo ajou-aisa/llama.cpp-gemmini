@@ -1,6 +1,9 @@
 #include "../residual/rmd/rmd-executor.hpp"
 #include "../../ggml-npu-common/profiling/include/npu/trace-context.hpp"
 #include "dense.hpp"
+#if defined(GGML_GEMMINI_HAS_OPENMP)
+#include <omp.h>
+#endif
 #if defined(GGML_GEMMINI_PB)
 #include "../pb/pb-exec.hpp"
 #endif

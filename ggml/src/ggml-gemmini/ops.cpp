@@ -63,6 +63,9 @@
 #endif
 
 #include "ops.hpp"
+#if defined(GGML_GEMMINI_HAS_OPENMP)
+#include <omp.h>
+#endif
 #include "potal-sensitivity.hpp"
 #if defined(GGML_GEMMINI_CUDA_RTN)
 #include "../ggml-npu-common/evaluation/cuda-rtn/ggml-cuda-rtn.h"
