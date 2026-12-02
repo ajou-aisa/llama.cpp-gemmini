@@ -72,8 +72,14 @@ bool compute_tensor_stats(const float *               src_data,
     if (!src_data)
         return false;
 
-    double sum    = 0.0;
-    double sum_sq = 0.0;
+    double sum     = 0.0;
+    double sum_sq  = 0.0;
+    double max_abs = 0.0;
+    size_t count   = 0;
+#if defined(GGML_GEMMINI_HAS_OPENMP) && !GGML_GEMMINI_ENABLE_RMD
+    // Without RMD only max|x| and the count are used (set_scale): no summation order changes them.
+#pragma omp parallel for reduction(+ : sum, sum_sq, count) reduction(max : max_abs)
+#endif
     for (size_t row = 0; row < args.I; ++row) {
         for (size_t col = 0; col < args.K; ++col) {
             const float value = src_data[row * args.K + col];
@@ -83,10 +89,12 @@ bool compute_tensor_stats(const float *               src_data,
             const double x = static_cast<double>(value);
             sum += x;
             sum_sq += x * x;
-            stats.max_abs = std::max(stats.max_abs, std::fabs(x));
-            ++stats.count;
+            max_abs = std::max(max_abs, std::fabs(x));
+            ++count;
         }
     }
+    stats.max_abs = max_abs;
+    stats.count   = count;
 
     if (stats.count == 0)
         return false;
@@ -211,6 +219,17 @@ bool quantize(const ggml_tensor * src, npu_matmul_args & args) {
     if (!set_scale(scale_stats, *meta))
         return false;
 
+#if !GGML_GEMMINI_ENABLE_RMD
+    // Each value is quantized on its own and stored in its own byte: rows split over the cores.
+    bool stored = true;
+#if defined(GGML_GEMMINI_HAS_OPENMP)
+#pragma omp parallel for reduction(&& : stored)
+#endif
+    for (size_t row = 0; row < args.I; ++row)
+        for (size_t col = 0; col < args.K; ++col)
+            stored = args.A.set(row, col, quantize_value(src_data[row * args.K + col], meta->scale)) && stored;
+    return stored;
+#else
     for (size_t row = 0; row < args.I; ++row) {
         for (size_t col = 0; col < args.K; ++col) {
             const size_t  idx = row * args.K + col;
@@ -219,7 +238,6 @@ bool quantize(const ggml_tensor * src, npu_matmul_args & args) {
             if (!args.A.set(row, col, q))
                 return false;
 
-#if GGML_GEMMINI_ENABLE_RMD
             const int64_t wide_residual = static_cast<int64_t>(q32) - static_cast<int64_t>(q);
             if (wide_residual < std::numeric_limits<int32_t>::min() ||
                 wide_residual > std::numeric_limits<int32_t>::max())
@@ -228,11 +246,9 @@ bool quantize(const ggml_tensor * src, npu_matmul_args & args) {
             if (outliers.is_marked(row, col) && residual != 0 &&
                 !residual_capture.add_residual(row, col, residual))
                 return false;
-#endif
         }
     }
 
-#if GGML_GEMMINI_ENABLE_RMD
     const auto payload = residual_capture.finish();
     if (payload.packet)
         meta->rmd_packets.push_back(payload.packet);
@@ -240,9 +256,8 @@ bool quantize(const ggml_tensor * src, npu_matmul_args & args) {
         meta->direct_residuals.push_back(payload.direct);
     if (residual_capture.status() != ggml::npu::rmd::RmdStatus::success)
         return false;
-#endif
-
     return true;
+#endif
 }
 
 bool dequantize_activation(float *                     dst,

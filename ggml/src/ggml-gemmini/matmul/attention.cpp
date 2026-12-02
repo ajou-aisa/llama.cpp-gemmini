@@ -611,13 +611,15 @@ float element(const ggml_tensor & t, size_t k, size_t row, size_t i2, size_t i3)
 
 float operand_scale(const ggml_tensor & t) {
     double max_abs = 0.0;
-    for (int64_t i3 = 0; i3 < t.ne[3]; ++i3)
-        for (int64_t i2 = 0; i2 < t.ne[2]; ++i2)
-            for (int64_t row = 0; row < t.ne[1]; ++row)
-                for (int64_t k = 0; k < t.ne[0]; ++k) {
-                    const float x = element(t, k, row, i2, i3);
-                    if (std::isfinite(x)) max_abs = std::max(max_abs, std::fabs(double(x)));
-                }
+    const int64_t rows = t.ne[1]*t.ne[2]*t.ne[3];  // a maximum: any split of the rows gives the same
+#if defined(GGML_GEMMINI_HAS_OPENMP)
+#pragma omp parallel for reduction(max : max_abs)
+#endif
+    for (int64_t r = 0; r < rows; ++r)
+        for (int64_t k = 0; k < t.ne[0]; ++k) {
+            const float x = element(t, k, r % t.ne[1], (r / t.ne[1]) % t.ne[2], r / (t.ne[1]*t.ne[2]));
+            if (std::isfinite(x)) max_abs = std::max(max_abs, std::fabs(double(x)));
+        }
     return quants::act::tensor::scale_for(max_abs);
 }
 
@@ -669,13 +671,20 @@ rmd::RmdStatus attention_execute(ggml_tensor * op, AttentionMetrics & metrics, A
         for (size_t i3 = 0; i3 < size_t(b.ne[3]); ++i3)
             for (size_t i2 = 0; i2 < size_t(b.ne[2]); ++i2) {
                 const size_t head = (i3/r3)*size_t(a.ne[2]) + i2/r2;
+                // Packing and scaling split their rows over the cores; Gemmini is commanded from here.
                 if (head != packed_head) {  // grouped-query heads share their K or V head
+#if defined(GGML_GEMMINI_HAS_OPENMP)
+#pragma omp parallel for
+#endif
                     for (size_t k = 0; k < K; ++k)
                         for (size_t j = 0; j < J; ++j)
                             packed_b[k*J+j] = int8_t(quants::act::tensor::quantize_value(
                                 element(a, k, j, i2/r2, i3/r3), scale_a));
                     packed_head = head;
                 }
+#if defined(GGML_GEMMINI_HAS_OPENMP)
+#pragma omp parallel for
+#endif
                 for (size_t i = 0; i < I; ++i)
                     for (size_t k = 0; k < K; ++k)
                         packed_a[i*K+k] = int8_t(quants::act::tensor::quantize_value(element(b, k, i, i2, i3), scale_b));
@@ -688,6 +697,9 @@ rmd::RmdStatus attention_execute(ggml_tensor * op, AttentionMetrics & metrics, A
                                   false, false, false, true, false, 0, WS);
                 memory_barrier(c.data());
                 auto * out = reinterpret_cast<char *>(op->data) + i2*op->nb[2] + i3*op->nb[3];
+#if defined(GGML_GEMMINI_HAS_OPENMP)
+#pragma omp parallel for
+#endif
                 for (size_t i = 0; i < I; ++i) {
                     auto * row = reinterpret_cast<float *>(out + i*op->nb[1]);
                     for (size_t j = 0; j < J; ++j) row[j] = float(c[i*J+j]) * scale;

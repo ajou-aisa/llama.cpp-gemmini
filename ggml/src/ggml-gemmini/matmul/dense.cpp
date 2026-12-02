@@ -1267,6 +1267,9 @@ void MatMul::commit_output_transaction() {
     if (output_destination_ == nullptr || args_ptr_ == nullptr)
         return;
     const auto commit_start = read_matmul_cpu_sample();
+#if defined(GGML_GEMMINI_HAS_OPENMP)
+#pragma omp parallel for
+#endif
     for (size_t row = 0; row < args().I; ++row) {
         for (size_t column = 0; column < args().J; ++column) {
             const size_t offset         = row * output_row_stride_ + column * output_col_stride_;

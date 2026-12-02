@@ -262,6 +262,11 @@ DenseMatmulStatus tiled_matmul_auto_baseline_dense(
     if (block_weight_route)
       block_acc.assign(dim_I * dim_J, 0.0);
 
+    // The host loops around the Gemmini call split their rows over the cores; Gemmini itself is
+    // commanded from this thread only (RoCC is wired to core 0).
+#if defined(GGML_GEMMINI_HAS_OPENMP)
+#pragma omp parallel for
+#endif
     for (size_t i = 0; i < dim_I; ++i)
       for (size_t j = 0; j < dim_J; ++j)
         args->f_out[i * out_row_stride + j * out_col_stride] = 0.0f;
@@ -304,20 +309,27 @@ DenseMatmulStatus tiled_matmul_auto_baseline_dense(
 
     if (route.weight_quant == baseline_weight_quant_t::TENSOR && !args->weight_i8_scale_active) {
       ggml::npu::dequantize(*args, 0, dim_K, acc32.data(), dim_J);
-    } else {
+    } else if (block_weight_route) {
+#if defined(GGML_GEMMINI_HAS_OPENMP)
+#pragma omp parallel for
+#endif
       for (size_t i = 0; i < dim_I; ++i)
-        for (size_t j = 0; j < dim_J; ++j) {
-          const size_t output_offset = i * out_row_stride + j * out_col_stride;
-          if (block_weight_route) {
-            args->f_out[output_offset] += static_cast<float>(block_acc[i * dim_J + j] * activation_scales[i]);
-          } else {
-            float weight_scale = 0.0f;
-            if (!baseline_weight_scale_provider(*args, route.weight_quant, j, 0, weight_scale))
-              return DenseMatmulStatus::invalid_contract;
-            args->f_out[output_offset] += static_cast<float>(
-                static_cast<double>(acc32[i * dim_J + j]) * weight_scale * activation_scales[i]);
-          }
-        }
+        for (size_t j = 0; j < dim_J; ++j)
+          args->f_out[i * out_row_stride + j * out_col_stride] +=
+              static_cast<float>(block_acc[i * dim_J + j] * activation_scales[i]);
+    } else {
+      // One scale per output channel, read once rather than once per output element.
+      std::vector<float> weight_scales(dim_J);
+      for (size_t j = 0; j < dim_J; ++j)
+        if (!baseline_weight_scale_provider(*args, route.weight_quant, j, 0, weight_scales[j]))
+          return DenseMatmulStatus::invalid_contract;
+#if defined(GGML_GEMMINI_HAS_OPENMP)
+#pragma omp parallel for
+#endif
+      for (size_t i = 0; i < dim_I; ++i)
+        for (size_t j = 0; j < dim_J; ++j)
+          args->f_out[i * out_row_stride + j * out_col_stride] += static_cast<float>(
+              static_cast<double>(acc32[i * dim_J + j]) * weight_scales[j] * activation_scales[i]);
     }
 
     const uint64_t end = ggml::npu::cycle::read();
