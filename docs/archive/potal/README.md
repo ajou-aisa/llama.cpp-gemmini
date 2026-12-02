@@ -1,7 +1,7 @@
 # PoTAL historical reports
 
 These 36 H3 reports are snapshots, not current capability or hardware validation claims.
-Phase 2C moved them without changing any bytes. Source paths, commit identities, measurements, rejected designs, negative overlap/performance results, and failed GPT-2 runs remain as originally recorded. Current boundaries are in [Phase 2C](../../socmulator/phase2/experiment-isolation.md).
+Phase 2C moved them without changing any bytes. Source paths, commit identities, measurements, rejected designs, negative overlap/performance results, and failed GPT-2 runs remain as originally recorded. Current boundaries are in [Phase 2C](../../diollama/phase2/experiment-isolation.md).
 
 All referenced /tmp, /home and /media artifacts were unavailable on this workstation on 2026-11-26. They remain external lab-host provenance, not rerun evidence. The per-report SHA-256 and exact artifact-path availability ledger is build-npu/phase2c-evidence/archive-inventory.json. No historical result is promoted to a present PASS.
 

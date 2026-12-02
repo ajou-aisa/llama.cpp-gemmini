@@ -97,7 +97,7 @@ registrations. Every moved path is in `source-moves.json`.
 ## Commands and scope
 
 The shared build definitions changed, so the full Phase 2B matrix ran once,
-using the existing `socm-baseline:ubuntu24` image and
+using the existing `diollama-baseline:ubuntu24` image and
 `build-npu/run-npu-matrix.sh`. No image or dependency was downloaded.
 `final-mac.sh`, `final-linux.sh`, and `final-pb.sh` under E record the exact
 commands and reused build directories. The only subsequent production

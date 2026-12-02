@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 source_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
-build="$HOME/.cache/socmulator-phase4-20261127/potal-int8-d16-protocol-final"
+build="$HOME/.cache/diollama-phase4-20261127/potal-int8-d16-protocol-final"
 taskset -c 8 nice -n 19 cmake -S "$source_root" -B "$build" \
   -DNPU_PROTOCOL=ON -DGGML_NPU=POTAL -DNPU_API_ONLY=ON -DNPU_PRECISION=INT8 \
   -DNPU_TRANSPORT=REFERENCE -DNPU_D=16 -DNPU_SPAD_BANKS=4 -DNPU_SPAD_BANK_ROWS=4096 \

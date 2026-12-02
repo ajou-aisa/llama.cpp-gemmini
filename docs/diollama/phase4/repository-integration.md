@@ -1,7 +1,7 @@
 # Repository and build integration
 
 The package is intentionally inside llama.cpp so its standalone APIs can use
-it without a SoCmulator parent checkout. It has a single source tree:
+it without a DioLlama parent checkout. It has a single source tree:
 
 ```text
 ggml/src/ggml-npu-protocol           C11 codec/config/session/registry

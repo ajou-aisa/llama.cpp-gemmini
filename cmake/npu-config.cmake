@@ -517,7 +517,7 @@ else()
     set(_npu_rtl_ref "https://github.com/ajou-aisa/chipyard-aisa potal fab3d2620c0d8b688bd8c151ce9f3c775737175d (generators/potal)")
 endif()
 file(WRITE "${NPU_GENERATED_DIR}/npu_build_manifest.json" "{
-  \"schema\": \"socmulator.npu_build_manifest/1\",
+  \"schema\": \"diollama.npu_build_manifest/1\",
   \"architecture\": \"${GGML_NPU}\",
   \"precision\": \"${_NPU_PRECISION_NAME}\",
   \"arithmetic_type\": \"${_NPU_ARITHMETIC_TYPE}\",

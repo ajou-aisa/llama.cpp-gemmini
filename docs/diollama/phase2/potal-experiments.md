@@ -75,7 +75,7 @@ and `experiments/`.
 To reproduce on Linux with the existing image:
 
 ```sh
-docker run --rm -v "$PWD:/src" -w /src socm-baseline:ubuntu24 \
+docker run --rm -v "$PWD:/src" -w /src diollama-baseline:ubuntu24 \
   bash build-npu/phase2c-evidence/check-experiments.sh
 ```
 

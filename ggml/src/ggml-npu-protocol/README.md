@@ -125,12 +125,12 @@ From WSL, the requested isolated build is:
 ```sh
 taskset -c 7 nice -n19 cmake \
   -S /mnt/c/Users/mojoi/Projects/SoCmulator/llama.cpp/ggml/src/ggml-npu-protocol \
-  -B "$HOME/.cache/socmulator-phase4-20261127/protocol-core" \
+  -B "$HOME/.cache/diollama-phase4-20261127/protocol-core" \
   -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_FLAGS=-Werror -DCMAKE_CXX_FLAGS=-Werror
 taskset -c 7 nice -n19 cmake \
-  --build "$HOME/.cache/socmulator-phase4-20261127/protocol-core" --parallel 1
+  --build "$HOME/.cache/diollama-phase4-20261127/protocol-core" --parallel 1
 taskset -c 7 nice -n19 ctest \
-  --test-dir "$HOME/.cache/socmulator-phase4-20261127/protocol-core" \
+  --test-dir "$HOME/.cache/diollama-phase4-20261127/protocol-core" \
   --output-on-failure
 ```
 

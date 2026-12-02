@@ -60,13 +60,13 @@ runtime was not ported; the separate FP32 overlay was not changed.
 
 ## Commands actually used
 
-Host is macOS arm64; native Linux runs inside `socm-baseline:ubuntu24`.
+Host is macOS arm64; native Linux runs inside `diollama-baseline:ubuntu24`.
 The container mounts the source at `/src`, matching the saved baseline.
 
 ```sh
 docker run --rm -v "$PWD:/src" -w /src \
   -e OUT_SUFFIX=/phase2a-linux -e JOBS=12 \
-  socm-baseline:ubuntu24 bash build-npu/run-npu-matrix.sh pb
+  diollama-baseline:ubuntu24 bash build-npu/run-npu-matrix.sh pb
 
 # Equivalent preset configurations, performed by that matrix:
 cmake --preset gemmini-int8-d32-pb-reference \

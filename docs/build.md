@@ -25,7 +25,7 @@ remain supported. An explicit CPU logging option remains independent of cycle lo
 NPU geometry is a build input: `GGML_NPU`, `NPU_PRECISION`, `NPU_D`, `NPU_SPAD_*`,
 `NPU_ACC_*`, `NPU_DMA_MAX_BYTES`, `NPU_INDEX_ENTRIES`, `NPU_SCALE_ENTRIES` and
 `NPU_TRANSPORT`. Select `REFERENCE` for host execution or `ROCC` for RISC-V hardware.
-See [NPU configuration](socmulator/npu-build.md) for presets and parameter validation.
+See [NPU configuration](diollama/npu-build.md) for presets and parameter validation.
 The Gemmini API is internal; `GEMMINI_SW_PATH` is accepted only for the FP32 overlay.
 
 ### Optional PoTal attention quantization

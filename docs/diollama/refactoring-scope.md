@@ -6,7 +6,7 @@ build-matrix.md, experiment-inventory.md) and what Phase 1 changed.
 
 ## Baseline that Phase 1 must preserve
 
-* Software: llama.cpp-gemmini `socmulator-dev` @ `64a072a`, clean tree.
+* Software: llama.cpp-gemmini `diollama-dev` @ `64a072a`, clean tree.
 * External SDK actually compiled: RISC-V-DynDNN-gemmini-include `develop`
   `fcfcf5ce` (gemmini.h sha256 `a6d7207d…`). The 205 KB gemmini-aisa copy
   (`185293e8`) is its ancestor and does not compile against this tree.

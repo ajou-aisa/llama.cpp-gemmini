@@ -101,7 +101,7 @@ rechecks. Stage logs are types-*, quant-*, residual-*, profiling-*, common-* and
 extraction-* under E. Representative numerical tests ran after each stage;
 the full matrix ran once, followed only by affected rechecks.
 
-The existing socm-baseline:ubuntu24 image and build-npu/run-npu-matrix.sh were
+The existing diollama-baseline:ubuntu24 image and build-npu/run-npu-matrix.sh were
 reused. E/final-mac.sh, final-linux.sh and final-pb.sh record the exact final
 commands. Linux builds reuse build-npu/phase2a-linux after preserving its logs;
 new logs are copied by lane into E/final/linux-logs. No image or dependency was

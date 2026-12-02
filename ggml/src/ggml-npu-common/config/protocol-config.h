@@ -7,7 +7,7 @@
 
 /*
  * Optional adapter boundary, not a dependency of CPU numerical software.
- * Revision numbers name the same contracts as SoCmulator's IsaRevision:
+ * Revision numbers name the same contracts as DioLlama's IsaRevision:
  * GemminiAisaV1=1 (185293e8), PoTALAisaV1=2 (fab3d262).
  * Compiler/transport/build hash are provenance, not hardware identity.
  */

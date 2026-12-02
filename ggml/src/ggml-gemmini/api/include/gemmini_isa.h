@@ -5,7 +5,7 @@
  * aisa-customizations, GemminiISA.scala / LocalAddr.scala / CounterFile.scala)
  * and the field layout of the SDK macros the backend issued before Phase 1
  * (gemmini.h, RISC-V-DynDNN-gemmini-include develop fcfcf5ce). See
- * docs/socmulator/isa-contract.md for the per-command contract.
+ * docs/diollama/isa-contract.md for the per-command contract.
  *
  * Only commands the llama.cpp backend issues are exposed. LOOP_CONV_WS and its
  * configs exist in the RTL but have no encoder here.

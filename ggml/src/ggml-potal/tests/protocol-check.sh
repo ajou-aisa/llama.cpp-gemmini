@@ -6,7 +6,7 @@ case "$precision" in
   INT8|INT4) ;;
   *) echo "usage: $0 [INT8|INT4]" >&2; exit 2 ;;
 esac
-build="$HOME/.cache/socmulator-phase4-20261127/potal-${precision,,}-unified-protocol"
+build="$HOME/.cache/diollama-phase4-20261127/potal-${precision,,}-unified-protocol"
 taskset -c 8 nice -n 19 cmake -S "$source_root" -B "$build" \
   -DNPU_PROTOCOL=ON -DGGML_NPU=POTAL -DNPU_API_ONLY=ON -DNPU_PRECISION="$precision" \
   -DNPU_TRANSPORT=REFERENCE -DNPU_D=32 -DNPU_SPAD_BANKS=4 -DNPU_SPAD_BANK_ROWS=2048 \

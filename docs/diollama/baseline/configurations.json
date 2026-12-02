@@ -1,5 +1,5 @@
 {
-  "schema": "socmulator.baseline.configurations/1",
+  "schema": "diollama.baseline.configurations/1",
   "note": "Hardware configurations of the lab's experiments, as build inputs. Values are RTL-confirmed (hardware-parameters.md, rtl.json); parameter_header_sha256 is the RTL-generated header that cmake/npu-config.cmake reproduces byte for byte.",
   "configurations": [
     {

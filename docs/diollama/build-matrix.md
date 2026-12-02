@@ -2,7 +2,7 @@
 
 Snapshot boundary: inventory and line references describe tracked revision 64a072afa5a7a22dec74e94d599ffa4b848c9a20, excluding concurrently added untracked Phase 1 files. Only the three requested audit documents were written by this audit; baseline generation/builds belong to another agent.
 
-Static audit on 2026-11-25 at socmulator-dev / 64a072afa5a7a22dec74e94d599ffa4b848c9a20. No configure, build or test was run by this audit. Defaults below distinguish direct CMake from wrapper policy. A source occurrence proves configuration wiring, not successful compilation or execution. Actual baseline results and external SDK/RTL behavior are UNVERIFIED here. Source references are repository-relative; registrations are static declarations, not ctest output.
+Static audit on 2026-11-25 at diollama-dev / 64a072afa5a7a22dec74e94d599ffa4b848c9a20. No configure, build or test was run by this audit. Defaults below distinguish direct CMake from wrapper policy. A source occurrence proves configuration wiring, not successful compilation or execution. Actual baseline results and external SDK/RTL behavior are UNVERIFIED here. Source references are repository-relative; registrations are static declarations, not ctest output.
 
 ## Baseline build results
 

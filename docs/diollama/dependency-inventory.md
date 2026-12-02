@@ -1,4 +1,4 @@
-# SoCmulator Phase 0 dependency inventory
+# DioLlama Phase 0 dependency inventory
 
 Audit date: 2026-11-25. Source-only audit; no configure, compiler, build, or runtime execution. Citations inside llama.cpp are relative to its root; external SDK citations use absolute paths. Comma-separated line lists mean separate matches within the same file. Git object identities and file digests below are command observations rather than source-line claims. **UNVERIFIED** marks behavior not established by source inspection or an explicit source mismatch. This document replaces the initial 205 KB inventory target with the user's corrected develop SDK target.
 

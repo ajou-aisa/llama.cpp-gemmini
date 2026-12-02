@@ -1,6 +1,6 @@
 # IM2P removal
 
-Date: 2026-11-25. Branch: `socmulator-dev`. Base: `64a072afa5a7a22dec74e94d599ffa4b848c9a20`. Existing uncommitted Phase 1 work preserved. No commit, reset, checkout or stash performed. The 17 removed tracked paths containing the obsolete name were removed from the index so the requested `git ls-files` audit is empty; other changes remain in the working tree.
+Date: 2026-11-25. Branch: `diollama-dev`. Base: `64a072afa5a7a22dec74e94d599ffa4b848c9a20`. Existing uncommitted Phase 1 work preserved. No commit, reset, checkout or stash performed. The 17 removed tracked paths containing the obsolete name were removed from the index so the requested `git ls-files` audit is empty; other changes remain in the working tree.
 
 ## Scope and numeric contracts
 
@@ -222,7 +222,7 @@ No IM2P identifier remains in current executable code. Preserved generic identif
 
 - Deleted IM2P-only `docs/FPGA_MAIN_PARITY.md`.
 - Updated `docs/POTAL_EVALUATION_V3.md` to internal REFERENCE build commands and supported native collection, preserving the PoTAL ACT/RES definitions, chunk/mask/sampling policy, replay distinctions and hardware-timing caveats. Removed simulator targets/options/resolver/`--im2p` usage.
-- Updated `docs/socmulator/npu-build.md`, current `docs/build.md`, PoTAL README/stripe API documentation, `evaluation/README.md` and measurement script documentation/registries.
+- Updated `docs/diollama/npu-build.md`, current `docs/build.md`, PoTAL README/stripe API documentation, `evaluation/README.md` and measurement script documentation/registries.
 - Phase 0 audit/baseline documents and H3 history are untouched. `docs/backend/*.md` is unchanged; remaining audit hits there are historical.
 
 

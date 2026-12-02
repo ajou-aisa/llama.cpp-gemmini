@@ -1,4 +1,4 @@
-# SoCmulator software delivery architecture
+# DioLlama software delivery architecture
 
 PoTAL INT8 and packed INT4 share `ggml/src/ggml-potal`. Precision-specific
 packing and execution contracts are selected at compile time; the former
@@ -34,5 +34,5 @@ acceptance and raw register replies do not certify completion or output
 visibility.
 
 Detailed buffer, command, transport and build contracts are under `phase4/`.
-The top-level SoCmulator adapter connects the protocol to its existing NPU
+The top-level DioLlama adapter connects the protocol to its existing NPU
 decoder and MemoryPort.

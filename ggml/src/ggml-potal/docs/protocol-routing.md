@@ -46,7 +46,7 @@ the public `sync_from_device` gate at that point.
 
 The GGML integration test uses the existing independent numerical test model
 through the codec and coherent backing service. It does not claim simulator
-inference. The SoCmulator `ProtocolDevice` currently supports configured DMA
+inference. The DioLlama `ProtocolDevice` currently supports configured DMA
 movement and flush through Decoder and MemoryPort, and explicitly rejects
 arithmetic, Scale, Index and resident commands. Full model inference requires
 an endpoint implementing those commands and their completion semantics.

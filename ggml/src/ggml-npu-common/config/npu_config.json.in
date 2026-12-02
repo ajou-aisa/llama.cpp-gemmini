@@ -1,5 +1,5 @@
 {
-  "schema": "socmulator.npu_config/1",
+  "schema": "diollama.npu_config/1",
   "architecture": "@GGML_NPU@",
   "isa_revision": "@_NPU_ISA_REVISION@",
   "precision": {

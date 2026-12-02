@@ -22,4 +22,4 @@ Derived code: `baseline.cpp`, `block-quantized.cpp`, `execution.cpp`,
 `tiling.cpp`, `reference.hpp`, and `../reference/cpu.cpp`.
 The original arithmetic and WS tiling order are preserved; command encoders
 and transports live in `../api/`. Phase 2A caller and verification records
-are in `docs/socmulator/phase2/gemmini-legacy-removal.md`.
+are in `docs/diollama/phase2/gemmini-legacy-removal.md`.

@@ -8,7 +8,7 @@ previously passing test newly failed. PB's newly enabled numerical tests
 and the extra contract checks are listed separately below.
 Evidence root: `build-npu/phase2a-evidence/` (`E` below).
 Native Linux/cross-build logs: `build-npu/phase2a-linux/logs/` (`L`).
-Host: macOS arm64; Linux: `socm-baseline:ubuntu24`, arm64, GCC 13;
+Host: macOS arm64; Linux: `diollama-baseline:ubuntu24`, arm64, GCC 13;
 RISC-V: the image's riscv64-linux-gnu toolchain, cross-build only.
 
 ## Results
@@ -129,10 +129,10 @@ Run from repository root on macOS:
 ```sh
 # Native Linux CPU/Gemmini/PoTAL, including PoTAL INT4:
 docker run --rm -v "$PWD:/src" -w /src -e OUT_SUFFIX=/phase2a-linux -e JOBS=6 \
-  socm-baseline:ubuntu24 bash build-npu/run-npu-matrix.sh host
+  diollama-baseline:ubuntu24 bash build-npu/run-npu-matrix.sh host
 # RISC-V API, Gemmini, PoTAL and added PB preset:
 docker run --rm -v "$PWD:/src" -w /src -e OUT_SUFFIX=/phase2a-linux -e JOBS=6 \
-  socm-baseline:ubuntu24 bash build-npu/run-npu-matrix.sh riscv
+  diollama-baseline:ubuntu24 bash build-npu/run-npu-matrix.sh riscv
 # macOS lanes (same existing configurations):
 for lane in mac-cpu-only gemmini-int8-d16-ref gemmini-a4w4-int8-d16-ref; do
   cmake --build build-npu/$lane -j 6

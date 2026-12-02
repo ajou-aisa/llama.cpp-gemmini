@@ -1,6 +1,6 @@
 # Current NPU architecture (Phase 0)
 
-Audit date: 2026-11-25. Repository: llama.cpp, socmulator-dev, HEAD 64a072afa5a7a22dec74e94d599ffa4b848c9a20 (initially read from submodule metadata; final read-only git diff and ls-tree checks used the pinned revision). Source references below are repository-relative. This is static source evidence, not a build or hardware validation. External SDK implementations, RTL behavior, DMA coherence on the target, and current FPGA results are UNVERIFIED. The external SDK requirement is explicit in cmake/ggml-gemmini-geometry.cmake:20-28; PoTAL validates an external RTL-generated parameter header in cmake/potal-hw-params.cmake:83-125.
+Audit date: 2026-11-25. Repository: llama.cpp, diollama-dev, HEAD 64a072afa5a7a22dec74e94d599ffa4b848c9a20 (initially read from submodule metadata; final read-only git diff and ls-tree checks used the pinned revision). Source references below are repository-relative. This is static source evidence, not a build or hardware validation. External SDK implementations, RTL behavior, DMA coherence on the target, and current FPGA results are UNVERIFIED. The external SDK requirement is explicit in cmake/ggml-gemmini-geometry.cmake:20-28; PoTAL validates an external RTL-generated parameter header in cmake/potal-hw-params.cmake:83-125.
 
 ## Graph and backend dispatch
 
