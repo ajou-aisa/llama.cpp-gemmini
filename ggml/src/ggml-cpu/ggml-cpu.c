@@ -3505,9 +3505,23 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         /*.node_id   =*/ 0,
     };
 
+#if defined(DIO_INSTRUMENTATION) && DIO_INSTRUMENTATION
+    int last_layer = -1;
+#endif
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
 
+#if defined(DIO_INSTRUMENTATION) && DIO_INSTRUMENTATION
+        const int layer = ggml_dio_layer_from_name(node->name);
+        if (layer >= 0 && layer != last_layer) {
+            last_layer = layer;
+            if (state->ith == 0) {
+                ggml_dio_layer(layer);
+            }
+            // Every worker derives this transition from the same graph nodes.
+            ggml_barrier(tp);
+        }
+#endif
         params.node_id = (uint64_t) node_n;
 #if CYCLE_LOG
         const gemmini_trace_context previous_operator_trace = gemmini_trace_bind(

@@ -19,6 +19,7 @@
 #include <set>
 #include <tuple>
 #include "ggml-impl.h"
+#include "ggml-dio.h"
 #include "ggml-gemmini.h"
 #include "../ggml-npu-common/config/software.hpp"
 #include "ggml-gemmini-buffer.hpp"
@@ -1268,6 +1269,7 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
         return result;
     };
     if (!deferred_quantization) {
+        DIO_SPAN("quant.activation");
         quantize_ok = quantize_activation();
     }
 #if GGML_GEMMINI_COMPUTE_TYPE == 0 && GGML_GEMMINI_ACTIVATION_BITS == 8
@@ -1672,7 +1674,10 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
     }
 
     if (pipeline_enabled) {
-        quantize_ok = quantize_activation();
+        {
+            DIO_SPAN("quant.activation");
+            quantize_ok = quantize_activation();
+        }
         if (!quantize_ok) {
             const auto pipeline_status = pipeline_collector->finish();
             ggml::npu::log::debug(

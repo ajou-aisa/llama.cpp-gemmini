@@ -639,6 +639,16 @@ extern "C" {
     GGML_API void    ggml_time_init(void); // call this once at the beginning of the program
     GGML_API int64_t ggml_time_ms(void);
     GGML_API int64_t ggml_time_us(void);
+
+#if defined(DIO_INSTRUMENTATION) && DIO_INSTRUMENTATION
+    GGML_API int  ggml_dio_layer_from_name(const char * name);
+    GGML_API void ggml_dio_layer(int layer);
+    GGML_API void ggml_dio_layer_reset(void);
+#else
+    static inline int  ggml_dio_layer_from_name(const char * name) { (void) name; return -1; }
+    static inline void ggml_dio_layer(int layer) { (void) layer; }
+    static inline void ggml_dio_layer_reset(void) {}
+#endif
     GGML_API int64_t ggml_cycles(void);
     GGML_API int64_t ggml_cycles_per_ms(void);
 

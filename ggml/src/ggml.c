@@ -6,6 +6,7 @@
 #include "ggml-threading.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
+#include "ggml-dio.h"
 
 // FIXME: required here for quantization functions
 #include "ggml-quants.h"
@@ -1798,6 +1799,42 @@ struct ggml_tensor * ggml_set_name(struct ggml_tensor * tensor, const char * nam
     tensor->name[i] = '\0';
     return tensor;
 }
+
+#if defined(DIO_INSTRUMENTATION) && DIO_INSTRUMENTATION
+// Decode and synchronous backend dispatch share the caller (CPU worker 0).
+#ifdef _MSC_VER
+static __declspec(thread) int ggml_dio_last_layer = -1;
+#else
+static _Thread_local int ggml_dio_last_layer = -1;
+#endif
+
+int ggml_dio_layer_from_name(const char * name) {
+    const char * suffix = strrchr(name, '-');
+    if (!suffix || !suffix[1]) {
+        return -1;
+    }
+    int layer = 0;
+    for (const char * p = suffix + 1; *p; ++p) {
+        const int digit = *p - '0';
+        if (digit < 0 || digit > 9 || layer > (INT_MAX - digit) / 10) {
+            return -1;
+        }
+        layer = layer * 10 + digit;
+    }
+    return layer;
+}
+
+void ggml_dio_layer(int layer) {
+    if (layer >= 0 && layer != ggml_dio_last_layer) {
+        dio_layer((uint32_t) layer);
+        ggml_dio_last_layer = layer;
+    }
+}
+
+void ggml_dio_layer_reset(void) {
+    ggml_dio_last_layer = -1;
+}
+#endif
 
 struct ggml_tensor * ggml_format_name(struct ggml_tensor * tensor, const char * fmt, ...) {
     va_list args;

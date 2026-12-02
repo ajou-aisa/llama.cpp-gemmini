@@ -1,6 +1,7 @@
 #include "../../../profiling/include/npu/trace-context.hpp"
 #include "exsia.hpp"
 #include "strict-profile.hpp"
+#include "../../../../ggml-dio.h"
 
 #include "../../../profiling/telemetry.hpp"
 #include "../../../residual/rmd/rmd-compose.hpp"
@@ -943,6 +944,8 @@ bool ExSIA::run(Meta &                  meta,
         };
         std::array<std::thread, 3> threads;
         role_setup.close();
+        // Overlapping worker stages cannot be represented as coordinator stage spans.
+        DIO_SPAN("quant.exsia.pipeline");
         RoleSpan spawn(roles, 53);
         try {
             threads[0] = std::thread(local_role, 0);
@@ -973,6 +976,8 @@ bool ExSIA::run(Meta &                  meta,
         // Task bodies are measured below; OpenMP scheduling outside them is not.
         performance::incomplete_cpu_wall("exsia_task_scheduler_cpu_wall_unmeasured");
 #endif
+        {
+        DIO_SPAN("quant.exsia.pipeline");
 #pragma omp parallel num_threads(EXSIA_OMP_THREAD_COUNT)
         {
             trace::ScopedContext team_context(task_trace_origin, true);
@@ -1520,6 +1525,7 @@ bool ExSIA::run(Meta &                  meta,
             }
 #endif
         }
+        }
         run_cpu_wall.resume();
         if (!pipeline_ok.load(std::memory_order_relaxed))
             return fail();
@@ -1533,10 +1539,13 @@ bool ExSIA::run(Meta &                  meta,
             const size_t         row_start = s * rows_per_stripe;
             const size_t         row_end   = std::min((s + 1) * rows_per_stripe, args.I);
             StripePipelineSlot & slot      = pipeline_slots_[s % EXSIA_PIPELINE_SLOT_COUNT];
-            slot.acquire(s);
-            slot.reset_for_stripe(s, row_start, row_end, state_.K_padded, state_.blocks_per_row);
-            local_workspace_.reset_for_stripe(s, row_start, row_end, state_.blocks_per_row);
-            slot.mark_quantization_started(aggregate_now_tick(), aggregate_now_ns());
+            {
+                DIO_SPAN("quant.exsia.prepare");
+                slot.acquire(s);
+                slot.reset_for_stripe(s, row_start, row_end, state_.K_padded, state_.blocks_per_row);
+                local_workspace_.reset_for_stripe(s, row_start, row_end, state_.blocks_per_row);
+                slot.mark_quantization_started(aggregate_now_tick(), aggregate_now_ns());
+            }
             StripeState & stripe = slot.stripe;
             EXSIA_PROFILE_COLLECT(
                 StripeProfileRecord & profile = stripe_profiles[s]; profile = StripeProfileRecord{};
@@ -1625,6 +1634,8 @@ bool ExSIA::run(Meta &                  meta,
                 };
 
             stripe_cpu_wall.next("exsia.local");
+            {
+            DIO_SPAN("quant.exsia.local");
             if (state_.mode == ExSIAState::ExecutionMode::LocalParallel) {
 #if defined(GGML_GEMMINI_HAS_OPENMP)
 #if EXSIA_OBSERVATION_ENABLED
@@ -1821,24 +1832,33 @@ bool ExSIA::run(Meta &                  meta,
             // Folding.
             EXSIA_PROFILE_COLLECT(if (!end_profile_interval(profile.local)) return fail(
                                       ExSIAState::FailureCode::ProfileIntervalInvalid, s);)
+            }
             const size_t active_block_count = stripe.row_count() * state_.blocks_per_row;
             stripe_cpu_wall.next("exsia.mask_assembly");
-            EXSIA_PROFILE_COLLECT(start_profile_interval(profile.mask_assembly);)
-            const bool assembled = assemble_stripe_mask(slot, state_);
-            EXSIA_PROFILE_COLLECT(if (!end_profile_interval(profile.mask_assembly)) return fail(
-                                      ExSIAState::FailureCode::ProfileIntervalInvalid, s);)
-            if (!assembled)
-                return fail(ExSIAState::FailureCode::MaskAssemblyFailure, s);
+            {
+                DIO_SPAN("quant.exsia.mask_assembly");
+                EXSIA_PROFILE_COLLECT(start_profile_interval(profile.mask_assembly);)
+                const bool assembled = assemble_stripe_mask(slot, state_);
+                EXSIA_PROFILE_COLLECT(if (!end_profile_interval(profile.mask_assembly)) return fail(
+                                          ExSIAState::FailureCode::ProfileIntervalInvalid, s);)
+                if (!assembled)
+                    return fail(ExSIAState::FailureCode::MaskAssemblyFailure, s);
+            }
             if (active_block_count > slot.block_exp.size())
                 return fail(ExSIAState::FailureCode::ExponentReductionFailure, s);
             stripe_cpu_wall.next("exsia.exponent_reduction");
-            EXSIA_PROFILE_COLLECT(start_profile_interval(profile.exponent_reduction);)
-            reduce_stripe_exponents(slot, active_block_count);
-            EXSIA_PROFILE_COLLECT(
-                if (!end_profile_interval(profile.exponent_reduction)) return fail(
-                    ExSIAState::FailureCode::ProfileIntervalInvalid, s);)
-            slot.mark_local_filled();
+            {
+                DIO_SPAN("quant.exsia.exponent_reduction");
+                EXSIA_PROFILE_COLLECT(start_profile_interval(profile.exponent_reduction);)
+                reduce_stripe_exponents(slot, active_block_count);
+                EXSIA_PROFILE_COLLECT(
+                    if (!end_profile_interval(profile.exponent_reduction)) return fail(
+                        ExSIAState::FailureCode::ProfileIntervalInvalid, s);)
+                slot.mark_local_filled();
+            }
             stripe_cpu_wall.next("exsia.folding_and_pack");
+            {
+            DIO_SPAN("quant.exsia.folding_and_pack");
             EXSIA_PROFILE_COLLECT(start_profile_interval(profile.folding);)
 
             if (!folding_.run(meta,
@@ -1866,7 +1886,10 @@ bool ExSIA::run(Meta &                  meta,
 #if EXSIA_STAGE_PROFILE_ENABLED
             profile.stats = slot.cycle_stats;
 #endif
+            }
             stripe_cpu_wall.next("exsia.publish");
+            {
+            DIO_SPAN("quant.exsia.publish");
             if (!notify_stripe_ready(slot,
                                      run_id,
                                      true,
@@ -1880,6 +1903,7 @@ bool ExSIA::run(Meta &                  meta,
             slot.release();
             EXSIA_PROFILE_COLLECT(if (!end_profile_interval(profile.stripe_total)) return fail(
                                       ExSIAState::FailureCode::ProfileIntervalInvalid, s);)
+            }
         }
         run_cpu_wall.resume();
     }

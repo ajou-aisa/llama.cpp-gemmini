@@ -1,3 +1,15 @@
+option(GGML_GEMMINI_DIO "Enable DioLlama SDK instrumentation" OFF)
+set(DIOLLAMA_SDK_INCLUDE "" CACHE PATH "Directory containing diollama.h")
+if (GGML_GEMMINI_DIO)
+    if (NOT DIOLLAMA_SDK_INCLUDE OR NOT EXISTS "${DIOLLAMA_SDK_INCLUDE}/diollama.h" OR
+            IS_DIRECTORY "${DIOLLAMA_SDK_INCLUDE}/diollama.h")
+        message(FATAL_ERROR "GGML_GEMMINI_DIO requires DIOLLAMA_SDK_INCLUDE containing diollama.h")
+    endif()
+    # Shared by ggml-base, its backends, extracted NPU objects, and llama.
+    target_compile_definitions(ggml-base PUBLIC DIO_INSTRUMENTATION=1)
+    target_include_directories(ggml-base PUBLIC "$<BUILD_INTERFACE:${DIOLLAMA_SDK_INCLUDE}>")
+endif()
+
 # CPU-only consumers need profiling without numerical software or an NPU API.
 add_subdirectory(profiling)
 

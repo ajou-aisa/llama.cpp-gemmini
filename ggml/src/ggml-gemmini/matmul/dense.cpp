@@ -1418,7 +1418,7 @@ MatMulResult MatMul::run_full() {
                 continue;
             size_t                     row_end  = 0;
             rmd::RmdExecutionMetrics * measured = nullptr;
-#if LOG_CYCLE
+#if LOG_CYCLE || (defined(DIO_INSTRUMENTATION) && DIO_INSTRUMENTATION)
             MatmulJobMetrics profile;
             profile.cpu_identity_mask   = run_id ? GEMMINI_CYCLE_HAS_RUN_ID : 0;
             profile.run_id              = run_id.value_or(0);
@@ -1432,7 +1432,9 @@ MatMulResult MatMul::run_full() {
                 0,
                 0,
                 0};
+#if LOG_CYCLE
             measured = &profile.rmd;
+#endif
 #endif
             rmd::Correction correction = rmd::BlockScaledInt64Correction{};
             residual_status =
@@ -1478,6 +1480,8 @@ MatMulResult MatMul::run_full() {
                                          observation_end,
                                          true,
                                          &profile);
+#elif defined(DIO_INSTRUMENTATION) && DIO_INSTRUMENTATION
+                rmd::collect_direct_metrics(*payload, profile.rmd);
 #endif
                 const auto merge_start = read_matmul_cpu_sample();
                 residual_status        = rmd::merge_rmd_correction(
@@ -1493,7 +1497,7 @@ MatMulResult MatMul::run_full() {
                                          nullptr,
                                          run_id);
             }
-#if LOG_CYCLE
+#if LOG_CYCLE || (defined(DIO_INSTRUMENTATION) && DIO_INSTRUMENTATION)
             emit_rmd_stripe_metrics(args().matmul_layer,
                                     profile,
                                     RmdBackend::cpu_direct,
@@ -1511,7 +1515,7 @@ MatMulResult MatMul::run_full() {
             if (packet == nullptr)
                 continue;
             rmd::RmdExecutionMetrics * measured = nullptr;
-#if LOG_CYCLE
+#if LOG_CYCLE || (defined(DIO_INSTRUMENTATION) && DIO_INSTRUMENTATION)
             MatmulJobMetrics profile;
             profile.cpu_identity_mask   = run_id ? GEMMINI_CYCLE_HAS_RUN_ID : 0;
             profile.run_id              = run_id.value_or(0);
@@ -1561,7 +1565,7 @@ MatMulResult MatMul::run_full() {
                                          nullptr,
                                          run_id);
             }
-#if LOG_CYCLE
+#if LOG_CYCLE || (defined(DIO_INSTRUMENTATION) && DIO_INSTRUMENTATION)
             emit_rmd_stripe_metrics(args().matmul_layer,
                                     profile,
                                     RmdBackend::npu_compact,

@@ -1,4 +1,5 @@
 #include "include/npu/trace-context.hpp"
+#include "../../ggml-dio.h"
 #include "src/trace-metadata.hpp"
 #include "telemetry.hpp"
 #include "matmul-types.hpp"
@@ -71,6 +72,19 @@ void emit_rmd_stripe_metrics(const std::string &              layer,
                              bool                             success,
                              const char *                     reason,
                              const rmd::RmdExecutionMetrics * metrics) noexcept {
+#if defined(DIO_INSTRUMENTATION) && DIO_INSTRUMENTATION
+    if (metrics) {
+        const auto emit = [](const char * name, size_t value) {
+            if (value <= (UINT64_C(1) << 59) - 1) {
+                dio_metric(name, static_cast<int64_t>(value));
+            }
+        };
+        emit("rmd.residual_nnz", metrics->residual_nnz);
+        emit("rmd.digit_nnz", metrics->digit_nnz);
+        emit("rmd.active_blocks", metrics->active_blocks);
+        emit("rmd.packet_bytes", metrics->packet_bytes);
+    }
+#endif
 #if LOG_CYCLE
     try {
         RmdStripeTelemetry record;
