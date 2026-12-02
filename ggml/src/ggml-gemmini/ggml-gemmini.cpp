@@ -20,6 +20,7 @@
 #include <tuple>
 #include "ggml-impl.h"
 #include "ggml-gemmini.h"
+#include "../ggml-dio.h"
 #if defined(GGML_GEMMINI_CUDA_CPU_EXACT)
 #include "../ggml-npu-common/evaluation/gemmini/graph.hpp"
 #endif
@@ -155,6 +156,7 @@ static enum ggml_status ggml_backend_gemmini_graph_compute(ggml_backend_t       
         ggml::npu::semantic::ScopedNode semantic_scope(node, 1);
 #endif
         ggml_dio_layer(ggml_dio_layer_from_name(node->name));
+        ggml_dio_op_scope dio_op(node, i);
         ggml::npu::trace::ScopedContext operator_context(
             gemmini_trace_operator(graph_trace,
                                    graph_id,

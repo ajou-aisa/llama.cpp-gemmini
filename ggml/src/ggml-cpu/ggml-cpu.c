@@ -3533,10 +3533,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #if LOG_CYCLE
         void * semantic_context = gemmini_semantic_enter(node, (uint64_t) params.nth);
 #endif
+        const bool dio_op_span = state->ith == 0 && ggml_dio_op_begin(node, node_n);
         ggml_compute_forward(&params, node);
 #if LOG_CYCLE
         gemmini_semantic_exit(semantic_context);
 #endif
+        if (dio_op_span) {
+            ggml_dio_op_end(node);
+        }
 
 
         if (state->ith == 0 && cplan->abort_callback &&

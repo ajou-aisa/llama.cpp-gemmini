@@ -644,10 +644,16 @@ extern "C" {
     GGML_API int  ggml_dio_layer_from_name(const char * name);
     GGML_API void ggml_dio_layer(int layer);
     GGML_API void ggml_dio_layer_reset(void);
+    // Per-node spans "op.<name>", only when GGML_DIO_OPS=1; begin returns whether a span was opened.
+    GGML_API bool ggml_dio_ops_enabled(void);
+    GGML_API bool ggml_dio_op_begin(const struct ggml_tensor * node, int node_index);
+    GGML_API void ggml_dio_op_end(const struct ggml_tensor * node);
 #else
     static inline int  ggml_dio_layer_from_name(const char * name) { (void) name; return -1; }
     static inline void ggml_dio_layer(int layer) { (void) layer; }
     static inline void ggml_dio_layer_reset(void) {}
+    static inline bool ggml_dio_op_begin(const struct ggml_tensor * node, int node_index) { (void) node; (void) node_index; return false; }
+    static inline void ggml_dio_op_end(const struct ggml_tensor * node) { (void) node; }
 #endif
     GGML_API int64_t ggml_cycles(void);
     GGML_API int64_t ggml_cycles_per_ms(void);

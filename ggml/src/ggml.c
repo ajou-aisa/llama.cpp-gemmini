@@ -1834,6 +1834,116 @@ void ggml_dio_layer(int layer) {
 void ggml_dio_layer_reset(void) {
     ggml_dio_last_layer = -1;
 }
+
+// Span names are literals (diollama name grammar), indexed by enum ggml_op.
+static const char * const GGML_DIO_OP_SPAN[GGML_OP_COUNT] = {
+    "op.none",
+    "op.dup",
+    "op.add",
+    "op.add1",
+    "op.acc",
+    "op.sub",
+    "op.mul",
+    "op.div",
+    "op.sqr",
+    "op.sqrt",
+    "op.log",
+    "op.sin",
+    "op.cos",
+    "op.sum",
+    "op.sum_rows",
+    "op.mean",
+    "op.argmax",
+    "op.count_equal",
+    "op.repeat",
+    "op.repeat_back",
+    "op.concat",
+    "op.silu_back",
+    "op.norm",
+    "op.rms_norm",
+    "op.rms_norm_back",
+    "op.group_norm",
+    "op.l2_norm",
+    "op.mul_mat",
+    "op.mul_mat_id",
+    "op.out_prod",
+    "op.scale",
+    "op.set",
+    "op.cpy",
+    "op.cont",
+    "op.reshape",
+    "op.view",
+    "op.permute",
+    "op.transpose",
+    "op.get_rows",
+    "op.get_rows_back",
+    "op.diag",
+    "op.diag_mask_inf",
+    "op.diag_mask_zero",
+    "op.soft_max",
+    "op.soft_max_back",
+    "op.rope",
+    "op.rope_back",
+    "op.clamp",
+    "op.conv_transpose_1d",
+    "op.im2col",
+    "op.im2col_back",
+    "op.conv_2d_dw",
+    "op.conv_transpose_2d",
+    "op.pool_1d",
+    "op.pool_2d",
+    "op.pool_2d_back",
+    "op.upscale",
+    "op.pad",
+    "op.pad_reflect_1d",
+    "op.arange",
+    "op.timestep_embedding",
+    "op.argsort",
+    "op.leaky_relu",
+    "op.flash_attn_ext",
+    "op.flash_attn_back",
+    "op.ssm_conv",
+    "op.ssm_scan",
+    "op.win_part",
+    "op.win_unpart",
+    "op.get_rel_pos",
+    "op.add_rel_pos",
+    "op.rwkv_wkv6",
+    "op.gated_linear_attn",
+    "op.rwkv_wkv7",
+    "op.unary",
+    "op.map_custom1",
+    "op.map_custom2",
+    "op.map_custom3",
+    "op.custom",
+    "op.cross_entropy_loss",
+    "op.cross_entropy_loss_back",
+    "op.opt_step_adamw",
+};
+
+static_assert(GGML_OP_COUNT == 82, "GGML_OP_COUNT != 82");
+
+bool ggml_dio_ops_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char * env = getenv("GGML_DIO_OPS");
+        enabled = env && env[0] == '1' && env[1] == '\0';
+    }
+    return enabled;
+}
+
+bool ggml_dio_op_begin(const struct ggml_tensor * node, int node_index) {
+    if (!ggml_dio_ops_enabled()) {
+        return false;
+    }
+    dio_span_begin(GGML_DIO_OP_SPAN[node->op]);
+    dio_metric("op.node", node_index);
+    return true;
+}
+
+void ggml_dio_op_end(const struct ggml_tensor * node) {
+    dio_span_end(GGML_DIO_OP_SPAN[node->op]);
+}
 #endif
 
 struct ggml_tensor * ggml_format_name(struct ggml_tensor * tensor, const char * fmt, ...) {
