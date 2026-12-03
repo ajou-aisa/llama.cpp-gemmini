@@ -155,7 +155,7 @@ static enum ggml_status ggml_backend_gemmini_graph_compute(ggml_backend_t       
 #if LOG_CYCLE
         ggml::npu::semantic::ScopedNode semantic_scope(node, 1);
 #endif
-        ggml_dio_layer(ggml_dio_layer_from_name(node->name));
+        ggml_dio_node_enter(node, ggml_dio_layer_from_name(node->name));
         ggml_dio_op_scope dio_op(node, i);
         ggml::npu::trace::ScopedContext operator_context(
             gemmini_trace_operator(graph_trace,

@@ -803,7 +803,7 @@ MatMulStatus execute_dense(ggml_gemmini_args_t & args, std::optional<uint64_t> s
             }
             test_detail::observe_dense_dispatch();
             test_detail::observe_backend_dispatch(true);
-            DIO_SPAN("gemmini.compute.cpu");
+            DIO_SPAN("npu.compute.cpu");
             matmul_cpu_fp(false,
                           true,
                           args.I,
@@ -893,7 +893,7 @@ MatMulStatus execute_stripe(ggml_gemmini_args_t args,
                             MatMulStripe        stripe,
                             size_t              stripe_id,
                             bool                metadata_is_local = false) {
-    StageSpan bookkeeping("gemmini.stripe");
+    StageSpan bookkeeping("npu.stripe");
     const size_t input_stride  = args.sA ? args.sA : args.K;
     const size_t output_stride = args.stride_f_out ? args.stride_f_out : args.J;
     size_t       input_offset  = 0;
@@ -1226,7 +1226,7 @@ const ggml_gemmini_args_t & MatMul::args() const {
 }
 
 MatMulStatus MatMul::begin_output_transaction() {
-    DIO_SPAN("gemmini.prepare");
+    DIO_SPAN("npu.prepare");
     if (output_destination_ != nullptr || args_ptr_ == nullptr || args().f_out == nullptr ||
         args().I == 0 || args().J == 0) {
         return MatMulStatus::invalid_state;
@@ -1271,7 +1271,7 @@ MatMulStatus MatMul::begin_output_transaction() {
 void MatMul::commit_output_transaction() {
     if (output_destination_ == nullptr || args_ptr_ == nullptr)
         return;
-    DIO_SPAN("gemmini.post.commit");
+    DIO_SPAN("npu.post.commit");
     const auto commit_start = read_matmul_cpu_sample();
 #if defined(GGML_GEMMINI_HAS_OPENMP)
 #pragma omp parallel for
@@ -1417,7 +1417,7 @@ MatMulResult MatMul::run_full() {
         return dense;
     }
 #if GGML_GEMMINI_ENABLE_RMD
-    StageSpan residual("gemmini.residual");
+    StageSpan residual("npu.residual");
     rmd::RmdStatus residual_status = rmd::RmdStatus::success;
     if (args().residual_route == residual::ResidualRoute::cpu_direct) {
         for (const auto & payload : quants::activation_direct_residuals(args())) {
@@ -1596,7 +1596,7 @@ MatMulResult MatMul::run_full() {
 #endif
     const auto output_start = read_matmul_cpu_sample();
     const auto result       = [&]() -> MatMulResult {
-        DIO_SPAN("gemmini.post");
+        DIO_SPAN("npu.post");
         if (!finite_output(args())) {
             discard_output_transaction();
             return {MatMulStatus::invalid_contract, MatMulCapability::unsupported};
@@ -1619,7 +1619,7 @@ MatMulResult MatMul::run_full() {
 }
 
 MatMulStatus MatMul::begin_stripes() {
-    DIO_SPAN("gemmini.stripe");
+    DIO_SPAN("npu.stripe");
     if (state_ != MatMulState::idle) {
         return MatMulStatus::invalid_state;
     }
@@ -1719,7 +1719,7 @@ MatMulStatus MatMul::run_staged_stripe(MatMulStripe              stripe,
 MatMulStatus MatMul::finish_stripes() {
     const auto output_start = read_matmul_cpu_sample();
     const auto result       = [&]() -> MatMulStatus {
-        DIO_SPAN("gemmini.stripe");
+        DIO_SPAN("npu.stripe");
         if (state_ != MatMulState::accepting_stripes) {
             return MatMulStatus::invalid_state;
         }

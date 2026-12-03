@@ -3513,11 +3513,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
 #if defined(DIO_INSTRUMENTATION) && DIO_INSTRUMENTATION
         const int layer = ggml_dio_layer_from_name(node->name);
+        if (state->ith == 0) {
+            ggml_dio_node_enter(node, layer);
+        }
         if (layer >= 0 && layer != last_layer) {
             last_layer = layer;
-            if (state->ith == 0) {
-                ggml_dio_layer(layer);
-            }
             // Every worker derives this transition from the same graph nodes.
             ggml_barrier(tp);
         }

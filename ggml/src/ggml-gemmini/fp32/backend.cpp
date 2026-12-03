@@ -12,7 +12,7 @@ void free_backend(ggml_backend_t b) { ggml::gemmini::fp32::reset_weights(); dele
 ggml_status compute(ggml_backend_t, ggml_cgraph * graph) {
     for (int i = 0; i < graph->n_nodes; ++i) {
         auto * t = graph->nodes[i];
-        ggml_dio_layer(ggml_dio_layer_from_name(t->name));
+        ggml_dio_node_enter(t, ggml_dio_layer_from_name(t->name));
         ggml_dio_op_scope dio_op(t, i);
         switch (t->op) {
         case GGML_OP_MUL_MAT: ggml::gemmini::fp32::execute(t); break;

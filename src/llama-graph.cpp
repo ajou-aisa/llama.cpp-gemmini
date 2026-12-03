@@ -672,6 +672,11 @@ ggml_tensor * llm_graph_context::build_norm(
     }
 
     if (mw || mb) {
+#if defined(DIO_INSTRUMENTATION) && DIO_INSTRUMENTATION
+        if (il < 0 && mw && !strcmp(mw->name, "output_norm.weight")) {
+            cb(cur, "output_norm", il);
+        } else
+#endif
         cb(cur, "norm", il);
     }
 
@@ -1256,6 +1261,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*n_head, n_tokens);
     } else {
         ggml_tensor * kq = ggml_mul_mat(ctx0, k, q);
+#if defined(DIO_INSTRUMENTATION) && DIO_INSTRUMENTATION
+        ggml_set_name(kq, "kq");
+#endif
 #if defined(GGML_GEMMINI_PB)
         ggml_tensor * const pb_kq = kq;
         ggml_set_name(kq, "gemmini_pb_qk");
@@ -1316,6 +1324,9 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         }
 
         ggml_tensor * kqv = ggml_mul_mat(ctx0, v, kq);
+#if defined(DIO_INSTRUMENTATION) && DIO_INSTRUMENTATION
+        ggml_set_name(kqv, "kqv");
+#endif
 #if defined(GGML_GEMMINI_PB)
         ggml_set_name(kqv, "gemmini_pb_pv");
         ggml_gemmini_set_attention_role(kqv, GGML_GEMMINI_ATTENTION_PV);

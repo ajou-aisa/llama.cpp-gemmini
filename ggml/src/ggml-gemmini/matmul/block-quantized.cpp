@@ -46,7 +46,7 @@ DenseMatmulStatus gemmini_block_quantized_matmul(
       struct ggml_gemmini_args_t *args,
       bool use_cpu_dot,
       const char *cycle_label) {
-    StageSpan prepare("gemmini.prepare");
+    StageSpan prepare("npu.prepare");
     if (args == NULL)
       return DenseMatmulStatus::invalid_contract;
 
@@ -276,7 +276,7 @@ DenseMatmulStatus gemmini_block_quantized_matmul(
 
       for (size_t tile_k = 0; tile_k < dim_K; tile_k += tile_K * DIM)
       {
-        StageSpan pack("gemmini.prepare");
+        StageSpan pack("npu.prepare");
         const size_t tile_k_actual = std::min(tile_K * DIM, dim_K - tile_k);
         const size_t tile_k_padded = ((tile_k_actual + block_size_k - 1) / block_size_k) * block_size_k;
         const size_t wavefront = static_cast<size_t>(tile_row_idx) + stripe_col_idx;
@@ -318,7 +318,7 @@ DenseMatmulStatus gemmini_block_quantized_matmul(
         std::vector<double> native_scale_lut;        // (j,weight_blk)당 1회 계산, i-루프 밖으로 hoist
         std::vector<const int8_t *> native_qs_lut;   // qs 포인터도 hoist: 포맷 무관 단일 핫 루프
         pack.end();
-        DIO_SPAN("gemmini.compute.cpu");
+        DIO_SPAN("npu.compute.cpu");
         for (size_t k_block = 0; k_block < tile_k_actual;)
         {
           const size_t global_k = tile_k + k_block;
@@ -492,7 +492,7 @@ DenseMatmulStatus gemmini_block_quantized_matmul(
         }
       }
 
-      DIO_SPAN("gemmini.post");
+      DIO_SPAN("npu.post");
       const int16_t tile_activation_e_s = activation_meta ? activation_meta->resolve_stripe_theta(tile_row_idx) : 0;
       const float activation_scale = stripe_meta
           ? stripe_meta->scales[tile_i_idx]
