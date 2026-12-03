@@ -375,7 +375,7 @@ function(run_host_dim_case name dim)
     expect_contains("${build_dir}/generated/gemmini_params.h"
         "#define DIM ${dim}")
     expect_contains("${build_dir}/CMakeCache.txt"
-        "GGML_GEMMINI_WS_LOOP_CYCLE:STRING=1")
+        "GGML_GEMMINI_WS_LOOP_CYCLE:BOOL=1")
     expect_contains("${build_dir}/compile_commands.json"
         "-DGEMMINI_WS_LOOP_CYCLE=1")
 endfunction()

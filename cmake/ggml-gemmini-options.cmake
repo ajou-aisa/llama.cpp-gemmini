@@ -1,5 +1,8 @@
-# Gemmini compile-time switches (source of truth: root cache + build scripts).
-option(GGML_GEMMINI_FP32 "Run FP32 matmuls on the DIM8 Gemmini WS accelerator" OFF)
+# Studio reads literal declarations here without running CMake. The cache help
+# string is the label, BOOL uses ON/OFF, and STRING lists its choices via STRINGS.
+# DIOLLAMA_GROUP_<option> assigns a group in display order; mark_as_advanced
+# hides internal options. Keep runtime validation and compile mappings separate.
+option(GGML_GEMMINI_FP32 "FP32 matmuls (DIM 8, WS)" OFF)
 if(GGML_GEMMINI_FP32)
     if(NOT GGML_GEMMINI OR GGML_GEMMINI_PB OR GGML_POTAL OR GGML_POTAL_W4A4 OR
        GGML_POTAL_ATTENTION OR GGML_GEMMINI_ENABLE_A4NKS_ATTENTION)
@@ -11,12 +14,11 @@ if(GGML_GEMMINI_FP32)
     endif()
     cmake_language(DEFER CALL target_compile_definitions llama PRIVATE GGML_GEMMINI_FP32=1)
 endif()
+set(GGML_GEMMINI_ACT_METRICS OFF CACHE BOOL "Activation metrics alias")
+set(GGML_GEMMINI_ACT_QUANT_METRICS OFF CACHE BOOL "Activation quantization metrics")
+set(GGML_GEMMINI_RESIDUAL_METRICS OFF CACHE BOOL "Residual metrics")
+set(GGML_GEMMINI_SCALE_METRICS OFF CACHE BOOL "Scale metrics")
 foreach(_metric IN ITEMS ACT ACT_QUANT RESIDUAL SCALE)
-    set(GGML_GEMMINI_${_metric}_METRICS "0" CACHE STRING "Enable independent ${_metric} evaluation metrics (0|1)")
-    set_property(CACHE GGML_GEMMINI_${_metric}_METRICS PROPERTY STRINGS 0 1)
-    if(NOT GGML_GEMMINI_${_metric}_METRICS MATCHES "^[01]$")
-        message(FATAL_ERROR "GGML_GEMMINI_${_metric}_METRICS must be 0 or 1")
-    endif()
     foreach(_flags IN ITEMS CMAKE_CXX_FLAGS CMAKE_CXX_FLAGS_DEBUG CMAKE_CXX_FLAGS_RELEASE
             CMAKE_CXX_FLAGS_RELWITHDEBINFO CMAKE_CXX_FLAGS_MINSIZEREL)
         if("${${_flags}}" MATCHES "(^|[ \t])[-/]DGGML_GEMMINI_${_metric}_METRICS([= \t]|$)")
@@ -24,13 +26,9 @@ foreach(_metric IN ITEMS ACT ACT_QUANT RESIDUAL SCALE)
         endif()
     endforeach()
 endforeach()
-if(GGML_GEMMINI_ACT_METRICS)
-    set(GGML_GEMMINI_ACT_QUANT_METRICS 1)
-endif()
-set(GGML_GEMMINI_PRINT_TILE "0" CACHE STRING "Gemmini PRINT_TILE macro (0|1)")
-set_property(CACHE GGML_GEMMINI_PRINT_TILE PROPERTY STRINGS 0 1)
-set(GGML_GEMMINI_OPTION "CPU" CACHE STRING "Gemmini OPTION macro (CPU|OS|WS)")
-set_property(CACHE GGML_GEMMINI_OPTION PROPERTY STRINGS CPU OS WS)
+set(GGML_GEMMINI_PRINT_TILE OFF CACHE BOOL "Print tiles")
+set(GGML_GEMMINI_OPTION "CPU" CACHE STRING "Matmul path")
+set_property(CACHE GGML_GEMMINI_OPTION PROPERTY STRINGS CPU WS)
 string(TOUPPER "${GGML_GEMMINI_OPTION}" _GGML_GEMMINI_OPTION_UPPER)
 set(_GGML_GEMMINI_OPTION_VALUES CPU OS WS)
 list(FIND _GGML_GEMMINI_OPTION_VALUES "${_GGML_GEMMINI_OPTION_UPPER}" _GGML_GEMMINI_OPTION_INDEX)
@@ -38,33 +36,25 @@ if(_GGML_GEMMINI_OPTION_INDEX EQUAL -1)
     message(FATAL_ERROR
         "GGML_GEMMINI_OPTION must be one of CPU|OS|WS, got '${GGML_GEMMINI_OPTION}'")
 endif()
-set(GGML_GEMMINI_OPTION "${_GGML_GEMMINI_OPTION_UPPER}" CACHE STRING
-    "Gemmini OPTION macro (CPU|OS|WS)" FORCE)
-set_property(CACHE GGML_GEMMINI_OPTION PROPERTY STRINGS CPU OS WS)
-set(GGML_GEMMINI_FULL_C "1" CACHE STRING "Gemmini FULL_C macro (0|1)")
-set_property(CACHE GGML_GEMMINI_FULL_C PROPERTY STRINGS 0 1)
-set(GGML_GEMMINI_LOW_D "0" CACHE STRING "Gemmini LOW_D macro (0|1)")
-set_property(CACHE GGML_GEMMINI_LOW_D PROPERTY STRINGS 0 1)
-set(GGML_GEMMINI_TRANSPOSE_B "1" CACHE STRING "Gemmini TRANSPOSE_B macro (0|1)")
-set_property(CACHE GGML_GEMMINI_TRANSPOSE_B PROPERTY STRINGS 0 1)
-set(GGML_GEMMINI_WS_DEBUG "0" CACHE STRING "Gemmini WS debug logs (0|1)")
-set_property(CACHE GGML_GEMMINI_WS_DEBUG PROPERTY STRINGS 0 1)
-set(GGML_GEMMINI_WS_LOOP_CYCLE "0" CACHE STRING "Gemmini WS loop hardware cycle profiling (0|1)")
-set_property(CACHE GGML_GEMMINI_WS_LOOP_CYCLE PROPERTY STRINGS 0 1)
-set(GGML_GEMMINI_DISABLE_WS_REUSE "0" CACHE STRING "Disable WS A/B reuse for debugging (0|1)")
-set_property(CACHE GGML_GEMMINI_DISABLE_WS_REUSE PROPERTY STRINGS 0 1)
+set(GGML_GEMMINI_OPTION "${_GGML_GEMMINI_OPTION_UPPER}" CACHE STRING "Matmul path" FORCE)
+set(GGML_GEMMINI_FULL_C ON CACHE BOOL "FULL_C")
+set(GGML_GEMMINI_LOW_D OFF CACHE BOOL "LOW_D")
+set(GGML_GEMMINI_TRANSPOSE_B ON CACHE BOOL "TRANSPOSE_B")
+set(GGML_GEMMINI_WS_DEBUG OFF CACHE BOOL "WS debug logs")
+set(GGML_GEMMINI_WS_LOOP_CYCLE OFF CACHE BOOL "WS loop cycles")
+set(GGML_GEMMINI_DISABLE_WS_REUSE OFF CACHE BOOL "No WS A/B reuse (debug)")
 
 # ---------------------------------------------------------------------------
 # Adding a new compile-time option
 # ---------------------------------------------------------------------------
 # 1. Choose a macro name (must match the C++ header, e.g. GGML_GEMMINI_*).
-# 2. Add a set(CACHE ...) + set_property(STRINGS ...) block below.
+# 2. Declare the cache entry and its Studio metadata as described above.
 # 3. Validate the string input and map it to an integer value.
 # 4. Append the integer to GGML_GEMMINI_COMPILE_DEFS so it reaches #ifdef.
 # 5. In the C++ header add the enum entry, #elif branch, and static_assert.
 # 6. In the dispatch site (e.g. quantize.cpp) add a case / if constexpr branch.
 # ---------------------------------------------------------------------------
-set(GGML_GEMMINI_COMPUTE_TYPE "INT" CACHE STRING "Gemmini compute type: INT or FLOAT")
+set(GGML_GEMMINI_COMPUTE_TYPE "INT" CACHE STRING "Compute type")
 set_property(CACHE GGML_GEMMINI_COMPUTE_TYPE PROPERTY STRINGS INT FLOAT)
 string(TOUPPER "${GGML_GEMMINI_COMPUTE_TYPE}" _GGML_GEMMINI_COMPUTE_TYPE_UPPER)
 if(NOT _GGML_GEMMINI_COMPUTE_TYPE_UPPER STREQUAL "INT" AND
@@ -77,7 +67,7 @@ else()
     set(_GGML_GEMMINI_COMPUTE_TYPE_VALUE 1)
 endif()
 
-set(GGML_GEMMINI_DEQUANT_FP_TEST OFF CACHE BOOL "Validate FLOAT with quantized/dequantized activations")
+set(GGML_GEMMINI_DEQUANT_FP_TEST OFF CACHE BOOL "FLOAT check with dequantized activations")
 if(GGML_GEMMINI_DEQUANT_FP_TEST AND NOT _GGML_GEMMINI_COMPUTE_TYPE_UPPER STREQUAL "FLOAT")
     message(FATAL_ERROR "GGML_GEMMINI_DEQUANT_FP_TEST requires GGML_GEMMINI_COMPUTE_TYPE=FLOAT")
 endif()
@@ -87,7 +77,7 @@ else()
     set(_GGML_GEMMINI_DEQUANT_FP_TEST_VALUE 0)
 endif()
 
-set(GGML_GEMMINI_ACTIVATION_QUANT "EXSIA" CACHE STRING "Gemmini activation quant type")
+set(GGML_GEMMINI_ACTIVATION_QUANT "EXSIA" CACHE STRING "Activation quantization")
 set_property(CACHE GGML_GEMMINI_ACTIVATION_QUANT PROPERTY STRINGS EXSIA TENSOR TOKEN BLOCK STRIPE)
 string(TOUPPER "${GGML_GEMMINI_ACTIVATION_QUANT}" _GGML_GEMMINI_ACTIVATION_QUANT_UPPER)
 if(NOT _GGML_GEMMINI_ACTIVATION_QUANT_UPPER STREQUAL "EXSIA" AND
@@ -109,28 +99,28 @@ else()
     set(_GGML_GEMMINI_ACTIVATION_QUANT_VALUE 4)
 endif()
 
-set(GGML_GEMMINI_BLOCK_SIZE "32" CACHE STRING "Gemmini block size")
+set(GGML_GEMMINI_BLOCK_SIZE "32" CACHE STRING "Block size")
 set_property(CACHE GGML_GEMMINI_BLOCK_SIZE PROPERTY STRINGS 32 64 128)
 if(NOT GGML_GEMMINI_BLOCK_SIZE MATCHES "^(32|64|128)$")
     message(FATAL_ERROR "GGML_GEMMINI_BLOCK_SIZE must be one of: 32, 64, 128; got '${GGML_GEMMINI_BLOCK_SIZE}'")
 endif()
 set(_GGML_GEMMINI_BLOCK_SIZE_VALUE "${GGML_GEMMINI_BLOCK_SIZE}")
 
-set(GGML_GEMMINI_ACTIVATION_BITS "8" CACHE STRING "Gemmini activation quantization bit width")
+set(GGML_GEMMINI_ACTIVATION_BITS "8" CACHE STRING "Activation bits")
 set_property(CACHE GGML_GEMMINI_ACTIVATION_BITS PROPERTY STRINGS 4 8 16)
 if(NOT GGML_GEMMINI_ACTIVATION_BITS MATCHES "^(4|8|16)$")
     message(FATAL_ERROR "GGML_GEMMINI_ACTIVATION_BITS must be one of: 4, 8, 16; got '${GGML_GEMMINI_ACTIVATION_BITS}'")
 endif()
 set(_GGML_GEMMINI_ACTIVATION_BITS_VALUE "${GGML_GEMMINI_ACTIVATION_BITS}")
 
-set(GGML_GEMMINI_WEIGHT_BITS "8" CACHE STRING "Gemmini native weight bit width")
+set(GGML_GEMMINI_WEIGHT_BITS "8" CACHE STRING "Weight bits")
 set_property(CACHE GGML_GEMMINI_WEIGHT_BITS PROPERTY STRINGS 4 8 16)
 if(NOT GGML_GEMMINI_WEIGHT_BITS MATCHES "^(4|8|16)$")
     message(FATAL_ERROR "GGML_GEMMINI_WEIGHT_BITS must be one of: 4, 8, 16; got '${GGML_GEMMINI_WEIGHT_BITS}'")
 endif()
 set(_GGML_GEMMINI_WEIGHT_BITS_VALUE "${GGML_GEMMINI_WEIGHT_BITS}")
 
-set(GGML_GEMMINI_EXECUTION_BACKEND "HARDWARE" CACHE STRING "Gemmini execution backend")
+set(GGML_GEMMINI_EXECUTION_BACKEND "HARDWARE" CACHE STRING "Execution backend")
 set_property(CACHE GGML_GEMMINI_EXECUTION_BACKEND PROPERTY STRINGS HARDWARE)
 if(NOT GGML_GEMMINI_EXECUTION_BACKEND STREQUAL "HARDWARE")
     message(FATAL_ERROR "GGML_GEMMINI_EXECUTION_BACKEND must be HARDWARE")
@@ -138,9 +128,8 @@ endif()
 if(_GGML_GEMMINI_OPTION_UPPER STREQUAL "OS")
     message(FATAL_ERROR "Gemmini OPTION=OS is unsupported; use CPU or WS")
 endif()
-set(GGML_GEMMINI_DIM "16" CACHE STRING
-    "Gemmini array dimension: 16, 32, or 64")
-set_property(CACHE GGML_GEMMINI_DIM PROPERTY STRINGS 16 32 64)
+set(GGML_GEMMINI_DIM "16" CACHE STRING "Array dimension")
+set_property(CACHE GGML_GEMMINI_DIM PROPERTY STRINGS 8 16 32 64)
 if(GGML_GEMMINI_FP32)
     if(NOT GGML_GEMMINI_DIM STREQUAL "8")
         message(FATAL_ERROR "GGML_GEMMINI_FP32 requires GGML_GEMMINI_DIM=8")
@@ -150,13 +139,14 @@ elseif(NOT GGML_GEMMINI_DIM MATCHES "^(16|32|64)$")
         "GGML_GEMMINI_DIM must be 16, 32, or 64, got '${GGML_GEMMINI_DIM}'")
 endif()
 
-set(GGML_GEMMINI_EXSIA_SIGMA "2" CACHE STRING "EXSIA outlier sigma threshold")
-set(GGML_GEMMINI_EXSIA_STRIPE_ANCHOR "2" CACHE STRING "ExSIA stripe anchor: second or third largest distinct block exponent")
+set(GGML_GEMMINI_EXSIA_SIGMA "2" CACHE STRING "ExSIA outlier sigma")
+set_property(CACHE GGML_GEMMINI_EXSIA_SIGMA PROPERTY STRINGS 1 2 3 4)
+set(GGML_GEMMINI_EXSIA_STRIPE_ANCHOR "2" CACHE STRING "ExSIA stripe anchor")
 set_property(CACHE GGML_GEMMINI_EXSIA_STRIPE_ANCHOR PROPERTY STRINGS 2 3)
 if(NOT GGML_GEMMINI_EXSIA_STRIPE_ANCHOR MATCHES "^(2|3)$")
     message(FATAL_ERROR "GGML_GEMMINI_EXSIA_STRIPE_ANCHOR must be 2 or 3")
 endif()
-option(GGML_GEMMINI_ENABLE_A4NKS_ATTENTION "Enable PoTal Q/K/P/V quantization with 4-bit or 8-bit attention limbs" OFF)
+option(GGML_GEMMINI_ENABLE_A4NKS_ATTENTION "PoTAL attention quantization" OFF)
 if(GGML_GEMMINI_ENABLE_A4NKS_ATTENTION)
     if(NOT GGML_GEMMINI)
         message(FATAL_ERROR "PoTal attention quantization requires GGML_GEMMINI=ON")
@@ -169,7 +159,11 @@ if(GGML_GEMMINI_ENABLE_A4NKS_ATTENTION)
         message(FATAL_ERROR "PoTal attention requires INT 4-bit/8-bit attention limbs, DIM32/BK32, sigma=2")
     endif()
 endif()
-option(GGML_NPU_OFFLOAD_ATTENTION "Run attention KQ and KQV on the NPU: Gemmini quantizes them per tensor and multiplies them as a linear layer; PoTAL uses its attention path" OFF)
+option(GGML_NPU_OFFLOAD_ATTENTION "Legacy NPU attention offload" OFF)
+option(GGML_GEMMINI_OFFLOAD_ATTENTION "Offload attention to NPU" OFF)
+if(GGML_GEMMINI_OFFLOAD_ATTENTION)
+    set(GGML_NPU_OFFLOAD_ATTENTION ON)
+endif()
 if(GGML_NPU_OFFLOAD_ATTENTION)
     if(GGML_GEMMINI_ENABLE_A4NKS_ATTENTION)
         message(FATAL_ERROR "GGML_NPU_OFFLOAD_ATTENTION and GGML_GEMMINI_ENABLE_A4NKS_ATTENTION select different attention paths; use one")
@@ -189,27 +183,9 @@ if(_GGML_GEMMINI_EXSIA_SIGMA_LENGTH GREATER 10 OR
         "GGML_GEMMINI_EXSIA_SIGMA must be a positive integer no greater than 2147483647, got '${GGML_GEMMINI_EXSIA_SIGMA}'")
 endif()
 
-foreach(_GGML_GEMMINI_BOOL_VAR IN ITEMS
-        GGML_GEMMINI_PRINT_TILE
-        GGML_GEMMINI_FULL_C
-        GGML_GEMMINI_LOW_D
-        GGML_GEMMINI_TRANSPOSE_B
-        GGML_GEMMINI_WS_DEBUG
-        GGML_GEMMINI_WS_LOOP_CYCLE
-        GGML_GEMMINI_DISABLE_WS_REUSE)
-    if (NOT ${_GGML_GEMMINI_BOOL_VAR} MATCHES "^[01]$")
-        message(FATAL_ERROR
-            "${_GGML_GEMMINI_BOOL_VAR} must be 0 or 1, got '${${_GGML_GEMMINI_BOOL_VAR}}'")
-    endif()
-endforeach()
+set(CYCLE_DETAIL OFF CACHE BOOL "Detailed cycle logs")
 
-set(CYCLE_DETAIL "0" CACHE STRING "Enable EXSIA cycle-detail aggregate logs (0|1)")
-set_property(CACHE CYCLE_DETAIL PROPERTY STRINGS 0 1)
-if (NOT CYCLE_DETAIL MATCHES "^[01]$")
-    message(FATAL_ERROR "CYCLE_DETAIL must be 0 or 1, got '${CYCLE_DETAIL}'")
-endif()
-
-set(GGML_GEMMINI_EXSIA_PROFILE_SCOPE "OFF" CACHE STRING "ExSIA profile scope (OFF, TIMELINE, STAGE)")
+set(GGML_GEMMINI_EXSIA_PROFILE_SCOPE "OFF" CACHE STRING "ExSIA profile scope")
 set_property(CACHE GGML_GEMMINI_EXSIA_PROFILE_SCOPE PROPERTY STRINGS OFF TIMELINE STAGE)
 string(TOUPPER "${GGML_GEMMINI_EXSIA_PROFILE_SCOPE}" _GGML_GEMMINI_EXSIA_PROFILE_SCOPE_UPPER)
 if(NOT _GGML_GEMMINI_EXSIA_PROFILE_SCOPE_UPPER STREQUAL "OFF" AND
@@ -225,12 +201,11 @@ else()
     set(GGML_GEMMINI_EXSIA_PROFILE_SCOPE_VALUE 2)
 endif()
 
-option(GGML_GEMMINI_ENABLE_OPENMP "Enable OpenMP for Gemmini CPU-side kernels" OFF)
+option(GGML_GEMMINI_ENABLE_OPENMP "OpenMP for CPU kernels" OFF)
 # Balanced Radix-256 Residual Matrix Decomposition. OFF is a residual-compensation
 # ablation only; it does not select any other compensation path.
-option(GGML_GEMMINI_ENABLE_RMD "Enable Balanced Radix-256 residual compensation (RMD)" ON)
-set(GGML_GEMMINI_DEFAULT_RMD_BACKEND "CPU" CACHE STRING
-    "Default RMD backend: CPU or WS")
+option(GGML_GEMMINI_ENABLE_RMD "Error compensation" ON)
+set(GGML_GEMMINI_DEFAULT_RMD_BACKEND "CPU" CACHE STRING "Error compensation backend")
 set_property(CACHE GGML_GEMMINI_DEFAULT_RMD_BACKEND PROPERTY STRINGS CPU WS)
 if (NOT GGML_GEMMINI_DEFAULT_RMD_BACKEND STREQUAL "CPU" AND
     NOT GGML_GEMMINI_DEFAULT_RMD_BACKEND STREQUAL "WS")
@@ -243,16 +218,14 @@ else()
     set(_GGML_GEMMINI_DEFAULT_RMD_BACKEND_VALUE 1)
 endif()
 # Public matmul invocation defaults: FULL / STRIPE_PIPELINE.
-option(GGML_GEMMINI_ENABLE_STRIPE_MATMUL "Enable strict stripe matmul modes" ON)
-option(GGML_GEMMINI_ENABLE_STRIPE_PIPELINE "Enable strict stripe pipeline mode" ON)
-set(GGML_GEMMINI_DEFAULT_MATMUL_MODE "FULL" CACHE STRING
-    "Default Gemmini matmul mode: FULL or STRIPE_PIPELINE")
+option(GGML_GEMMINI_ENABLE_STRIPE_MATMUL "Stripe matmul modes" ON)
+option(GGML_GEMMINI_ENABLE_STRIPE_PIPELINE "Stripe pipeline" ON)
+set(GGML_GEMMINI_DEFAULT_MATMUL_MODE "FULL" CACHE STRING "Matmul mode")
 set_property(CACHE GGML_GEMMINI_DEFAULT_MATMUL_MODE PROPERTY STRINGS
     FULL STRIPE_PIPELINE)
-set(GGML_GEMMINI_DEFAULT_STRIPE_JOB_CAPACITY "2" CACHE STRING
-    "Default stripe job capacity")
-option(GGML_GEMMINI_ALLOW_RUNTIME_MATMUL_OVERRIDE
-       "Allow GEMMINI_* environment overrides for matmul options" ON)
+set(GGML_GEMMINI_DEFAULT_STRIPE_JOB_CAPACITY "2" CACHE STRING "Stripe job capacity")
+set_property(CACHE GGML_GEMMINI_DEFAULT_STRIPE_JOB_CAPACITY PROPERTY STRINGS 1 2 4 8)
+option(GGML_GEMMINI_ALLOW_RUNTIME_MATMUL_OVERRIDE "Matmul mode set at run time" ON)
 
 function(ggml_gemmini_require_bool _var)
     string(TOUPPER "${${_var}}" _GGML_GEMMINI_BOOL_VALUE)
@@ -326,7 +299,7 @@ foreach(_GGML_GEMMINI_MATMUL_BOOL IN ITEMS
     endif()
 endforeach()
 # ExSIA default mode configures internal activation staging, not the public matmul mode.
-set(GGML_GEMMINI_EXSIA_DEFAULT_MODE "SEQUENTIAL" CACHE STRING "ExSIA default mode")
+set(GGML_GEMMINI_EXSIA_DEFAULT_MODE "SEQUENTIAL" CACHE STRING "ExSIA mode")
 set_property(CACHE GGML_GEMMINI_EXSIA_DEFAULT_MODE PROPERTY STRINGS SEQUENTIAL LOCAL_PARALLEL LOCAL_FOLDING_PIPELINE)
 string(TOUPPER "${GGML_GEMMINI_EXSIA_DEFAULT_MODE}" _GGML_GEMMINI_EXSIA_DEFAULT_MODE_UPPER)
 set(_GGML_GEMMINI_EXSIA_DEFAULT_MODES SEQUENTIAL LOCAL_PARALLEL LOCAL_FOLDING_PIPELINE)
@@ -335,7 +308,8 @@ if (_GGML_GEMMINI_EXSIA_DEFAULT_MODE_VALUE EQUAL -1)
     message(FATAL_ERROR "GGML_GEMMINI_EXSIA_DEFAULT_MODE must be SEQUENTIAL, LOCAL_PARALLEL, or LOCAL_FOLDING_PIPELINE")
 endif()
 
-set(GGML_GEMMINI_EXSIA_LOCAL_WORKERS "4" CACHE STRING "ExSIA Local worker count")
+set(GGML_GEMMINI_EXSIA_LOCAL_WORKERS "4" CACHE STRING "ExSIA local workers")
+set_property(CACHE GGML_GEMMINI_EXSIA_LOCAL_WORKERS PROPERTY STRINGS 3 4)
 if (NOT GGML_GEMMINI_EXSIA_LOCAL_WORKERS MATCHES "^[1-9][0-9]*$")
     message(FATAL_ERROR "GGML_GEMMINI_EXSIA_LOCAL_WORKERS must be a positive integer")
 endif()
@@ -348,21 +322,10 @@ endif()
 math(EXPR _GGML_GEMMINI_EXSIA_EXPECTED_OMP_THREADS
     "${GGML_GEMMINI_EXSIA_LOCAL_WORKERS} + 1")
 
-# set log option
-set(LOG_DEBUG "1" CACHE STRING "Enable debug logs (0|1)")
-set_property(CACHE LOG_DEBUG PROPERTY STRINGS 0 1)
-set(LOG_CYCLE "0" CACHE STRING "Enable cycle logs (0|1)")
-set_property(CACHE LOG_CYCLE PROPERTY STRINGS 0 1)
-set(LOG_DUMP "0" CACHE STRING "Enable tensor dump logs (0|1)")
-set_property(CACHE LOG_DUMP PROPERTY STRINGS 0 1)
-set(LOG_DUMP_SCALE "0" CACHE STRING "Enable scale dump logs (0|1)")
-set_property(CACHE LOG_DUMP_SCALE PROPERTY STRINGS 0 1)
-foreach(_GGML_GEMMINI_LOG_BOOL IN ITEMS LOG_DEBUG LOG_CYCLE LOG_DUMP LOG_DUMP_SCALE)
-    if (NOT ${_GGML_GEMMINI_LOG_BOOL} MATCHES "^[01]$")
-        message(FATAL_ERROR
-            "${_GGML_GEMMINI_LOG_BOOL} must be 0 or 1, got '${${_GGML_GEMMINI_LOG_BOOL}}'")
-    endif()
-endforeach()
+set(LOG_DEBUG ON CACHE BOOL "Debug logs")
+set(LOG_CYCLE OFF CACHE BOOL "Cycle logs")
+set(LOG_DUMP OFF CACHE BOOL "Tensor dump logs")
+set(LOG_DUMP_SCALE OFF CACHE BOOL "Scale dump logs")
 
 if (CYCLE_DETAIL AND NOT LOG_CYCLE)
     message(FATAL_ERROR "CYCLE_DETAIL=1 requires LOG_CYCLE=1")
@@ -371,7 +334,7 @@ if (NOT _GGML_GEMMINI_EXSIA_PROFILE_SCOPE_UPPER STREQUAL "OFF" AND NOT CYCLE_DET
     message(FATAL_ERROR "GGML_GEMMINI_EXSIA_PROFILE_SCOPE requires CYCLE_DETAIL=1")
 endif()
 
-option(GGML_GEMMINI_PB "Run Gemmini matmuls as K-blocks of INT8xINT8 with FP32 post-scaling" OFF)
+option(GGML_GEMMINI_PB "K-block INT8 matmuls, FP32 scaling (PB)" OFF)
 if(GGML_GEMMINI_PB)
     if(GGML_POTAL OR
        NOT _GGML_GEMMINI_COMPUTE_TYPE_UPPER STREQUAL "INT" OR
@@ -385,3 +348,68 @@ if(GGML_GEMMINI_PB)
     # llama-graph.cpp consumes this; the llama target does not exist until src/ is added.
     cmake_language(DEFER CALL target_compile_definitions llama PRIVATE GGML_GEMMINI_PB=1)
 endif()
+
+# The cache stays BOOL. Directory-scope values preserve the existing numeric
+# compile definitions, configure checks and test consumers (including subdirectories).
+foreach(_flag IN ITEMS
+        GGML_GEMMINI_ACT_METRICS GGML_GEMMINI_ACT_QUANT_METRICS
+        GGML_GEMMINI_RESIDUAL_METRICS GGML_GEMMINI_SCALE_METRICS
+        GGML_GEMMINI_PRINT_TILE GGML_GEMMINI_FULL_C GGML_GEMMINI_LOW_D
+        GGML_GEMMINI_TRANSPOSE_B GGML_GEMMINI_WS_DEBUG
+        GGML_GEMMINI_WS_LOOP_CYCLE GGML_GEMMINI_DISABLE_WS_REUSE
+        CYCLE_DETAIL LOG_DEBUG LOG_CYCLE LOG_DUMP LOG_DUMP_SCALE)
+    ggml_gemmini_require_bool(${_flag})
+    set_property(CACHE ${_flag} PROPERTY TYPE BOOL)
+    set_property(CACHE ${_flag} PROPERTY STRINGS "")
+    if(${_flag})
+        set(${_flag} 1)
+    else()
+        set(${_flag} 0)
+    endif()
+endforeach()
+if(GGML_GEMMINI_ACT_METRICS)
+    set(GGML_GEMMINI_ACT_QUANT_METRICS 1)
+endif()
+
+mark_as_advanced(
+    GGML_GEMMINI_DIM GGML_GEMMINI_EXECUTION_BACKEND GGML_GEMMINI_FP32
+    GGML_GEMMINI_ENABLE_A4NKS_ATTENTION GGML_GEMMINI_ACT_METRICS
+    GGML_NPU_OFFLOAD_ATTENTION CYCLE_DETAIL LOG_DEBUG LOG_CYCLE LOG_DUMP LOG_DUMP_SCALE
+    GGML_GEMMINI_EXSIA_PROFILE_SCOPE
+)
+set(DIOLLAMA_ALIAS_GGML_NPU_OFFLOAD_ATTENTION GGML_GEMMINI_OFFLOAD_ATTENTION)
+set(DIOLLAMA_FOLDED_GROUPS "Debug and profiling")
+
+set(DIOLLAMA_GROUP_GGML_GEMMINI_COMPUTE_TYPE "Quantization")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_ACTIVATION_QUANT "Quantization")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_BLOCK_SIZE "Quantization")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_ACTIVATION_BITS "Quantization")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_WEIGHT_BITS "Quantization")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_EXSIA_SIGMA "Quantization")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_EXSIA_STRIPE_ANCHOR "Quantization")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_EXSIA_DEFAULT_MODE "Quantization")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_EXSIA_LOCAL_WORKERS "Quantization")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_DEQUANT_FP_TEST "Quantization")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_ENABLE_RMD "Quantization")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_DEFAULT_RMD_BACKEND "Quantization")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_PB "Quantization")
+
+set(DIOLLAMA_GROUP_GGML_GEMMINI_OPTION "Execution")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_FULL_C "Execution")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_LOW_D "Execution")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_TRANSPOSE_B "Execution")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_OFFLOAD_ATTENTION "Execution")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_ENABLE_OPENMP "Execution")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_ENABLE_STRIPE_MATMUL "Execution")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_ENABLE_STRIPE_PIPELINE "Execution")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_DEFAULT_MATMUL_MODE "Execution")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_DEFAULT_STRIPE_JOB_CAPACITY "Execution")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_ALLOW_RUNTIME_MATMUL_OVERRIDE "Execution")
+
+set(DIOLLAMA_GROUP_GGML_GEMMINI_ACT_QUANT_METRICS "Debug and profiling")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_RESIDUAL_METRICS "Debug and profiling")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_SCALE_METRICS "Debug and profiling")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_PRINT_TILE "Debug and profiling")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_WS_DEBUG "Debug and profiling")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_WS_LOOP_CYCLE "Debug and profiling")
+set(DIOLLAMA_GROUP_GGML_GEMMINI_DISABLE_WS_REUSE "Debug and profiling")
