@@ -1,5 +1,6 @@
 #include "../ggml-gemmini-geometry.hpp"
 #include "attention.hpp"
+#include "../stage-span.hpp"
 #if defined(GGML_GEMMINI_PB)
 #include "../pb/pb-attention.hpp"
 #endif
@@ -610,6 +611,7 @@ float element(const ggml_tensor & t, size_t k, size_t row, size_t i2, size_t i3)
 }
 
 float operand_scale(const ggml_tensor & t) {
+    DIO_SPAN("gemmini.prepare");
     double max_abs = 0.0;
     const int64_t rows = t.ne[1]*t.ne[2]*t.ne[3];  // a maximum: any split of the rows gives the same
 #if defined(GGML_GEMMINI_HAS_OPENMP)
@@ -663,13 +665,19 @@ rmd::RmdStatus attention_execute(ggml_tensor * op, AttentionMetrics & metrics, A
         // Linux sfence.vma does not reach Gemmini's TLB, and these buffers can land on remapped pages.
         gemmini_command_t command;
         const gemmini_flush_desc_t flush{false};
-        require_command("attention flush encoding", gemmini_encode_flush(&flush, &command));
-        require_command("attention flush", gemmini_issue(&transport, &command, nullptr));
+        {
+            DIO_SPAN("gemmini.issue");
+            require_command("attention flush encoding", gemmini_encode_flush(&flush, &command));
+            require_command("attention flush", gemmini_issue(&transport, &command, nullptr));
+        }
+        StageSpan buffers("gemmini.prepare");
         std::vector<int8_t> packed_a(I*K), packed_b(K*J);
         std::vector<int32_t> c(I*J);
         size_t packed_head = SIZE_MAX;
+        buffers.end();
         for (size_t i3 = 0; i3 < size_t(b.ne[3]); ++i3)
             for (size_t i2 = 0; i2 < size_t(b.ne[2]); ++i2) {
+                StageSpan pack("gemmini.prepare");
                 const size_t head = (i3/r3)*size_t(a.ne[2]) + i2/r2;
                 // Packing and scaling split their rows over the cores; Gemmini is commanded from here.
                 if (head != packed_head) {  // grouped-query heads share their K or V head
@@ -690,11 +698,13 @@ rmd::RmdStatus attention_execute(ggml_tensor * op, AttentionMetrics & metrics, A
                         packed_a[i*K+k] = int8_t(quants::act::tensor::quantize_value(element(b, k, i, i2, i3), scale_b));
                 memory_barrier(packed_a.data());
                 memory_barrier(packed_b.data());
+                pack.end();
                 tiled_matmul_auto(transport, I, J, K, packed_a.data(), packed_b.data(), nullptr, c.data(),
                                   K, J, 0, J,
                                   MVIN_SCALE_IDENTITY, MVIN_SCALE_IDENTITY, MVIN_SCALE_IDENTITY,
                                   GEMMINI_ACT_NONE, ACC_SCALE_IDENTITY, 0,
                                   false, false, false, true, false, 0, WS);
+                DIO_SPAN("gemmini.post");
                 memory_barrier(c.data());
                 auto * out = reinterpret_cast<char *>(op->data) + i2*op->nb[2] + i3*op->nb[3];
 #if defined(GGML_GEMMINI_HAS_OPENMP)

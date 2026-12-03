@@ -1,5 +1,6 @@
 // Derived from Gemmini SDK develop fcfcf5ce; see matmul/README.md and LICENSE.gemmini*.
 #include "baseline.hpp"
+#include "../stage-span.hpp"
 #include "execution.hpp"
 #include "ggml-gemmini-args.h"
 #include "gemmini.h"
@@ -183,6 +184,7 @@ DenseMatmulStatus tiled_matmul_auto_baseline_dense(
           "[tiled_matmul_auto_A-tensor_B-native-q8] tiled matmul");
     }
 
+    StageSpan prepare("gemmini.prepare");
     if (args->B == nullptr)
       return DenseMatmulStatus::invalid_contract;
 
@@ -272,6 +274,7 @@ DenseMatmulStatus tiled_matmul_auto_baseline_dense(
         args->f_out[i * out_row_stride + j * out_col_stride] = 0.0f;
 
     const bool use_tiled_matmul = args->tiled_matmul_type != CPU && !block_weight_route;
+    prepare.end();
     if (use_tiled_matmul) {
       const auto owner = args->transport;
       const gemmini_transport_t transport = owner ? *owner : *gemmini_rocc_transport();
@@ -286,6 +289,7 @@ DenseMatmulStatus tiled_matmul_auto_baseline_dense(
           args->weightA,
           args->tiled_matmul_type);
     } else {
+      DIO_SPAN("gemmini.compute.cpu");
       for (size_t i = 0; i < dim_I; ++i)
         for (size_t j = 0; j < dim_J; ++j) {
           int32_t acc = 0;
@@ -307,6 +311,8 @@ DenseMatmulStatus tiled_matmul_auto_baseline_dense(
         }
     }
 
+    // The caller's stage includes the OpenMP fork/join around these rows.
+    DIO_SPAN("gemmini.post");
     if (route.weight_quant == baseline_weight_quant_t::TENSOR && !args->weight_i8_scale_active) {
       ggml::npu::dequantize(*args, 0, dim_K, acc32.data(), dim_J);
     } else if (block_weight_route) {
