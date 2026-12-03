@@ -1,6 +1,7 @@
 #include "pb-exec.hpp"
 
 #if defined(GGML_GEMMINI_PB)
+#include "pb-formats.hpp"
 #include "../ggml-gemmini-args.h"
 #include "../../ggml-npu-common/quantization/common/weight_reader.hpp"
 #include "ggml-quants.h"
@@ -477,7 +478,7 @@ void block_phase(void * p, size_t lane, size_t lanes, ThreadStats & st) {
         for (size_t i = rows.first; i < rows.second; ++i) {
             for (size_t col = cols.first; col < cols.second; ++col) {
                 float t = static_cast<float>(job.acc[i * job.j + col]);
-#if defined(GGML_GEMMINI_PB_Q8_0)
+#if defined(GGML_GEMMINI_PB_BLOCK_TYPE)
                 t = t * (scales_a[i] * scales_b[col]);
 #else
                 t = t * scales_a[i];
@@ -560,7 +561,7 @@ Status run_blocks_multicore(Runtime & r, const int8_t * a, const float * s_a, co
     }
 }
 
-#if defined(GGML_GEMMINI_PB_Q8_0)
+#if defined(GGML_GEMMINI_PB_BLOCK_TYPE)
 struct QuantJob {
     const float * data;
     size_t rows, k, blocks;
@@ -673,7 +674,7 @@ Status run_blocks(const int8_t * a, const float * s_a, const Weights & weights,
             for (size_t i = 0; i < m; ++i) {
                 for (size_t col = 0; col < j; ++col) {
                     float t = static_cast<float>(acc[i * j + col]);
-#if defined(GGML_GEMMINI_PB_Q8_0)
+#if defined(GGML_GEMMINI_PB_BLOCK_TYPE)
                     // ggml_vec_dot_q8_0_q8_0 multiplies the two block scales before the integer sum.
                     t = t * (scales_a[i] * scales_b[col]);
 #else
@@ -722,7 +723,7 @@ Status validate_weights_once(const ggml_gemmini_args_t & args, size_t stored_blo
     return Status::success;
 }
 
-#if defined(GGML_GEMMINI_PB_Q8_0)
+#if defined(GGML_GEMMINI_PB_BLOCK_TYPE)
 Status validate_q8_0_once(const block_q8_0 * blocks, size_t count, size_t j, size_t k) {
     const WeightKey key{blocks, j, k};
     if (validated_weights.count(key)) return Status::success;
@@ -883,7 +884,7 @@ Status execute(const int8_t * a, const float * s_a, const int8_t * b, const floa
     for (size_t n = 0; n < a_count; ++n) if (a[n] == -128) return Status::invalid_codes;
     for (size_t n = 0; n < b_count; ++n) if (b[n] == -128) return Status::invalid_codes;
     for (size_t n = 0; n < as_count; ++n)
-#if defined(GGML_GEMMINI_PB_Q8_0)
+#if defined(GGML_GEMMINI_PB_BLOCK_TYPE)
         // An all-zero Q8_0 block has scale zero.
         if (!std::isfinite(s_a[n]) || s_a[n] < 0.0f) return Status::invalid_scales;
 #else
@@ -935,7 +936,7 @@ Status execute_linear(const ggml_gemmini_args_t & args) {
     }
 }
 
-#if defined(GGML_GEMMINI_PB_Q8_0)
+#if defined(GGML_GEMMINI_PB_BLOCK_TYPE)
 Status quantize_q8_0_rows(const float * data, size_t rows, size_t k,
                           std::vector<int8_t> & codes, std::vector<float> & scales) {
     const size_t blocks = k / QK8_0;
@@ -971,18 +972,19 @@ Status quantize_q8_0_rows(const float * data, size_t rows, size_t k,
     return Status::success;
 }
 
-Status execute_linear_q8_0(const ggml_tensor & node, const char * layer) {
+template<ggml_type Type, typename Block, size_t BlockK>
+static Status execute_linear_q8_0(const ggml_tensor & node, const char * layer) {
     const ggml_tensor * weight = node.src[0];
     const ggml_tensor * activation = node.src[1];
-    if (!weight || !activation || weight->type != GGML_TYPE_Q8_0 || activation->type != GGML_TYPE_F32 ||
+    if (!weight || !activation || weight->type != Type || activation->type != GGML_TYPE_F32 ||
         node.type != GGML_TYPE_F32 || !weight->data || !activation->data || !node.data)
         return Status::invalid_arguments;
     const size_t k = weight->ne[0], j = weight->ne[1], m = ggml_nrows(activation);
-    const size_t blocks = k / QK8_0;
+    const size_t blocks = k / BlockK;
     size_t c_count, stored_blocks;
-    if (k % QK8_0 || !product(m, j, c_count) || !product(j, blocks, stored_blocks))
+    if (k % BlockK || !product(m, j, c_count) || !product(j, blocks, stored_blocks))
         return Status::invalid_arguments;
-    const auto * stored = static_cast<const block_q8_0 *>(weight->data);
+    const auto * stored = static_cast<const Block *>(weight->data);
     const Status weight_status = validate_q8_0_once(stored, stored_blocks, j, k);
     if (weight_status != Status::success) return weight_status;
     Session session;
@@ -997,6 +999,15 @@ Status execute_linear_q8_0(const ggml_tensor & node, const char * layer) {
         return Status::allocation_failure;
     } catch (const std::length_error &) {
         return Status::allocation_failure;
+    }
+}
+
+Status execute_linear_block(const ggml_tensor & node, const char * layer) {
+    switch (GGML_GEMMINI_PB_BLOCK_TYPE) {
+#define PB_DISPATCH(name, block, k, kernel) case GGML_TYPE_##name: return kernel<GGML_TYPE_##name, block, k>(node, layer);
+        GGML_GEMMINI_PB_FORMATS(PB_DISPATCH)
+#undef PB_DISPATCH
+        default: return Status::invalid_arguments;
     }
 }
 #endif

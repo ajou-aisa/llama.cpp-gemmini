@@ -19,13 +19,12 @@ Status execute(const int8_t * a, const float * s_a, const int8_t * b, const floa
                size_t row_stride, size_t column_stride,
                ggml_gemmini_pb_node_type type = GGML_GEMMINI_PB_OTHER);
 Status execute_linear(const ggml_gemmini_args_t & args);
-#if defined(GGML_GEMMINI_PB_Q8_0)
+#if defined(GGML_GEMMINI_PB_BLOCK_TYPE)
 // Quantizes rows of K floats with ggml's Q8_0 reference quantizer.
 // Codes: rows-by-K. Scales: rows-by-(K/32), widened from the stored FP16 delta.
 Status quantize_q8_0_rows(const float * data, size_t rows, size_t k,
                           std::vector<int8_t> & codes, std::vector<float> & scales);
-// Runs one MUL_MAT node whose weight is Q8_0 and whose activation and output are F32.
-Status execute_linear_q8_0(const ggml_tensor & node, const char * layer);
+Status execute_linear_block(const ggml_tensor & node, const char * layer);
 #endif
 // Weight buffers call this when their contents or lifetime change.
 void reset_validated_weights();

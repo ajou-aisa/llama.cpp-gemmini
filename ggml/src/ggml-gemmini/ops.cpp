@@ -75,7 +75,8 @@
 #if defined(GGML_GEMMINI_CUDA_CPU_EXACT)
 #include "../ggml-npu-common/evaluation/gemmini/graph.hpp"
 #endif
-#if defined(GGML_GEMMINI_PB_Q8_0)
+#if defined(GGML_GEMMINI_PB)
+#include "pb/pb-formats.hpp"
 #include "pb/pb-exec.hpp"
 #endif
 
@@ -824,12 +825,8 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
         return;
     }
 #if defined(GGML_GEMMINI_PB)
-#if defined(GGML_GEMMINI_PB_Q8_0)
-    constexpr ggml_type pb_weight_type = GGML_TYPE_Q8_0;
-#else
-    constexpr ggml_type pb_weight_type = GGML_TYPE_MXINT8;
-#endif
-    if (dst->src[0]->type != pb_weight_type || dst->src[1]->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+    if (!ggml::gemmini::pb::supports_weight_type(dst->src[0]->type) ||
+            dst->src[1]->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         GGML_ABORT("Gemmini-PB: node '%s' is unsupported: weight '%s' type %s, activation type %s",
                    dst->name, dst->src[0]->name, ggml_type_name(dst->src[0]->type), ggml_type_name(dst->src[1]->type));
     }
@@ -837,8 +834,8 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
     if (!gemmini_shared_weight_contract(dst)) {
         GGML_ABORT("Gemmini MUL_MAT shared-weight contract failed");
     }
-#if defined(GGML_GEMMINI_PB_Q8_0)
-    const auto pb_status = ggml::gemmini::pb::execute_linear_q8_0(
+#if defined(GGML_GEMMINI_PB_BLOCK_TYPE)
+    const auto pb_status = ggml::gemmini::pb::execute_linear_block(
         *dst, resolve_backend_matmul_layer(ctx->model_arch, dst->src[0]->name, dst->src[1]->name, dst->name).c_str());
     if (pb_status != ggml::gemmini::pb::Status::success) {
         GGML_ABORT("Gemmini-PB: node '%s' failed (status=%d)", dst->name, static_cast<int>(pb_status));

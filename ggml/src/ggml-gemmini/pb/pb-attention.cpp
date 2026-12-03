@@ -48,7 +48,7 @@ std::vector<float> read_matrix(const ggml_tensor & source, size_t head, size_t b
     return values;
 }
 
-#if defined(GGML_GEMMINI_PB_Q8_0)
+#if defined(GGML_GEMMINI_PB_BLOCK_TYPE)
 Status quantize(const ggml_tensor & source, size_t head, size_t batch,
                 std::vector<int8_t> & codes, std::vector<float> & scales) {
     const auto values = read_matrix(source, head, batch);

@@ -9,6 +9,10 @@
 
 #include "ggml-cpp.h"
 
+#ifdef GGML_GEMMINI_PB
+#include "pb/pb-formats.hpp"
+#endif
+
 #include <algorithm>
 #include <cassert>
 #include <cmath>
@@ -1631,6 +1635,16 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
             } else {
                 op = info.op;
             }
+
+#ifdef GGML_GEMMINI_PB
+            // Check before buffer selection, including the output use of tied embeddings.
+            if (op == GGML_OP_MUL_MAT && tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0 &&
+                    !ggml::gemmini::pb::supports_weight_type(t_meta->type)) {
+                throw std::runtime_error(format(
+                    "Gemmini-PB requires supported block-quantized linear weights; tensor '%s' has type %s",
+                    t_meta->name, ggml_type_name(t_meta->type)));
+            }
+#endif
 
             // sanity checks
             if (info.layer == LLM_TENSOR_LAYER_INPUT || info.layer == LLM_TENSOR_LAYER_OUTPUT) {
