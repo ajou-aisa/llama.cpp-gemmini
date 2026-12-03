@@ -1818,14 +1818,18 @@ static const char part_output[] = DIO_PART_NAME("output");
 static const char part_embed[] = DIO_PART_NAME("embed");
 
 int ggml_dio_layer_from_name(const char * name) {
-    const char * suffix = strrchr(name, '-');
-    if (!suffix || !suffix[1]) {
+    const char * end = name + strlen(name);
+    const char * suffix = end;
+    while (suffix != name && (unsigned) (suffix[-1] - '0') <= 9) {
+        --suffix;
+    }
+    if (suffix == end || suffix == name || suffix[-1] != '-') {
         return -1;
     }
     int layer = 0;
-    for (const char * p = suffix + 1; *p; ++p) {
+    for (const char * p = suffix; p != end; ++p) {
         const int digit = *p - '0';
-        if (digit < 0 || digit > 9 || layer > (INT_MAX - digit) / 10) {
+        if (layer > (INT_MAX - digit) / 10) {
             return -1;
         }
         layer = layer * 10 + digit;
@@ -1851,17 +1855,16 @@ void ggml_dio_node_enter(const struct ggml_tensor * node, int layer) {
 
     // Names from llama's graph callback; unnamed helper nodes inherit the open part.
     const char * part = NULL;
-    if (!strncmp(name, "ffn_", 4)) {
-        part = part_ffn;
-    } else if (!strncmp(name, "attn_", 5) || !strncmp(name, "Qcur", 4) ||
-               !strncmp(name, "Kcur", 4) || !strncmp(name, "Vcur", 4) ||
-               (new_layer && !strncmp(name, "norm-", 5))) {
-        part = part_attn;
-    } else if (!strcmp(name, "inp_embd")) {
-        part = part_embed;
-    } else if (!strcmp(name, "output_norm") || !strcmp(name, "result_norm") ||
-               !strcmp(name, "result_output")) {
-        part = part_output;
+    switch (name[0]) {
+        case 'f': if (!strncmp(name, "ffn_", 4)) { part = part_ffn; } break;
+        case 'a': if (!strncmp(name, "attn_", 5)) { part = part_attn; } break;
+        case 'K':
+        case 'Q':
+        case 'V': if (!strncmp(name + 1, "cur", 3)) { part = part_attn; } break;
+        case 'n': if (new_layer && !strncmp(name, "norm-", 5)) { part = part_attn; } break;
+        case 'i': if (!strcmp(name, "inp_embd")) { part = part_embed; } break;
+        case 'o': if (!strcmp(name, "output_norm")) { part = part_output; } break;
+        case 'r': if (!strcmp(name, "result_norm") || !strcmp(name, "result_output")) { part = part_output; } break;
     }
     if (part && part != ggml_dio_part) {
         ggml_dio_part_close();
@@ -1969,38 +1972,6 @@ static const char * ggml_dio_node_label(const struct ggml_tensor * node) {
         default: break;
     }
 
-    // Match callback names without their "-<layer>" suffix.
-    static const struct { const char * name; const char * label; } roles[] = {
-        { "Qcur", DIO_NODE_NAME("q_proj") },
-        { "Kcur", DIO_NODE_NAME("k_proj") },
-        { "Vcur", DIO_NODE_NAME("v_proj") },
-        { "attn_out", DIO_NODE_NAME("attn_out") },
-        { "attn_norm", DIO_NODE_NAME("attn_norm") },
-        { "kq", DIO_NODE_NAME("kq") },
-        { "kqv", DIO_NODE_NAME("kqv") },
-        { "gemmini_pb_qk", DIO_NODE_NAME("kq") },
-        { "gemmini_pb_pv", DIO_NODE_NAME("kqv") },
-        { "gemmini_fp32_qk", DIO_NODE_NAME("kq") },
-        { "gemmini_fp32_pv", DIO_NODE_NAME("kqv") },
-        { "kqv_out", DIO_NODE_NAME("kqv") },
-        { "ffn_norm", DIO_NODE_NAME("ffn_norm") },
-        { "ffn_gate", DIO_NODE_NAME("ffn_gate") },
-        { "ffn_up", DIO_NODE_NAME("ffn_up") },
-        { "ffn_down", DIO_NODE_NAME("ffn_down") },
-        { "ffn_act", DIO_NODE_NAME("ffn_act") },
-        { "ffn_silu", DIO_NODE_NAME("ffn_act") },
-        { "ffn_gelu", DIO_NODE_NAME("ffn_act") },
-        { "ffn_relu", DIO_NODE_NAME("ffn_act") },
-        { "ffn_gate_par", DIO_NODE_NAME("ffn_act") },
-        { "ffn_inp", DIO_NODE_NAME("residual") },
-        { "l_out", DIO_NODE_NAME("residual") },
-        { "output_norm", DIO_NODE_NAME("out_norm") },
-        { "result_norm", DIO_NODE_NAME("out_norm") },
-        { "result_output", DIO_NODE_NAME("lm_head") },
-        { "inp_embd", DIO_NODE_NAME("embed") },
-    };
-    const char * name = node->name;
-    const size_t len = strcspn(name, "-");
     if (node->op == GGML_OP_MUL_MAT && node->src[0]) {
         // The final FFN/attention callbacks can overwrite the matmul name.
         const char * weight = node->src[0]->name;
@@ -2024,11 +1995,53 @@ static const char * ggml_dio_node_label(const struct ggml_tensor * node) {
             }
         }
     }
-    for (size_t i = 0; i < sizeof(roles) / sizeof(roles[0]); ++i) {
-        if (!strncmp(name, roles[i].name, len) && roles[i].name[len] == '\0') {
-            return roles[i].label;
-        }
+    // Dispatch before comparing: most graph nodes have no role.
+    const char * name = node->name;
+#define GGML_DIO_ROLE(key, label) \
+    if ((name[sizeof(key) - 1] == '\0' || name[sizeof(key) - 1] == '-') && \
+            !strncmp(name, key, sizeof(key) - 1)) { \
+        return DIO_NODE_NAME(label); \
     }
+    switch (name[0]) {
+        case 'Q': GGML_DIO_ROLE("Qcur", "q_proj"); break;
+        case 'K': GGML_DIO_ROLE("Kcur", "k_proj"); break;
+        case 'V': GGML_DIO_ROLE("Vcur", "v_proj"); break;
+        case 'a':
+            GGML_DIO_ROLE("attn_out", "attn_out");
+            GGML_DIO_ROLE("attn_norm", "attn_norm");
+            break;
+        case 'f':
+            GGML_DIO_ROLE("ffn_norm", "ffn_norm");
+            GGML_DIO_ROLE("ffn_gate", "ffn_gate");
+            GGML_DIO_ROLE("ffn_up", "ffn_up");
+            GGML_DIO_ROLE("ffn_down", "ffn_down");
+            GGML_DIO_ROLE("ffn_act", "ffn_act");
+            GGML_DIO_ROLE("ffn_silu", "ffn_act");
+            GGML_DIO_ROLE("ffn_gelu", "ffn_act");
+            GGML_DIO_ROLE("ffn_relu", "ffn_act");
+            GGML_DIO_ROLE("ffn_gate_par", "ffn_act");
+            GGML_DIO_ROLE("ffn_inp", "residual");
+            break;
+        case 'g':
+            GGML_DIO_ROLE("gemmini_pb_qk", "kq");
+            GGML_DIO_ROLE("gemmini_pb_pv", "kqv");
+            GGML_DIO_ROLE("gemmini_fp32_qk", "kq");
+            GGML_DIO_ROLE("gemmini_fp32_pv", "kqv");
+            break;
+        case 'i': GGML_DIO_ROLE("inp_embd", "embed"); break;
+        case 'k':
+            GGML_DIO_ROLE("kq", "kq");
+            GGML_DIO_ROLE("kqv", "kqv");
+            GGML_DIO_ROLE("kqv_out", "kqv");
+            break;
+        case 'l': GGML_DIO_ROLE("l_out", "residual"); break;
+        case 'o': GGML_DIO_ROLE("output_norm", "out_norm"); break;
+        case 'r':
+            GGML_DIO_ROLE("result_norm", "out_norm");
+            GGML_DIO_ROLE("result_output", "lm_head");
+            break;
+    }
+#undef GGML_DIO_ROLE
     return NULL;
 }
 
