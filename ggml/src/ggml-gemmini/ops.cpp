@@ -1032,7 +1032,7 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
         }
     }
 
-    ggml::gemmini::StageSpan prepare_inputs("npu.prepare");
+    ggml::gemmini::StageSpan prepare_inputs("npu.setup");
     const std::uint8_t product_weight_bits = gemmini_product_weight_bits(src0->type);
     if (product_weight_bits != GGML_GEMMINI_WEIGHT_BITS) {
         ggml::npu::log::debug(layer,
@@ -1371,7 +1371,7 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
     if (!deferred_quantization && run_dequant_fp_test())
         return;
 
-    ggml::gemmini::StageSpan prepare_weights("npu.prepare.weights");
+    ggml::gemmini::StageSpan prepare_weights("quant.weights");
     const auto weight_prepare_start = gemmini_cpu_timing_read();
     start                           = weight_prepare_start;
     const int64_t dim_k             = src0->ne[0];
@@ -1633,7 +1633,7 @@ void ggml_backend_gemmini_mul_mat(ggml_backend_gemmini_context * ctx,
         args, matmul_invocation_id, "gemmini.prepare_weight", weight_prepare_start, end);
     prepare_weights.end();
 
-    ggml::gemmini::StageSpan prepare_output("npu.prepare");
+    ggml::gemmini::StageSpan prepare_output("npu.alloc");
     start = gemmini_cpu_timing_read();
     /* ______________________________ 4. bias 텐서 처리 _________________________________ */
     std::vector<int32_t> zero_bias(J, 0);

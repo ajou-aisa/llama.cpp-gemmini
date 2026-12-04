@@ -46,7 +46,7 @@ DenseMatmulStatus gemmini_block_quantized_matmul(
       struct ggml_gemmini_args_t *args,
       bool use_cpu_dot,
       const char *cycle_label) {
-    StageSpan prepare("npu.prepare");
+    StageSpan prepare("npu.setup");
     if (args == NULL)
       return DenseMatmulStatus::invalid_contract;
 
@@ -276,7 +276,7 @@ DenseMatmulStatus gemmini_block_quantized_matmul(
 
       for (size_t tile_k = 0; tile_k < dim_K; tile_k += tile_K * DIM)
       {
-        StageSpan pack("npu.prepare");
+        StageSpan pack("npu.pack");
         const size_t tile_k_actual = std::min(tile_K * DIM, dim_K - tile_k);
         const size_t tile_k_padded = ((tile_k_actual + block_size_k - 1) / block_size_k) * block_size_k;
         const size_t wavefront = static_cast<size_t>(tile_row_idx) + stripe_col_idx;
@@ -492,7 +492,7 @@ DenseMatmulStatus gemmini_block_quantized_matmul(
         }
       }
 
-      DIO_SPAN("npu.post");
+      DIO_SPAN("npu.dequant");
       const int16_t tile_activation_e_s = activation_meta ? activation_meta->resolve_stripe_theta(tile_row_idx) : 0;
       const float activation_scale = stripe_meta
           ? stripe_meta->scales[tile_i_idx]

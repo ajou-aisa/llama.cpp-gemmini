@@ -611,7 +611,7 @@ float element(const ggml_tensor & t, size_t k, size_t row, size_t i2, size_t i3)
 }
 
 float operand_scale(const ggml_tensor & t) {
-    DIO_SPAN("npu.prepare");
+    DIO_SPAN("quant.scale");
     double max_abs = 0.0;
     const int64_t rows = t.ne[1]*t.ne[2]*t.ne[3];  // a maximum: any split of the rows gives the same
 #if defined(GGML_GEMMINI_HAS_OPENMP)
@@ -666,21 +666,21 @@ rmd::RmdStatus attention_execute(ggml_tensor * op, AttentionMetrics & metrics, A
         gemmini_command_t command;
         const gemmini_flush_desc_t flush{false};
         {
-            DIO_SPAN("npu.issue");
+            DIO_SPAN("npu.flush");
             require_command("attention flush encoding", gemmini_encode_flush(&flush, &command));
             require_command("attention flush", gemmini_issue(&transport, &command, nullptr));
         }
-        StageSpan buffers("npu.prepare");
+        StageSpan buffers("npu.alloc");
         std::vector<int8_t> packed_a(I*K), packed_b(K*J);
         std::vector<int32_t> c(I*J);
         size_t packed_head = SIZE_MAX;
         buffers.end();
         for (size_t i3 = 0; i3 < size_t(b.ne[3]); ++i3)
             for (size_t i2 = 0; i2 < size_t(b.ne[2]); ++i2) {
-                StageSpan pack("npu.prepare");
                 const size_t head = (i3/r3)*size_t(a.ne[2]) + i2/r2;
                 // Packing and scaling split their rows over the cores; Gemmini is commanded from here.
                 if (head != packed_head) {  // grouped-query heads share their K or V head
+                    DIO_SPAN("quant.weights");
 #if defined(GGML_GEMMINI_HAS_OPENMP)
 #pragma omp parallel for
 #endif
@@ -690,6 +690,7 @@ rmd::RmdStatus attention_execute(ggml_tensor * op, AttentionMetrics & metrics, A
                                 element(a, k, j, i2/r2, i3/r3), scale_a));
                     packed_head = head;
                 }
+                StageSpan pack("quant.activation");
 #if defined(GGML_GEMMINI_HAS_OPENMP)
 #pragma omp parallel for
 #endif
@@ -704,7 +705,7 @@ rmd::RmdStatus attention_execute(ggml_tensor * op, AttentionMetrics & metrics, A
                                   MVIN_SCALE_IDENTITY, MVIN_SCALE_IDENTITY, MVIN_SCALE_IDENTITY,
                                   GEMMINI_ACT_NONE, ACC_SCALE_IDENTITY, 0,
                                   false, false, false, true, false, 0, WS);
-                DIO_SPAN("npu.post");
+                DIO_SPAN("npu.dequant");
                 memory_barrier(c.data());
                 auto * out = reinterpret_cast<char *>(op->data) + i2*op->nb[2] + i3*op->nb[3];
 #if defined(GGML_GEMMINI_HAS_OPENMP)

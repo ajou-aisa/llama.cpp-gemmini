@@ -1226,7 +1226,7 @@ const ggml_gemmini_args_t & MatMul::args() const {
 }
 
 MatMulStatus MatMul::begin_output_transaction() {
-    DIO_SPAN("npu.prepare");
+    DIO_SPAN("npu.alloc");
     if (output_destination_ != nullptr || args_ptr_ == nullptr || args().f_out == nullptr ||
         args().I == 0 || args().J == 0) {
         return MatMulStatus::invalid_state;
@@ -1271,7 +1271,7 @@ MatMulStatus MatMul::begin_output_transaction() {
 void MatMul::commit_output_transaction() {
     if (output_destination_ == nullptr || args_ptr_ == nullptr)
         return;
-    DIO_SPAN("npu.post.commit");
+    DIO_SPAN("npu.publish.commit");
     const auto commit_start = read_matmul_cpu_sample();
 #if defined(GGML_GEMMINI_HAS_OPENMP)
 #pragma omp parallel for
@@ -1596,7 +1596,7 @@ MatMulResult MatMul::run_full() {
 #endif
     const auto output_start = read_matmul_cpu_sample();
     const auto result       = [&]() -> MatMulResult {
-        DIO_SPAN("npu.post");
+        DIO_SPAN("npu.publish");
         if (!finite_output(args())) {
             discard_output_transaction();
             return {MatMulStatus::invalid_contract, MatMulCapability::unsupported};

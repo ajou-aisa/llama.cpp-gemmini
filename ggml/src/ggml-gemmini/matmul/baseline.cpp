@@ -184,7 +184,7 @@ DenseMatmulStatus tiled_matmul_auto_baseline_dense(
           "[tiled_matmul_auto_A-tensor_B-native-q8] tiled matmul");
     }
 
-    StageSpan prepare("npu.prepare");
+    StageSpan prepare("npu.setup");
     if (args->B == nullptr)
       return DenseMatmulStatus::invalid_contract;
 
@@ -312,7 +312,7 @@ DenseMatmulStatus tiled_matmul_auto_baseline_dense(
     }
 
     // The caller's stage includes the OpenMP fork/join around these rows.
-    DIO_SPAN("npu.post");
+    DIO_SPAN("npu.dequant");
     if (route.weight_quant == baseline_weight_quant_t::TENSOR && !args->weight_i8_scale_active) {
       ggml::npu::dequantize(*args, 0, dim_K, acc32.data(), dim_J);
     } else if (block_weight_route) {
